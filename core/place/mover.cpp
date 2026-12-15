@@ -669,7 +669,7 @@ int Mover::relayout_weight(rad_weight wi, const uint8_t* const* planes, void* ou
     if (!prog_ || !wi || (size_t)wi >= prog_->weights.size() || !planes || !out)
         return RAD_E_INVAL;
     const WeightInfo& w = prog_->weights[wi];
-    if (!weight_file_relaid(*prog_, w, prog_->ctx.world_size)) return RAD_E_STATE;
+    if (!weight_file_relaid(*prog_, w, rad_build_tp_inner(&prog_->ctx))) return RAD_E_STATE;
     const RadKernelInfo* ki = weight_layout_kernel(*prog_, w);
     const OpInfo& op = prog_->ops[(size_t)w.lay_op];
     const Resolved& res = op.bands[(size_t)w.lay_band].dom[w.lay_dom];
@@ -711,12 +711,12 @@ int Mover::resolve_stage_source(int32_t unit, const void** src_out) {
             const rad_weight wi = mu.weights[k];
             const WeightInfo& w = prog_->weights[wi];
             if (w.stored_bytes <= 0) continue;
-            if (weight_file_direct(w, prog_->ctx.world_size)) {
+            if (weight_file_direct(w, rad_build_tp_inner(&prog_->ctx))) {
                 RAD_TRY(file_.read(w.file_offset, w.stored_bytes, stage + mu.offset[k],
                                    stage_stride_ - mu.offset[k]));
                 continue;
             }
-            if (!weight_file_relaid(*prog_, w, prog_->ctx.world_size)) return RAD_E_STATE;
+            if (!weight_file_relaid(*prog_, w, rad_build_tp_inner(&prog_->ctx))) return RAD_E_STATE;
             if (w.stored_bytes > stage_stride_ - mu.offset[k]) return RAD_E_SCRATCH;
             int64_t total_raw = 0;
             int64_t pb[RAD_ENC_MAX_PLANES] = {0}, poff[RAD_ENC_MAX_PLANES] = {0};
@@ -1127,12 +1127,12 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
             const WeightInfo& w = prog_->weights[wi];
             if (w.stored_bytes <= 0) continue;   /* nothing to read, nothing to place */
             char* const wdst = unit_dst + mu.offset[k];
-            if (weight_file_direct(w, prog_->ctx.world_size)) {
+            if (weight_file_direct(w, rad_build_tp_inner(&prog_->ctx))) {
                 fext_.push_back(FileExt{ (int64_t)w.file_offset, w.stored_bytes,
                                          wdst, hot, deposit, -1, -1 });
                 continue;
             }
-            if (!weight_file_relaid(*prog_, w, prog_->ctx.world_size) ||
+            if (!weight_file_relaid(*prog_, w, rad_build_tp_inner(&prog_->ctx)) ||
                 w.stored_bytes > RAD_PLACE_FILE_WINDOW_BYTES)
                 return RAD_E_STATE;
             const int32_t j = (int32_t)frel_.size();

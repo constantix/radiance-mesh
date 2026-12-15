@@ -26,6 +26,8 @@
 #include <condition_variable>
 #include <chrono>
 #include <cstring>
+#include <map>
+#include <memory>
 #include <vector>
 
 using namespace ref;
@@ -67,6 +69,21 @@ static Group& group(int world) {
     static Group gs[REF_MAX_RANKS + 1];
     return gs[world];
 }
+/* A communicator key (`tp_group` at init, which the engine gives a mesh's sub-groups their own
+ * value of) names a group of its own, so ranks of two sub-groups never meet. An instance is its
+ * group; a launch without one (a direct caller) takes the world's default group. */
+static Group& keyed_group(long long key, int world) {
+    static std::mutex mu;
+    static std::map<long long, std::unique_ptr<Group>> groups;
+    if (key < 0) return group(world);
+    std::lock_guard<std::mutex> lk(mu);
+    std::unique_ptr<Group>& p = groups[key];
+    if (!p) p = std::make_unique<Group>();
+    return *p;
+}
+static Group& group_of(const RadArgs* a, int world) {
+    return a && a->instance ? *static_cast<Group*>(a->instance) : group(world);
+}
 
 /* How long a rank waits for its peers. A collective must block, but an unbounded wait would turn a
  * mismatched call sequence into a silent hang; the engine exits non-zero instead (spec §17). The
@@ -94,10 +111,9 @@ static bool barrier(Group& g) {
 /* The world size is fixed while it is in use: while an initialised instance is alive or a rank is
  * mid-collective. Otherwise the next join may state another one, so a process can run one group
  * after another (a re-initialised engine, a test). `member` counts an init, which fini releases. */
-static int join(int rank, int world, bool member) {
+static int join(Group& g, int rank, int world, bool member) {
     if (world <= 0 || world > REF_MAX_RANKS) return RAD_E_UNSUPPORTED;
     if (rank < 0 || rank >= world) return RAD_E_INVAL;
-    Group& g = group(world);
     std::lock_guard<std::mutex> lk(g.m);
     g.world = world;
     if (member) ++g.members;
@@ -106,10 +122,9 @@ static int join(int rank, int world, bool member) {
 
 /* Publishes this rank's input and waits until every rank has published a matching one. Peers read
  * each other's input as `nel` contiguous elements, since only the pointer is published. */
-static int publish(int rank, int world, const RadTensor* x, int64_t nel) {
+static int publish(Group& g, int rank, int world, const RadTensor* x, int64_t nel) {
     if (!rad_tensor_is_contiguous(x)) return RAD_E_STRIDE;
-    RAD_REF_TRY(join(rank, world, false));
-    Group& g = group(world);
+    RAD_REF_TRY(join(g, rank, world, false));
     {
         std::lock_guard<std::mutex> lk(g.m);
         g.slot[rank] = x->data;
@@ -139,13 +154,18 @@ int ref_collective_init(const RadParam* p, int n_p, int rank, int world_size,
     /* The geometry's world size wins: declare states it and RadBuildCtx divided the model by it
      * (spec §9). */
     int ws = world_size;
-    for (int i = 0; i < n_p; ++i)
+    long long key = -1;
+    for (int i = 0; i < n_p; ++i) {
         if (p[i].key && std::strcmp(p[i].key, "world_size") == 0 && p[i].kind == RAD_P_INT)
             ws = (int)p[i].ival;
+        if (p[i].key && std::strcmp(p[i].key, "tp_group") == 0 && p[i].kind == RAD_P_INT)
+            key = p[i].ival;
+    }
     if (out) *out = nullptr;
     if (ws <= 1) return RAD_OK;
-    RAD_REF_TRY(join(rank, ws, true));
-    if (out) *out = &group(ws);
+    Group& g = keyed_group(key, ws);
+    RAD_REF_TRY(join(g, rank, ws, true));
+    if (out) *out = &g;
     return RAD_OK;
 }
 
@@ -188,8 +208,8 @@ int ref_all_reduce(const RadArgs* a, RadStream) {
         if (y) for (int64_t i = 0; i < nel; ++i) stt(y, offlin(y, i), ldt(x, offlin(x, i)));
         return RAD_OK;
     }
-    RAD_REF_TRY(publish(a->rank, world, x, nel));
-    Group& g = group(world);
+    Group& g = group_of(a, world);
+    RAD_REF_TRY(publish(g, a->rank, world, x, nel));
     float* acc = staging(a, nel);
     for (int64_t i = 0; i < nel; ++i) {
         float s = 0.0f;
@@ -230,8 +250,8 @@ int ref_all_gather(const RadArgs* a, RadStream) {
         return RAD_OK;
     }
 
-    RAD_REF_TRY(publish(a->rank, world, x, nel));
-    Group& g = group(world);
+    Group& g = group_of(a, world);
+    RAD_REF_TRY(publish(g, a->rank, world, x, nel));
     /* Placement. `row` absent (or the whole message) is plain concatenation; present, it is
      * row-interleaved, x [rows][row] into y [rows][world][row], the form the vocab-parallel
      * candidate merge reads (one row of candidates per sampled position at one stride). */
@@ -302,8 +322,8 @@ int ref_ep_a2a_dispatch(const RadArgs* a, RadStream) {
     if (local_M > Mw) return RAD_E_SHAPE;
     if (local_M > 0 && (!ids || !ew || (grp > 0 && !scale))) return RAD_E_INVAL;
 
-    RAD_REF_TRY(join(a->rank, world, false));
-    Group& g = group();
+    Group& g = group_of(a);
+    RAD_REF_TRY(join(g, a->rank, world, false));
 
     /* Sender deduplicates local tokens -> peer ranks. */
     std::vector<int32_t> tok_to_u((size_t)(local_M * REF_MAX_RANKS), -1);
@@ -452,8 +472,8 @@ int ref_ep_a2a_combine(const RadArgs* a, RadStream) {
     const int32_t* m_tok_u     = meta + kEpMetaHdr;
     const int32_t* m_u_slots   = m_tok_u + M_cap * world;
 
-    RAD_REF_TRY(join(a->rank, world, false));
-    Group& g = group();
+    Group& g = group_of(a);
+    RAD_REF_TRY(join(g, a->rank, world, false));
 
     /* Local pre-reduce per received unique token g_u across its sorted slots, rounded once to
      * edn->dtype (matching libr4d's P2P combine push payload). */
