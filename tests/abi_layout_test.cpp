@@ -332,7 +332,8 @@ TEST(the_trunk_shard_trade_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadBuildCtx, attn_shard), (size_t)236);
     CHECK_EQ(offsetof(RadBuildCtx, dp_attn), (size_t)240);
     CHECK_EQ(offsetof(RadBuildCtx, tbo), (size_t)244);
-    CHECK_EQ(sizeof(RadBuildCtx), (size_t)248);
+    CHECK_EQ(offsetof(RadBuildCtx, dp_size), (size_t)248);
+    CHECK_EQ(sizeof(RadBuildCtx), (size_t)256);
     CHECK_EQ(offsetof(RadDeviceProps, mem_bw_bytes_per_s), (size_t)216);
 }
 

@@ -656,6 +656,21 @@ const std::vector<ConfigOpt>& config_opts() {
         opt_int("--tp", "N", "tensor-parallel ranks", &Config::tp, 1, INT32_MAX),
         opt_flag("--dp-attn", "data-parallel attention across ranks with P2P all-to-all expert-parallel MoE (requires --tp > 1)",
                  &Config::dp_attn),
+        { "--dp-size", "N",
+          "data-parallel attention groups: the --tp world splits into N groups of --tp/N ranks.\n"
+          "Attention, GDN, shared experts and the vocabulary run tensor-parallel inside a group\n"
+          "on its own sequences; routed experts are expert-parallel across the groups and\n"
+          "tensor-parallel inside each (implies --dp-attn; --dp-attn alone is --dp-size = --tp)",
+          [](const char* f, const char* v, Config* c, ParseCtx*) {
+              int64_t x = 0;
+              if (!parse_int(f, v, 1, 64, &x)) return false;
+              c->dp_size = (int)x;
+              if (x > 1) c->dp_attn = true;
+              return true;
+          },
+          [](const Config& c) {
+              return c.dp_attn ? num_s((int64_t)c.dp_groups()) : std::string("off");
+          } },
         opt_flag("--tbo", "two-microbatch overlap: hide P2P all-to-all MoE dispatch/combine behind MoE compute (requires --dp-attn)",
                  &Config::tbo),
         opt_bin("--tp-wire", "MODE",
