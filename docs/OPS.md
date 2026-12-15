@@ -406,6 +406,8 @@ Tensor-parallel all-reduce (exact and lossy `wht6`), all-gather, reduce-scatter 
 | `ar_hc_write` | `M`(range) `n` `hc` `world_size` `dtype` `wire`/opt | `y`:inout, `inj`, `h`:inout |
 | `ar_gather_hc_write` | `M`(range) `n` `hc` `top_k` `world_size` `dtype` `act`/opt `wire`/opt | `y_expert`, `expert_w`, `sorted_tok`, `shared`?, `shared_gate`?, `y`:inout, `inj`, `h`:inout |
 | `ar_ln_had_quant_i8` | `M` `n` `eps`:f64 `group` `world_size` `dtype` `wadd`:f64/opt `wire`/opt | `x`, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`? |
+| `ep_a2a_dispatch` | `world_size` `M`(range) `n_embd` `n_expert` `top_k` `group` `dtype` `slot_tok`/opt `overlap`/opt `lane`/opt | `x`?, `scale`?, `ids`?, `ew`? → `recv_x`, `recv_scale`?, `sorted`, `eoff`, `ecnt`, `recv_ew`, `meta` |
+| `ep_a2a_combine` | `world_size` `M`(range) `n_embd` `top_k` `dtype` `act`/opt `slot_tok`/opt `overlap`/opt `lane`/opt | `edn`, `recv_ew`, `meta`, `shared`?, `sgate`? → `y`? |
 | `gdn_gated_norm_had_quant_i8` | `M` `n` `head_dim` `group` `eps`:f64 `dtype` `zgrp`/opt `zblk`/opt | `x`, `z`, `w`w → `q`, `scale` |
 
 ## Vocabulary edges

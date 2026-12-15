@@ -231,7 +231,6 @@ TEST(the_draft_head_and_expert_split_fields_are_appended_past_the_old_end) {
     CHECK_EQ(offsetof(RadBuildCtx, expert_split), (size_t)208);
     CHECK_EQ(offsetof(RadBuildCtx, dspark_walk), (size_t)216);
     CHECK_EQ(offsetof(RadBuildCtx, kv_host_tokens), (size_t)224);
-    CHECK_EQ(sizeof(RadBuildCtx), (size_t)240);
 }
 
 /* ABI 43: a checkpoint inside the step. The probe's flag takes the tail padding behind gen_shape;
@@ -331,6 +330,9 @@ TEST(the_trunk_shard_trade_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadArchProbe, attn_shard_groups), (size_t)180);
     CHECK_EQ(offsetof(RadBuildCtx, trunk_shard), (size_t)232);
     CHECK_EQ(offsetof(RadBuildCtx, attn_shard), (size_t)236);
+    CHECK_EQ(offsetof(RadBuildCtx, dp_attn), (size_t)240);
+    CHECK_EQ(offsetof(RadBuildCtx, tbo), (size_t)244);
+    CHECK_EQ(sizeof(RadBuildCtx), (size_t)248);
     CHECK_EQ(offsetof(RadDeviceProps, mem_bw_bytes_per_s), (size_t)216);
 }
 
