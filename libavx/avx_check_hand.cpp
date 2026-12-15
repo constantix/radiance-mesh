@@ -5226,6 +5226,33 @@ void mqa_sparse_fp8_cases(std::vector<Hand>& hs) {
      .pi("M", 2).pi("heads", 2).pi("head_dim", 4).pi("block_size", 4)
      .pf("scale", 0.0009765625).ps("dtype", "bf16").ps("kv_dtype", "bf16");
     hs.push_back(std::move(r));
+static void ep_a2a_cases(std::vector<Hand>& hs) {
+    const int64_t M = 3, K = 2, ne = 8;
+    std::vector<int32_t> meta(32 + M * (1 + K + 1), -1);
+    std::memset(meta.data(), 0, 32 * sizeof(int32_t));
+    meta[0] = 2; meta[16] = 2; meta[24] = 2; meta[25] = 4;
+    meta[26] = (int32_t)M; meta[27] = (int32_t)M; meta[28] = 1; meta[29] = (int32_t)K;
+    int32_t* m_tok_u = meta.data() + 32;
+    m_tok_u[0] = 0; m_tok_u[1] = -1; m_tok_u[2] = 1;
+    int32_t* m_u_slots = m_tok_u + M;
+    m_u_slots[0 * K + 0] = 0; m_u_slots[0 * K + 1] = 2;
+    m_u_slots[1 * K + 0] = 1; m_u_slots[1 * K + 1] = 3;
+
+    std::vector<float> edn(M * K * ne, 0.0f);
+    for (int64_t r = 0; r < 4; ++r)
+        for (int64_t c = 0; c < ne; ++c) edn[(size_t)(r * ne + c)] = 0.25f * (float)(r + 1) + 0.1f * (float)c;
+    const float rew[6] = { 0.6f, 0.4f, 0.5f, 0.5f, 0.0f, 0.0f };
+
+    Hand h("ep_a2a_combine world 1 with shared sigmoid", "ep_a2a_combine", 4e-3);
+    h.dense(RAD_BF16, { M * K, ne }, [&](int64_t i) { return edn[(size_t)i]; })
+     .dense(RAD_F32, { M * K }, [&](int64_t i) { return rew[i]; })
+     .raw(RAD_I32, { (int64_t)meta.size() }, meta.data())
+     .dense(RAD_BF16, { M, ne }, [](int64_t i) { return 0.125f * (float)(i % 7); })
+     .dense(RAD_BF16, { M, 1 }, [](int64_t i) { return (float)i - 0.5f; })
+     .dense(RAD_BF16, { M, ne }, [](int64_t) { return 0.0f; }, true)
+     .pi("world_size", 1).pi("M", M).pi("n_embd", ne).pi("top_k", K)
+     .ps("dtype", "bf16").ps("act", "sigmoid").pi("slot_tok", M).pi("overlap", 0).pi("lane", 1);
+    hs.push_back(std::move(h));
 }
 
 }  // namespace
@@ -5233,6 +5260,7 @@ void mqa_sparse_fp8_cases(std::vector<Hand>& hs) {
 bool hand_cases(const Check& ck) {
     std::vector<Hand> hs;
     shape_cases(hs);
+    ep_a2a_cases(hs);
     mla_latent_cases(hs);
     mla_sparse_i8_cases(hs);
     mqa_sparse_fp8_cases(hs);

@@ -838,4 +838,41 @@ extern "C" int r4d_shape_router_sigmoid_gemm_topk_scatter(const RadParam* p, int
     };
     R4D_PICK(l);
 }
+
+extern "C" int r4d_shape_ep_a2a_dispatch(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t W = pi(p, n_p, "world_size", 1), M = pi(p, n_p, "M"),
+                  ne = pi(p, n_p, "n_embd"), nexp = pi(p, n_p, "n_expert"),
+                  K = pi(p, n_p, "top_k"), grp = pi(p, n_p, "group", 0);
+    if (W <= 0 || M <= 0 || ne <= 0 || nexp <= 0 || K <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, ne),
+        grp > 0 ? opd((uint32_t)RAD_F32, M, ne / grp) : opd_none(),
+        opd_idx(M, K, W * nexp, 0),
+        opd((uint32_t)RAD_F32, M, K),
+        opd(D, M, ne),
+        grp > 0 ? opd((uint32_t)RAD_F32, M, ne / grp) : opd_none(),
+        opd_idx(M * K, 1, 1, 0),
+        opd_idx(nexp + 1, 1, 1, 0),
+        opd_idx(nexp, 1, 1, 0),
+        opd((uint32_t)RAD_F32, M * K),
+        opd_idx(32 + M * (W + K + 1), 1, 1, 0),
+    };
+    R4D_PICK(l);
+}
+extern "C" int r4d_shape_ep_a2a_combine(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t W = pi(p, n_p, "world_size", 1), M = pi(p, n_p, "M"),
+                  ne = pi(p, n_p, "n_embd"), K = pi(p, n_p, "top_k");
+    if (W <= 0 || M <= 0 || ne <= 0 || K <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M * K, ne),
+        opd((uint32_t)RAD_F32, M * K),
+        opd_idx(32 + M * (W + K + 1), 1, 1, 0),
+        opd(D, M, ne),
+        opd(D, M, 1),
+        opd(D, M, ne),
+    };
+    R4D_PICK(l);
+}
 #undef R4D_PICK
