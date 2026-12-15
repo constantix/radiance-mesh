@@ -3701,11 +3701,17 @@ int Engine::start() {
         }
         const int64_t mlen = cfg_.max_ctx > 0 ? cfg_.max_ctx : meta_.n_ctx_train;
         const int64_t lent = lending_ ? ranks_[0]->mover.flex_capacity() : 0;
+        /* Under DP attention each group holds its own sequences' cache: the server's capacity is
+         * every group's pool. */
+        const int groups = cfg_.dp_attn ? cfg_.dp_groups() : 1;
         if (bytes > 0)
             decide("kv cache",
-                   fmt("%s a card: %lld tokens, %.1f sessions at %lld", humanb(bytes).c_str(),
+                   fmt("%s a card: %lld tokens, %.1f sessions at %lld%s", humanb(bytes).c_str(),
                        (long long)tokens, mlen > 0 ? (double)tokens / (double)mlen : 0.0,
-                       (long long)mlen),
+                       (long long)mlen,
+                       groups > 1 ? fmt(" a DP group; %lld tokens over %d groups",
+                                        (long long)tokens * groups, groups).c_str()
+                                  : ""),
                    fmt("%s of it is per-sequence state; %s", humanb(state).c_str(),
                        lent > 0 ? fmt("up to %s is lent to the experts while no request holds it",
                                       humanb(lent).c_str()).c_str()
