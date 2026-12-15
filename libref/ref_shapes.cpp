@@ -2847,6 +2847,35 @@ SHAPE_FN(all_gather) {
     return Opd().t(D, { numel }).t(D, { numel * W }).finish("all_gather", operand, out);
 }
 
+SHAPE_FN(ep_a2a_dispatch) {
+    const int64_t W = GD("world_size", 1), M = G("M"), ne = G("n_embd"), nexp = G("n_expert"),
+                  K = G("top_k"), grp = GD("group", 0);
+    if (W <= 0 || M <= 0 || ne <= 0 || nexp <= 0 || K <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t(D, { M, ne });
+    if (grp > 0) {
+        if (ne % grp) return RAD_E_UNSUPPORTED;
+        o.f32({ M, ne / grp });
+    } else {
+        o.skip();
+    }
+    o.idx({ M, K }, W * nexp).f32({ M, K });
+    o.t(D, { M, ne });
+    if (grp > 0) o.f32({ M, ne / grp }); else o.skip();
+    o.i32({ M * K }).i32({ nexp + 1 }).i32({ nexp }).f32({ M * K }).i32({ 32 + M * (W + K + 1) });
+    return o.finish("ep_a2a_dispatch", operand, out);
+}
+
+SHAPE_FN(ep_a2a_combine) {
+    const int64_t W = GD("world_size", 1), M = G("M"), ne = G("n_embd"), K = G("top_k");
+    if (W <= 0 || M <= 0 || ne <= 0 || K <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M * K, ne }).f32({ M * K }).i32({ 32 + M * (W + K + 1) })
+        .t(D, { M, ne }).t(D, { M, 1 }).t(D, { M, ne })
+        .finish("ep_a2a_combine", operand, out);
+}
+
 /* ================================================================== vocabulary edges */
 
 SHAPE_FN(embed_lookup) {

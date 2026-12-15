@@ -1482,6 +1482,14 @@ static const RadConstraint cArWht6Lane[] = {
     C_EQ("world_size", 2), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16"), C_DIV("numel", 64),
     C_EQ("overlap", 1), C_P2P,
 };
+static const RadConstraint cEpA2aDisp2[] = { C_EQ("world_size", 2), C_IN("dtype", "i8 e4m3 fp8 bf16 fp16 f16"), C_P2P };
+static const RadConstraint cEpA2aDisp3[] = { C_EQ("world_size", 3), C_IN("dtype", "i8 e4m3 fp8 bf16 fp16 f16"), C_P2P };
+static const RadConstraint cEpA2aDisp4[] = { C_EQ("world_size", 4), C_IN("dtype", "i8 e4m3 fp8 bf16 fp16 f16"), C_P2P };
+static const RadConstraint cEpA2aDisp8[] = { C_EQ("world_size", 8), C_IN("dtype", "i8 e4m3 fp8 bf16 fp16 f16"), C_P2P };
+static const RadConstraint cEpA2aComb2[] = { C_EQ("world_size", 2), C_IN("dtype", "bf16 fp16 f16 fp32 f32"), C_P2P };
+static const RadConstraint cEpA2aComb3[] = { C_EQ("world_size", 3), C_IN("dtype", "bf16 fp16 f16 fp32 f32"), C_P2P };
+static const RadConstraint cEpA2aComb4[] = { C_EQ("world_size", 4), C_IN("dtype", "bf16 fp16 f16 fp32 f32"), C_P2P };
+static const RadConstraint cEpA2aComb8[] = { C_EQ("world_size", 8), C_IN("dtype", "bf16 fp16 f16 fp32 f32"), C_P2P };
 /* DIV 32, not 96: the three-rank split is uneven in whole groups (r4d_rad_ar_twoshot_3rank_ti8). */
 static const RadConstraint cArTi8Ts3[] = {
     C_EQ("world_size", 3), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16"), C_DIV("numel", 32),
@@ -5174,6 +5182,47 @@ ROW_DEV("ar_twoshot_4rank_ti8_lane", "all_reduce", "ar",
     "bf16 / fp16 payload, int8 + fp16 scale + u32 record per group on the wire, fp32 accumulate in ascending rank order, bit-identical across ranks and to the wide row",
     R4D_PRIO_AR_ONESHOT + 1, cArTi8Ts4Lane, ROW(tArTs4Lane), nullptr, r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_twoshot_4rank_ti8, nullptr, nullptr, nullptr, r4d_shape_all_reduce),
 
+ROW_DEV("ep_a2a_dispatch_2rank", "ep_a2a_dispatch", "ar",
+    "deduplicated P2P all-to-all dispatch across 2 ranks over P2P IPC scratch",
+    "world_size 2, all peer-accessible, 16-byte aligned rows; cudagraph-safe",
+    "i8 / fp8 / bf16 / f16 payload, ascending sender-rank token order",
+    R4D_PRIO_ONLY, cEpA2aDisp2, NOTUNE, r4d_rad_ep_a2a_init, r4d_rad_ep_a2a_fini, r4d_rad_ep_a2a_dispatch, nullptr, nullptr, nullptr, r4d_shape_ep_a2a_dispatch),
+ROW_DEV("ep_a2a_dispatch_3rank", "ep_a2a_dispatch", "ar",
+    "deduplicated P2P all-to-all dispatch across 3 ranks over P2P IPC scratch",
+    "world_size 3, all peer-accessible, 16-byte aligned rows; cudagraph-safe",
+    "i8 / fp8 / bf16 / f16 payload, ascending sender-rank token order",
+    R4D_PRIO_ONLY, cEpA2aDisp3, NOTUNE, r4d_rad_ep_a2a_init, r4d_rad_ep_a2a_fini, r4d_rad_ep_a2a_dispatch, nullptr, nullptr, nullptr, r4d_shape_ep_a2a_dispatch),
+ROW_DEV("ep_a2a_dispatch_4rank", "ep_a2a_dispatch", "ar",
+    "deduplicated P2P all-to-all dispatch across 4 ranks over P2P IPC scratch",
+    "world_size 4, all peer-accessible, 16-byte aligned rows; cudagraph-safe",
+    "i8 / fp8 / bf16 / f16 payload, ascending sender-rank token order",
+    R4D_PRIO_ONLY, cEpA2aDisp4, NOTUNE, r4d_rad_ep_a2a_init, r4d_rad_ep_a2a_fini, r4d_rad_ep_a2a_dispatch, nullptr, nullptr, nullptr, r4d_shape_ep_a2a_dispatch),
+ROW_DEV("ep_a2a_dispatch_8rank", "ep_a2a_dispatch", "ar",
+    "deduplicated P2P all-to-all dispatch across 8 ranks over P2P IPC scratch",
+    "world_size 8, all peer-accessible, 16-byte aligned rows; cudagraph-safe",
+    "i8 / fp8 / bf16 / f16 payload, ascending sender-rank token order",
+    R4D_PRIO_ONLY, cEpA2aDisp8, NOTUNE, r4d_rad_ep_a2a_init, r4d_rad_ep_a2a_fini, r4d_rad_ep_a2a_dispatch, nullptr, nullptr, nullptr, r4d_shape_ep_a2a_dispatch),
+ROW_DEV("ep_a2a_combine_2rank", "ep_a2a_combine", "ar",
+    "pre-reduced P2P all-to-all combine across 2 ranks over P2P IPC scratch",
+    "world_size 2, all peer-accessible, 16-byte aligned rows; cudagraph-safe",
+    "bf16 / f16 / f32 accumulate in ascending slot and peer order",
+    R4D_PRIO_ONLY, cEpA2aComb2, NOTUNE, r4d_rad_ep_a2a_init, r4d_rad_ep_a2a_fini, r4d_rad_ep_a2a_combine, nullptr, nullptr, nullptr, r4d_shape_ep_a2a_combine),
+ROW_DEV("ep_a2a_combine_3rank", "ep_a2a_combine", "ar",
+    "pre-reduced P2P all-to-all combine across 3 ranks over P2P IPC scratch",
+    "world_size 3, all peer-accessible, 16-byte aligned rows; cudagraph-safe",
+    "bf16 / f16 / f32 accumulate in ascending slot and peer order",
+    R4D_PRIO_ONLY, cEpA2aComb3, NOTUNE, r4d_rad_ep_a2a_init, r4d_rad_ep_a2a_fini, r4d_rad_ep_a2a_combine, nullptr, nullptr, nullptr, r4d_shape_ep_a2a_combine),
+ROW_DEV("ep_a2a_combine_4rank", "ep_a2a_combine", "ar",
+    "pre-reduced P2P all-to-all combine across 4 ranks over P2P IPC scratch",
+    "world_size 4, all peer-accessible, 16-byte aligned rows; cudagraph-safe",
+    "bf16 / f16 / f32 accumulate in ascending slot and peer order",
+    R4D_PRIO_ONLY, cEpA2aComb4, NOTUNE, r4d_rad_ep_a2a_init, r4d_rad_ep_a2a_fini, r4d_rad_ep_a2a_combine, nullptr, nullptr, nullptr, r4d_shape_ep_a2a_combine),
+ROW_DEV("ep_a2a_combine_8rank", "ep_a2a_combine", "ar",
+    "pre-reduced P2P all-to-all combine across 8 ranks over P2P IPC scratch",
+    "world_size 8, all peer-accessible, 16-byte aligned rows; cudagraph-safe",
+    "bf16 / f16 / f32 accumulate in ascending slot and peer order",
+    R4D_PRIO_ONLY, cEpA2aComb8, NOTUNE, r4d_rad_ep_a2a_init, r4d_rad_ep_a2a_fini, r4d_rad_ep_a2a_combine, nullptr, nullptr, nullptr, r4d_shape_ep_a2a_combine),
+
 /* ---------------------------------------------------------------------------------- GEMM ---- */
 ROW_DEV("gemm_bf16_nt_m16", "gemm_nt", "gemm",
     "skinny GEMM C[M,N] = A[M,K] @ W[N,K]^T, split-K reduced in LDS",
@@ -6627,6 +6676,7 @@ RadInitFn host_init_for(RadInitFn f) {
     if (f == r4d_rad_ar_win_init)         return r4d_rad_ar_win_host_init;
     if (f == r4d_rad_ar_ln_win_init)      return r4d_rad_ar_ln_win_host_init;
     if (f == r4d_rad_ar_hc_wide_win_init) return r4d_rad_ar_hc_wide_win_host_init;
+    if (f == r4d_rad_ep_a2a_init)         return r4d_rad_ep_a2a_host_init;
     return nullptr;
 }
 
@@ -7038,7 +7088,8 @@ extern "C" int rad_kernel_collective(int i) {
                       k->init == r4d_rad_ar_mhc_wide_host_init ||
                       k->init == r4d_rad_ar_win_host_init ||
                       k->init == r4d_rad_ar_ln_win_host_init ||
-                      k->init == r4d_rad_ar_hc_wide_win_host_init;
+                      k->init == r4d_rad_ar_hc_wide_win_host_init ||
+                      k->init == r4d_rad_ep_a2a_host_init;
     if (!coll) return 0;
     /* The rows that end the engine's link hold themselves, through `link_gate`, as soon as the
      * peers' pushes have landed over P2P (RAD_LINK_ENDED); through the host mailbox they leave it
@@ -7062,6 +7113,7 @@ extern "C" int rad_kernel_collective(int i) {
         r4d_rad_ar_mhc_post_collapse_rmsnorm,
         r4d_rad_ar_mhc_post_4rank,
         r4d_rad_ar_hc_write_6rank, r4d_rad_ar_gather_hc_write_6rank,
+        r4d_rad_ep_a2a_dispatch, r4d_rad_ep_a2a_combine,
     };
     for (RadLaunchFn f : kReleasing)
         if (k->launch == f) return 2;
