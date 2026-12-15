@@ -975,6 +975,11 @@ private:
     int  advance_rank(int ri, Scheduler& sched, int mode, int round, bool from_proposal,
                       int rows = -1);
     int  issue_serial_drafter_dp(int step);
+    void dp_publish_step();
+    /* Under --dp-attn: the ranks of one DP group (Config::tp_inner), and a rank's group leader,
+     * which holds the group's Rank::DpState. */
+    int    dp_tp() const;
+    size_t dp_lead_of(size_t ri) const;
     int  finish_serial_drafter_dp(int ri);
     RadEvent step_end_ = nullptr;
     /* The sampled ids' copy, ahead of the drafter's passes (collect_issue's `fence`). */
