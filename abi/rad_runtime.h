@@ -1023,6 +1023,11 @@ int rad_ckpt_snap(RadCtx* c, rad_kvgroup group, int layer);
 
 /* ================================================================== run-phase queries */
 const RadBatch* rad_batch(RadCtx* c);
+/* Data-parallel attention + A2A MoE step coordination (`world_tok` is the sum of batch->n_tok
+ * across all DP ranks; `tbo_mb_tok(c, mb, world)` returns rank-local or world microbatch token
+ * counts when `--tbo` splits the step, 0 when inactive). */
+int64_t rad_dp_world_tok(RadCtx* c);
+int64_t rad_dp_tbo_tok(RadCtx* c, int mb, int world);
 /* The position of model layer `layer` among `group`'s bound layers, or -1 when this rank has no
  * pool for it or the group does not hold the layer: the lookup a RAD_KV operand makes, and the
  * index of the layer's host mirror row. Bound layers need not be contiguous. */

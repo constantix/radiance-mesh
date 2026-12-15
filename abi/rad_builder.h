@@ -356,6 +356,9 @@ typedef struct RadBuildCtx {
     int64_t  kv_host_tokens;
     int      trunk_shard;   /* --shard-trunk resolved: shard replicated FFN across ranks */
     int      attn_shard;    /* --shard-attn resolved: shard attention heads across attn_world */
+    /* ---- appended for DP attention + P2P all-to-all EP MoE + TBO */
+    int      dp_attn;       /* --dp-attn: nonzero enables DP attention + A2A EP MoE across world_size */
+    int      tbo;           /* --tbo: nonzero enables two-microbatch overlap around MoE A2A */
 } RadBuildCtx;
 
 /* The most instances (engine ranks) one process holds at once; every slot is below it. */
