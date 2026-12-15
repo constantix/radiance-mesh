@@ -480,6 +480,9 @@ public:
      * when `status` is given, a step-wide or device build failure writes its error code there
      * (a per-request build failure closes the offending request and leaves *status RAD_OK). */
     const RadBatch* step(int* status = nullptr);
+    /* Zero-token batch on this scheduler's slab for an idle DP rank participating in
+     * lockstep EP collectives without opening a scheduler step. */
+    const RadBatch* idle_batch(int step, int draft_pass = 0);
 
     /* ---------------------------------------------------- the next step, before this one commits
      *

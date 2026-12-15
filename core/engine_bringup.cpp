@@ -1214,6 +1214,8 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.draft_tree = draft_tree_ ? 1 : 0;
     bc.trunk_shard = trunk_shard_;
     bc.attn_shard = attn_shard_;
+    bc.dp_attn    = cfg_.dp_attn ? 1 : 0;
+    bc.tbo        = cfg_.tbo ? 1 : 0;
     bc.tp_wire_lossy = cfg_.tp_wire_exact ? 0 : 1;
     /* The engine always states the KV dtype. RAD_DT_INVALID (zero) remains valid in the ABI for
      * other callers and means the plugin's default. */
@@ -1746,6 +1748,25 @@ int Engine::declare() {
         attn_shard_  = eval_shard("--shard-attn", pb.attn_shard_ok, attn_world, cfg_.shard_attn,
                                   pb.attn_shard_bytes, pb.attn_shard_ar_bytes,
                                   pb.attn_shard_ar_hops);
+        if (cfg_.dp_attn) {
+            if (cfg_.tp < 2) {
+                RAD_ERR("--dp-attn requires --tp >= 2");
+                return RAD_E_INVAL;
+            }
+            if (!cfg_.checkpoint_dir.empty()) {
+                RAD_ERR("--dp-attn does not support --checkpoint-dir yet; omit --checkpoint-dir "
+                        "to keep checkpoints in host RAM");
+                return RAD_E_INVAL;
+            }
+            trunk_shard_ = 0;
+            attn_shard_ = 0;
+            decide("--dp-attn", "on", "data-parallel attention across ranks + P2P all-to-all EP MoE");
+            if (cfg_.tbo)
+                decide("--tbo", "on", "two-microbatch overlap around P2P all-to-all MoE");
+        } else if (cfg_.tbo) {
+            RAD_ERR("--tbo requires --dp-attn");
+            return RAD_E_INVAL;
+        }
     }
     /* Trees: a block drafter's proposals verified as a tree, where the model's plugin measured a
      * gain with one (RadArchProbe::tree_pays; the Gemma 4 31B with DFlash2: +7% single-stream

@@ -126,7 +126,7 @@ int Engine::configure_kv() {
     for (auto& r : ranks_) {
         LogRank lr(r->index);
         RAD_TRY(rad_dev_set(r->device));   /* allocates on the current device; see plan() */
-        if (ranks_.size() > 1) {
+        if (!cfg_.dp_attn && ranks_.size() > 1) {
             const int64_t own = r->kv.paged_tokens(r->pools.kv().avail());
             if (own > least && own != KVManager::kUnboundedTokens)
                 RAD_INFO("kv: rank %d could page %lld tokens and carves %lld, the least rank's, so "

@@ -655,6 +655,10 @@ const std::vector<ConfigOpt>& config_opts() {
                 [](const Config& c) { return joined_vec(c.kernel_hierarchy, "every library found"); }),
 
         opt_int("--tp", "N", "tensor-parallel ranks", &Config::tp, 1, INT32_MAX),
+        opt_flag("--dp-attn", "data-parallel attention across ranks with P2P all-to-all expert-parallel MoE (requires --tp > 1)",
+                 &Config::dp_attn),
+        opt_flag("--tbo", "two-microbatch overlap: hide P2P all-to-all MoE dispatch/combine behind MoE compute (requires --dp-attn)",
+                 &Config::tbo),
         opt_bin("--tp-wire", "MODE",
                 "cross-rank all-reduce payload: exact (default) or wht6, a\n"
                 "lossy wire: rotated 6-bit at 2 ranks, tiered int8 at 3\n"

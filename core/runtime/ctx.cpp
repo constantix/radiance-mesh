@@ -1121,6 +1121,13 @@ uint64_t Ctx::pass_key(const RadBatch* b) const {
     mix((uint64_t)level_);
     mix(dense_epoch_);
     mix(domain_epoch_.load(std::memory_order_relaxed));
+    if (dp_world_tok_ >= 0) {
+        mix((uint64_t)dp_world_tok_);
+        mix((uint64_t)dp_local_mb_[0]);
+        mix((uint64_t)dp_local_mb_[1]);
+        mix((uint64_t)dp_world_mb_[0]);
+        mix((uint64_t)dp_world_mb_[1]);
+    }
     ptr(arena_.base());
     mix((lane1_ ? 1u : 0u) | (host_touch_pending_[0] ? 2u : 0u) | (host_touch_pending_[1] ? 4u : 0u) |
         (scratch_open_[0] ? 8u : 0u) | (scratch_open_[1] ? 16u : 0u));
