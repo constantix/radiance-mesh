@@ -153,8 +153,10 @@ int Engine::run_server() {
     if (cfg_.dp_attn && !ranks_.empty()) {
         std::vector<Scheduler*> dp_scheds;
         std::vector<const IdleTiers*> dp_tiers;
+        /* One scheduler a DP group, on the group's leader; the members hold none. */
         for (auto& rk : ranks_) {
-            dp_scheds.push_back(rk->dp ? &rk->dp->sched : &sched_);
+            if (!rk->dp) continue;
+            dp_scheds.push_back(&rk->dp->sched);
             dp_tiers.push_back(&rk->tiers);
         }
         sched_bridge.set_dp(std::move(dp_scheds), std::move(dp_tiers), [this] { dp_wake(); });

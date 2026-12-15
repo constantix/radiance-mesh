@@ -1228,6 +1228,7 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.attn_shard = attn_shard_;
     bc.dp_attn    = cfg_.dp_attn ? 1 : 0;
     bc.tbo        = cfg_.tbo ? 1 : 0;
+    bc.dp_size    = cfg_.dp_attn ? cfg_.dp_groups() : 0;
     bc.tp_wire_lossy = cfg_.tp_wire_exact ? 0 : 1;
     /* The engine always states the KV dtype. RAD_DT_INVALID (zero) remains valid in the ABI for
      * other callers and means the plugin's default. */
@@ -1766,6 +1767,11 @@ int Engine::declare() {
                 RAD_ERR("--dp-attn requires --tp >= 2");
                 return RAD_E_INVAL;
             }
+            if (cfg_.dp_groups() < 2 || cfg_.tp % cfg_.dp_groups() != 0) {
+                RAD_ERR("--dp-size %d must be at least 2 and divide --tp %d", cfg_.dp_groups(),
+                        cfg_.tp);
+                return RAD_E_INVAL;
+            }
             if (!cfg_.checkpoint_dir.empty()) {
                 RAD_ERR("--dp-attn does not support --checkpoint-dir yet; omit --checkpoint-dir "
                         "to keep checkpoints in host RAM");
@@ -1773,7 +1779,10 @@ int Engine::declare() {
             }
             trunk_shard_ = 0;
             attn_shard_ = 0;
-            decide("--dp-attn", "on", "data-parallel attention across ranks + P2P all-to-all EP MoE");
+            decide("--dp-attn", "on",
+                   fmt("%d DP attention group%s of TP%d + P2P all-to-all EP%d MoE",
+                       cfg_.dp_groups(), cfg_.dp_groups() == 1 ? "" : "s", cfg_.tp_inner(),
+                       cfg_.dp_groups()).c_str());
             if (cfg_.tbo)
                 decide("--tbo", "on", "two-microbatch overlap around P2P all-to-all MoE");
         } else if (cfg_.tbo) {
