@@ -6,10 +6,13 @@
  *   3. Exact round-trip weighted combination vs direct ground truth for both act="sigmoid" and
  *      act="none" with shared-expert fold in bf16.
  *   4. Cross-backend parity between libref and libavx at world_size=1.
+ *   5. A 2x2 DP-attention mesh (rad::comm_of): TP-pair all-reduces and EP-column all-to-alls
+ *      keyed apart by the registry, with one DP pair idle, every op in flight at once.
  */
 #include "rad_test.h"
 #include "rad_plugin.h"
 #include "plugin/registry.h"
+#include "rad_core.h"
 
 #include <cmath>
 #include <cstdint>
@@ -282,4 +285,226 @@ TEST(ep_a2a_world1_matches_between_libref_and_libavx) {
         const float err = std::fabs(ref_y[0][i] - avx_y[0][i]);
         CHECK(err <= 1e-4f);
     }
+}
+
+/* The mesh's communicators: rank r of a dp x tp world is TP rank r % tp of DP group r / tp, and
+ * the all-to-all runs across groups between ranks of equal TP rank. Pure DP (one rank a group) and
+ * a world without DP attention keep the engine's whole world. */
+TEST(comm_of_maps_a_dp_tp_mesh_into_pairs_and_columns) {
+    RadBuildCtx c{};
+    c.world_size = 4;
+    c.dp_attn = 1;
+    c.dp_size = 2;
+    for (int r = 0; r < 4; ++r) {
+        c.rank = r;
+        const Comm tp = comm_of(c, "all_reduce");
+        CHECK_EQ(tp.rank, r % 2);
+        CHECK_EQ(tp.world, 2);
+        CHECK_EQ(tp.sub, r / 2);
+        const Comm ep = comm_of(c, "ep_a2a_dispatch");
+        CHECK_EQ(ep.rank, r / 2);
+        CHECK_EQ(ep.world, 2);
+        CHECK_EQ(ep.sub, 128 + r % 2);
+    }
+    CHECK_EQ(rad_build_tp_inner(&c), 2);
+    CHECK_EQ(rad_build_dp_size(&c), 2);
+    c.dp_size = 0;   /* --dp-attn alone: every rank its own group */
+    c.rank = 3;
+    CHECK_EQ(rad_build_tp_inner(&c), 1);
+    CHECK_EQ(comm_of(c, "ep_a2a_combine").rank, 3);
+    CHECK_EQ(comm_of(c, "ep_a2a_combine").world, 4);
+    CHECK_EQ(comm_of(c, "all_reduce").world, 1);
+    c.dp_attn = 0;
+    const Comm whole = comm_of(c, "ep_a2a_combine");
+    CHECK_EQ(whole.rank, 3);
+    CHECK_EQ(whole.world, 4);
+    CHECK_EQ(whole.sub, -1);
+}
+
+/* DP2 x TP2 on libref, through the registry's own init (Registry::init_instance keys each
+ * sub-group's rendezvous). DP group 0 (ranks 0, 1) holds three tokens, group 1 (ranks 2, 3) none.
+ * Each column's ranks dispatch their group's tokens to the expert owners, each TP rank computes a
+ * share of every expert (a quarter and three quarters), combine returns the shares with half the
+ * shared expert each, and the pair's all-reduce sums them into the model's output. */
+TEST(ep_a2a_2x2_mesh_pairs_reduce_columns_exchange_with_idle_pair) {
+    Registry reg;
+    REQUIRE(load_lib(reg, "libref"));
+    reg.set_tp_group(7);
+    const int W = 4, DP = 2;
+    const int64_t ne = 128, nexp = 4, K = 3, grp = 128;
+    const int64_t Tg[2] = { 3, 0 };
+    const int64_t Mw = Tg[0] + Tg[1];
+    RadBuildCtx bc{};
+    bc.world_size = W;
+    bc.dp_attn = 1;
+    bc.dp_size = DP;
+
+    Geometry gd;
+    gd.set_i("world_size", DP); gd.set_i("M", Mw); gd.set_i("n_embd", ne);
+    gd.set_i("n_expert", nexp); gd.set_i("top_k", K); gd.set_i("group", grp);
+    gd.set_s("dtype", "i8"); gd.set_i("slot_tok", Mw); gd.set_i("overlap", 0); gd.set_i("lane", 0);
+    Geometry gc;
+    gc.set_i("world_size", DP); gc.set_i("M", Mw); gc.set_i("n_embd", ne); gc.set_i("top_k", K);
+    gc.set_s("dtype", "bf16"); gc.set_s("act", "sigmoid"); gc.set_i("slot_tok", Mw);
+    gc.set_i("overlap", 0); gc.set_i("lane", 1);
+    Geometry ga;
+    ga.set_i("world_size", W / DP); ga.set_i("numel", Mw * ne); ga.set_s("dtype", "bf16");
+    ga.set_i("exact", 1);
+
+    std::vector<Resolved> rd((size_t)W), rcmb((size_t)W), rar((size_t)W);
+    for (int r = 0; r < W; ++r) {
+        bc.rank = r;
+        struct { const char* op; const Geometry* g; Resolved* out; } ops[3] = {
+            { "ep_a2a_dispatch", &gd, &rd[(size_t)r] },
+            { "ep_a2a_combine", &gc, &rcmb[(size_t)r] },
+            { "all_reduce", &ga, &rar[(size_t)r] } };
+        for (auto& o : ops) {
+            *o.out = reg.resolve(o.op, *o.g, RAD_DOMAIN_HOST);
+            REQUIRE(o.out->row != nullptr && o.out->row->info != nullptr);
+            const Comm cm = comm_of(bc, o.op);
+            o.out->comm_rank = cm.rank;
+            o.out->comm_world = cm.world;
+            o.out->comm_sub = cm.sub;
+        }
+    }
+    /* Every init at once: a collective's init may wait for its peers. */
+    {
+        std::vector<int> st((size_t)W * 3, RAD_OK);
+        std::vector<std::thread> th;
+        for (int r = 0; r < W; ++r)
+            th.emplace_back([&, r] {
+                Resolved* rs[3] = { &rd[(size_t)r], &rcmb[(size_t)r], &rar[(size_t)r] };
+                for (int i = 0; i < 3; ++i)
+                    st[(size_t)r * 3 + (size_t)i] =
+                        reg.init_instance(*rs[i], rs[i]->comm_rank, rs[i]->comm_world);
+            });
+        for (auto& t : th) t.join();
+        for (int s : st) REQUIRE_EQ(s, RAD_OK);
+    }
+
+    struct RankState {
+        TensorBuf x, scale, ids, ew, recv_x, recv_s, sorted, eoff, ecnt, recv_ew, meta, edn;
+        TensorBuf sh, sgate, y;
+    };
+    std::vector<RankState> rs((size_t)W);
+    std::vector<std::vector<float>> want((size_t)DP);
+    for (int r = 0; r < W; ++r) {
+        const int dg = r / (W / DP), tr = r % (W / DP);
+        const int64_t T = Tg[dg];
+        auto& S = rs[(size_t)r];
+        if (T > 0) {
+            S.x = TensorBuf(RAD_I8, { T, ne });
+            S.scale = TensorBuf(RAD_F32, { T, ne / grp });
+            S.ids = TensorBuf(RAD_I32, { T, K });
+            S.ew = TensorBuf(RAD_F32, { T, K });
+            S.sh = TensorBuf(RAD_BF16, { T, ne });
+            S.sgate = TensorBuf(RAD_BF16, { T, 1 });
+            S.y = TensorBuf(RAD_BF16, { T, ne });
+            if (tr == 0) want[(size_t)dg].assign((size_t)(T * ne), 0.0f);
+            for (int64_t t = 0; t < T; ++t) {
+                /* A pair's ranks hold the same tokens and routing (the replicated router). */
+                for (int64_t c = 0; c < ne; ++c)
+                    S.x.i8()[t * ne + c] = (int8_t)(((dg * 13 + t * 7 + c * 3) % 41) - 20);
+                S.scale.f32()[t] = 0.05f * (float)(1 + (dg + t) % 5);
+                for (int64_t k = 0; k < K; ++k) {
+                    S.ids.i32()[t * K + k] = (int32_t)(((t + k) % DP) * nexp + (t * 2 + k) % nexp);
+                    S.ew.f32()[t * K + k] = 0.25f + 0.125f * (float)k;
+                }
+                const float g0 = -0.3f + 0.4f * (float)((dg + t) % 4);
+                S.sgate.u16()[t] = rad_f32_to_bf16(g0);
+                const float gf = 1.0f / (1.0f + std::exp(-rad_bf16_to_f32(S.sgate.u16()[t])));
+                for (int64_t c = 0; c < ne; ++c) {
+                    const float shv = 0.1f * (float)((dg + t + c) % 5);
+                    /* Each TP rank holds half the shared expert's output. */
+                    S.sh.u16()[t * ne + c] = rad_f32_to_bf16(0.5f * shv);
+                    if (tr != 0) continue;
+                    float routed = 0.0f;
+                    for (int64_t k = 0; k < K; ++k) {
+                        const int32_t gid = S.ids.i32()[t * K + k];
+                        const float xv = (float)S.x.i8()[t * ne + c] * S.scale.f32()[t];
+                        routed += S.ew.f32()[t * K + k] * xv * (1.0f + 0.1f * (float)gid);
+                    }
+                    want[(size_t)dg][(size_t)(t * ne + c)] = routed + shv * gf;
+                }
+            }
+        } else {
+            S.x.set_zero_rows(RAD_I8, ne);
+            S.scale.set_zero_rows(RAD_F32, ne / grp);
+            S.ids.set_zero_rows(RAD_I32, K);
+            S.ew.set_zero_rows(RAD_F32, K);
+            S.sh.set_zero_rows(RAD_BF16, ne);
+            S.sgate.set_zero_rows(RAD_BF16, 1);
+            S.y.set_zero_rows(RAD_BF16, ne);
+        }
+        S.recv_x = TensorBuf(RAD_I8, { Mw, ne });
+        S.recv_s = TensorBuf(RAD_F32, { Mw, ne / grp });
+        S.sorted = TensorBuf(RAD_I32, { Mw * K });
+        S.eoff = TensorBuf(RAD_I32, { nexp + 1 });
+        S.ecnt = TensorBuf(RAD_I32, { nexp });
+        S.recv_ew = TensorBuf(RAD_F32, { Mw * K });
+        S.meta = TensorBuf(RAD_I32, { 32 + Mw * (DP + K + 1) });
+        S.edn = TensorBuf(RAD_BF16, { Mw * K, ne });
+    }
+
+    std::vector<int> rc((size_t)W, RAD_OK);
+    auto body = [&](int r) {
+        auto& S = rs[(size_t)r];
+        const Resolved& D = rd[(size_t)r];
+        const RadTensor td[11] = { S.x.t, S.scale.t, S.ids.t, S.ew.t, S.recv_x.t, S.recv_s.t,
+                                   S.sorted.t, S.eoff.t, S.ecnt.t, S.recv_ew.t, S.meta.t };
+        RadArgs ad{};
+        ad.t = td; ad.n_t = 11; ad.p = D.geom.params(); ad.n_p = D.geom.n_params();
+        ad.instance = D.instance; ad.rank = D.comm_rank; ad.world_size = D.comm_world;
+        int st = D.row->info->launch(&ad, nullptr);
+        if (st != RAD_OK) { rc[(size_t)r] = st; return; }
+        /* This TP rank's share of each of its column's experts. */
+        const int ep_rank = D.comm_rank;
+        const float share = (r % 2) == 0 ? 0.25f : 0.75f;
+        for (int64_t e = 0; e < nexp; ++e) {
+            const int32_t gid = ep_rank * (int32_t)nexp + (int32_t)e;
+            for (int32_t p = S.eoff.i32()[e]; p < S.eoff.i32()[e + 1]; ++p) {
+                const int64_t u = S.sorted.i32()[p] / K;
+                for (int64_t c = 0; c < ne; ++c) {
+                    const float xv = (float)S.recv_x.i8()[u * ne + c] * S.recv_s.f32()[u];
+                    S.edn.u16()[p * ne + c] =
+                        rad_f32_to_bf16(share * xv * (1.0f + 0.1f * (float)gid));
+                }
+            }
+        }
+        const Resolved& C = rcmb[(size_t)r];
+        const RadTensor tc[6] = { S.edn.t, S.recv_ew.t, S.meta.t, S.sh.t, S.sgate.t, S.y.t };
+        RadArgs ac{};
+        ac.t = tc; ac.n_t = 6; ac.p = C.geom.params(); ac.n_p = C.geom.n_params();
+        ac.instance = C.instance; ac.rank = C.comm_rank; ac.world_size = C.comm_world;
+        st = C.row->info->launch(&ac, nullptr);
+        if (st != RAD_OK) { rc[(size_t)r] = st; return; }
+        /* The pair's all-reduce over its own rows; an idle pair issues none (MoeQ::step). */
+        if (S.y.t.shape[0] > 0) {
+            const Resolved& A = rar[(size_t)r];
+            std::vector<RadParam> ap(A.geom.params(), A.geom.params() + A.geom.n_params());
+            const RadTensor ta[1] = { S.y.t };
+            RadArgs aa{};
+            aa.t = ta; aa.n_t = 1; aa.p = ap.data(); aa.n_p = (int)ap.size();
+            aa.instance = A.instance; aa.rank = A.comm_rank; aa.world_size = A.comm_world;
+            st = A.row->info->launch(&aa, nullptr);
+        }
+        rc[(size_t)r] = st;
+    };
+    std::vector<std::thread> th;
+    for (int r = 0; r < W; ++r) th.emplace_back(body, r);
+    for (auto& t : th) t.join();
+    for (int r = 0; r < W; ++r) CHECK_EQ(rc[(size_t)r], RAD_OK);
+
+    for (int r = 0; r < W; ++r) {
+        const int dg = r / (W / DP);
+        const int64_t T = Tg[dg];
+        for (int64_t i = 0; i < T * ne; ++i) {
+            const float got = rad_bf16_to_f32(rs[(size_t)r].y.u16()[i]);
+            const float w = want[(size_t)dg][(size_t)i];
+            CHECK(std::fabs(got - w) <= 0.05f * (1.0f + std::fabs(w)));
+            /* The pair agrees bit for bit: the reduction order is the same on both. */
+            if (r % 2) CHECK_EQ(rs[(size_t)r].y.u16()[i], rs[(size_t)r - 1].y.u16()[i]);
+        }
+    }
+    reg.fini_instances();
 }

@@ -406,8 +406,8 @@ int Ctx::bind_ops() {
                     ip.args.scratch       = arena_.scratch();
                     ip.args.scratch_bytes = r.scratch_bytes;
                     ip.args.instance      = r.instance;
-                    ip.args.rank          = rank_;
-                    ip.args.world_size    = world_size_;
+                    ip.args.rank          = r.comm_rank >= 0 ? r.comm_rank : rank_;
+                    ip.args.world_size    = r.comm_rank >= 0 ? r.comm_world : world_size_;
                     ip.args.wgp_count     = wgp_count_;
                     /* A launch that ends its own link hold gets the hold word as an extra
                      * `link_gate` parameter after the geometry's. */

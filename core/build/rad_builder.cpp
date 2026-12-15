@@ -248,8 +248,7 @@ rad_weight Builder::decl_weight(const char* name, const RadWeightDecl* d) {
         /* Unsharded, the declaration must match the plane (or, for several, the logical weight);
          * a mismatch is reported now rather than as a byte count at load. The loader checks a
          * shard's share. */
-        const bool whole = d->shard == RAD_SHARD_NONE || prog_.ctx.world_size <= 1 ||
-                           prog_.ctx.dp_attn != 0;
+        const bool whole = d->shard == RAD_SHARD_NONE || rad_build_tp_inner(&prog_.ctx) <= 1;
         /* A reshape is allowed: one whole plane of single elements (a byte or more each) declared
          * under another shape with the same count, e.g. a conv kernel [O, C, T, H, W] read as
          * [O, C*T*H*W]. Row-major bytes are unchanged. */
@@ -671,7 +670,8 @@ void Builder::resolve_bands(OpInfo& oi) {
              * same options init_instance() delivers. RadArgs carries no tensors, so scratch can run
              * at declare. */
             if (r.row->info && r.row->info->scratch) {
-                int64_t s = reg_.scratch_size(r, prog_.ctx.rank, prog_.ctx.world_size);
+                const Comm cm = comm_of(prog_.ctx, oi.op.c_str());
+                int64_t s = reg_.scratch_size(r, cm.rank, cm.world);
                 if (s < 0)
                     err(RAD_E_SCRATCH, "%s: kernel %s refused to size its scratch for %s: %s",
                         oi.op.c_str(), r.row->info->name, r.geom.str().c_str(),
@@ -696,7 +696,11 @@ void Builder::finish_instances() {
             for (int d = 0; d < RAD_N_DOMAINS; ++d) {
                 Resolved& r = b.dom[d];
                 if (!r) continue;
-                const int s = reg_.init_instance(r, prog_.ctx.rank, prog_.ctx.world_size);
+                const Comm cm = comm_of(prog_.ctx, oi.op.c_str());
+                r.comm_rank  = cm.rank;
+                r.comm_world = cm.world;
+                r.comm_sub   = cm.sub;
+                const int s = reg_.init_instance(r, cm.rank, cm.world);
                 if (s >= 0) continue;
 
                 err(s, "%s: kernel %s matched %s and then its init() refused the instance: %s",
