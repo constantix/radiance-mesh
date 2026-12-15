@@ -9,6 +9,7 @@
 #include "lora/config.h"
 #include "plugin/options.h"
 
+#include <cstring>
 #include <map>
 #include <memory>
 #include <optional>
@@ -93,6 +94,12 @@ struct Resolved {
      * it has none. Selection checked it at the band's upper bound only, so the issue path refuses
      * a value in the band it does not divide (Registry::build_bands). */
     int64_t          ranged_div = 0;
+    /* The communicator a collective instance runs over (rad_comm_of): its rank and world inside
+     * it, and which sub-group of the engine it is (-1: the engine's whole world). Set by the
+     * builder before init; the issue path hands the same rank and world to every launch. */
+    int              comm_rank = -1;
+    int              comm_world = 0;
+    int              comm_sub = -1;
 
     explicit operator bool() const { return row != nullptr; }
 };
@@ -394,6 +401,33 @@ struct LoraAlias {
 };
 
 /* Everything declare produced. The core owns it; the plugin only ever sees handles into it. */
+/* The communicator an op's collective runs over (RadBuildCtx::dp_size). Without DP attention, the
+ * engine's whole world (sub -1). Under it the world is a dp x tp mesh: ep_a2a_* ops run across the
+ * DP groups between ranks of equal TP rank (rank = DP group, sub = 128 + TP rank); every other op
+ * runs inside its rank's DP group (rank = TP rank, sub = the group). `sub` keys the rendezvous, so
+ * two groups' collectives of one geometry never meet. */
+struct Comm {
+    int rank = 0;
+    int world = 1;
+    int sub = -1;
+};
+inline Comm comm_of(const RadBuildCtx& c, const char* op) {
+    Comm m{ c.rank, c.world_size, -1 };
+    if (!c.dp_attn) return m;
+    const int tp = rad_build_tp_inner(&c);
+    const int dp = c.world_size / tp;
+    if (op && std::strncmp(op, "ep_a2a_", 7) == 0) {
+        m.rank = c.rank / tp;
+        m.world = dp;
+        m.sub = 128 + c.rank % tp;
+    } else {
+        m.rank = c.rank % tp;
+        m.world = tp;
+        m.sub = c.rank / tp;
+    }
+    return m;
+}
+
 class Program {
 public:
     std::vector<WeightInfo>  weights;    /* index 0 is a sentinel: handles are 1-based */
@@ -1062,6 +1096,12 @@ struct Config {
     int   tp = 1;
     bool  dp_attn = false;            /* --dp-attn: data-parallel attention + A2A expert-parallel MoE */
     bool  tbo = false;                /* --tbo: two-microbatch overlap across MoE A2A */
+    /* --dp-size: DP attention groups under dp_attn (0: one a rank). The --tp world is a
+     * dp_groups() x tp_inner() mesh: ranks [g * tp_inner, (g + 1) * tp_inner) are group g and run
+     * its sequences tensor-parallel; routed experts are expert-parallel across the groups. */
+    int   dp_size = 0;
+    int   dp_groups() const { return !dp_attn ? 1 : (dp_size > 0 ? dp_size : tp); }
+    int   tp_inner() const { const int d = dp_groups(); return d > 0 && tp % d == 0 ? tp / d : 1; }
     /* The tensor-parallel wire, a deployment choice. 1 is the exact bf16 all-reduce. 0 accepts a
      * lossy wire: at two ranks libr4d sends a Walsh-Hadamard-rotated 6-bit payload (6 bits per
      * element plus a bf16 scale per 64) instead of 16 bits per element, 2.4x fewer bytes over
