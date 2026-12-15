@@ -21,10 +21,12 @@
 #include "ref_ops.h"
 
 #include <atomic>
+#include <cmath>
 #include <mutex>
 #include <condition_variable>
 #include <chrono>
 #include <cstring>
+#include <vector>
 
 using namespace ref;
 
@@ -44,6 +46,21 @@ struct Group {
     const void*  slot[REF_MAX_RANKS] = {};
     int64_t      nel [REF_MAX_RANKS] = {};
     uint32_t     dt  [REF_MAX_RANKS] = {};
+    struct EpDispSlot {
+        const RadTensor* x = nullptr;
+        const RadTensor* scale = nullptr;
+        const RadTensor* ids = nullptr;
+        const RadTensor* ew = nullptr;
+        int64_t local_M = 0;
+        std::vector<int32_t> tok_to_u; /* [local_M * REF_MAX_RANKS] */
+    };
+    EpDispSlot ep_disp[REF_MAX_RANKS];
+    struct EpCombSlot {
+        std::vector<uint32_t> packed; /* [total_recv_u * n_embd] raw bits (u16 bf16/f16 or u32 f32) */
+        int32_t recv_n_u[REF_MAX_RANKS] = {};
+        int32_t recv_base_u[REF_MAX_RANKS] = {};
+    };
+    EpCombSlot ep_comb[REF_MAX_RANKS];
 };
 
 static Group& group(int world) {
@@ -231,6 +248,285 @@ int ref_all_gather(const RadArgs* a, RadStream) {
 
     /* y is separate from x, but ranks must not start the next collective while a peer still reads
      * this one's input; the barrier also keeps call sequences paired. */
+    if (!barrier(g)) return RAD_E_DEVICE;
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ ep_a2a_dispatch / combine */
+/* Meta layout (int32, shared with libr4d/r4d_ep_a2a.hip):
+ *   [0..7]   recv_n_u[r]
+ *   [8..15]  recv_base_u[r]
+ *   [16..23] send_n_u[p]
+ *   [24]     total_recv_u
+ *   [25]     recv_M
+ *   [26]     local_M
+ *   [27]     M_cap
+ *   [28]     WS
+ *   [29]     top_k
+ *   [32 .. 32 + M_cap * WS)                 token_u[t * WS + p]
+ *   [32 + M_cap * WS .. + M_cap * (K + 1))  u_slots[g_u * (K + 1) + 0..K]
+ */
+static constexpr int kEpMetaHdr = 32;
+
+int ref_ep_a2a_dispatch(const RadArgs* a, RadStream) {
+    if (!a || !a->t || a->n_t < 11) return RAD_E_INVAL;
+    const RadTensor* x          = a->t[0].data ? &a->t[0] : nullptr;
+    const RadTensor* scale      = a->t[1].data ? &a->t[1] : nullptr;
+    const RadTensor* ids        = a->t[2].data ? &a->t[2] : nullptr;
+    const RadTensor* ew         = a->t[3].data ? &a->t[3] : nullptr;
+    const RadTensor* recv_x     = a->t[4].data ? &a->t[4] : nullptr;
+    const RadTensor* recv_scale = a->t[5].data ? &a->t[5] : nullptr;
+    const RadTensor* sorted     = a->t[6].data ? &a->t[6] : nullptr;
+    const RadTensor* eoff       = a->t[7].data ? &a->t[7] : nullptr;
+    const RadTensor* ecnt       = a->t[8].data ? &a->t[8] : nullptr;
+    const RadTensor* recv_ew    = a->t[9].data ? &a->t[9] : nullptr;
+    const RadTensor* meta_t     = a->t[10].data ? &a->t[10] : nullptr;
+    if (!recv_x || !sorted || !eoff || !ecnt || !recv_ew || !meta_t) return RAD_E_INVAL;
+
+    const int world   = (int)p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
+    const int64_t Mw  = p_int(a, "M", 0);
+    const int64_t ne  = p_int(a, "n_embd", 0);
+    const int64_t nexp = p_int(a, "n_expert", 0);
+    const int64_t K   = p_int(a, "top_k", 0);
+    const int64_t grp = p_int(a, "group", 0);
+    if (world <= 0 || world > REF_MAX_RANKS || Mw <= 0 || ne <= 0 || nexp <= 0 || K <= 0)
+        return RAD_E_SHAPE;
+    if (a->rank < 0 || a->rank >= world) return RAD_E_INVAL;
+
+    const int64_t esz = rad_dtype_bytes(recv_x->dtype, 1);
+    if (esz <= 0) return RAD_E_DTYPE;
+    const int64_t ngrp = grp > 0 ? ne / grp : 0;
+    if (grp > 0 && (!recv_scale || ne % grp != 0)) return RAD_E_SHAPE;
+
+    const int64_t local_M = x ? x->shape[0] : 0;
+    if (local_M > Mw) return RAD_E_SHAPE;
+    if (local_M > 0 && (!ids || !ew || (grp > 0 && !scale))) return RAD_E_INVAL;
+
+    RAD_REF_TRY(join(a->rank, world, false));
+    Group& g = group();
+
+    /* Sender deduplicates local tokens -> peer ranks. */
+    std::vector<int32_t> tok_to_u((size_t)(local_M * REF_MAX_RANKS), -1);
+    int32_t send_n_u[REF_MAX_RANKS] = {};
+    for (int64_t t = 0; t < local_M; ++t) {
+        for (int64_t j = 0; j < K; ++j) {
+            const int32_t gid = static_cast<const int32_t*>(ids->data)[offlin(ids, t * K + j)];
+            if (gid < 0 || gid >= world * nexp) continue;
+            const int p = (int)(gid / nexp);
+            if (tok_to_u[(size_t)(t * REF_MAX_RANKS + p)] < 0)
+                tok_to_u[(size_t)(t * REF_MAX_RANKS + p)] = send_n_u[p]++;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g.m);
+        g.ep_disp[a->rank].x = x;
+        g.ep_disp[a->rank].scale = scale;
+        g.ep_disp[a->rank].ids = ids;
+        g.ep_disp[a->rank].ew = ew;
+        g.ep_disp[a->rank].local_M = local_M;
+        g.ep_disp[a->rank].tok_to_u = tok_to_u;
+    }
+    if (!barrier(g)) return RAD_E_DEVICE;
+
+    /* Count unique tokens & slots arriving from each sender rank r -> my rank. */
+    const int my = a->rank;
+    const int64_t e_lo = (int64_t)my * nexp;
+    const int64_t e_hi = e_lo + nexp;
+    int32_t recv_n_u[REF_MAX_RANKS] = {};
+    int32_t recv_base_u[REF_MAX_RANKS] = {};
+    int64_t total_recv_u = 0;
+    for (int s = 0; s < world; ++s) {
+        const auto& src = g.ep_disp[s];
+        recv_base_u[s] = (int32_t)total_recv_u;
+        int32_t cnt = 0;
+        for (int64_t t = 0; t < src.local_M; ++t) {
+            if (src.tok_to_u[(size_t)(t * REF_MAX_RANKS + my)] >= 0) ++cnt;
+        }
+        recv_n_u[s] = cnt;
+        total_recv_u += cnt;
+    }
+    if (total_recv_u > recv_x->shape[0]) return RAD_E_SHAPE;
+
+    /* Gather unique tokens into recv_x / recv_scale and collect slots per local expert. */
+    struct RecSlot { int32_t g_u; int32_t slot; int32_t le; float w; };
+    std::vector<std::vector<RecSlot>> by_exp((size_t)nexp);
+    int64_t recv_M = 0;
+    for (int s = 0; s < world; ++s) {
+        const auto& src = g.ep_disp[s];
+        for (int64_t t = 0; t < src.local_M; ++t) {
+            const int32_t u = src.tok_to_u[(size_t)(t * REF_MAX_RANKS + my)];
+            if (u < 0) continue;
+            const int32_t g_u = recv_base_u[s] + u;
+            std::memcpy((char*)recv_x->data + offlin(recv_x, (int64_t)g_u * ne) * esz,
+                        (const char*)src.x->data + offlin(src.x, t * ne) * esz,
+                        (size_t)(ne * esz));
+            if (grp > 0 && recv_scale && src.scale) {
+                for (int64_t i = 0; i < ngrp; ++i)
+                    stt(recv_scale, offlin(recv_scale, (int64_t)g_u * ngrp + i),
+                        ld_dt(src.scale->dtype, src.scale->data, offlin(src.scale, t * ngrp + i)));
+            }
+            for (int64_t j = 0; j < K; ++j) {
+                const int32_t gid = static_cast<const int32_t*>(src.ids->data)[offlin(src.ids, t * K + j)];
+                if (gid < e_lo || gid >= e_hi) continue;
+                const int32_t le = (int32_t)(gid - e_lo);
+                const float w = ld_dt(src.ew->dtype, src.ew->data, offlin(src.ew, t * K + j));
+                by_exp[(size_t)le].push_back({ g_u, (int32_t)j, le, w });
+                ++recv_M;
+            }
+        }
+    }
+
+    int32_t* meta = static_cast<int32_t*>(meta_t->data);
+    const int64_t need_meta = kEpMetaHdr + Mw * (world + K + 1);
+    if (numel(meta_t) < need_meta) return RAD_E_SHAPE;
+    std::memset(meta, 0, (size_t)kEpMetaHdr * sizeof(int32_t));
+    for (int r = 0; r < world; ++r) {
+        meta[r] = recv_n_u[r];
+        meta[8 + r] = recv_base_u[r];
+        meta[16 + r] = send_n_u[r];
+    }
+    meta[24] = (int32_t)total_recv_u;
+    meta[25] = (int32_t)recv_M;
+    meta[26] = (int32_t)local_M;
+    meta[27] = (int32_t)Mw;
+    meta[28] = (int32_t)world;
+    meta[29] = (int32_t)K;
+
+    int32_t* m_tok_u = meta + kEpMetaHdr;
+    for (int64_t t = 0; t < local_M; ++t)
+        for (int p = 0; p < world; ++p)
+            m_tok_u[t * world + p] = tok_to_u[(size_t)(t * REF_MAX_RANKS + p)];
+
+    int32_t* m_u_slots = m_tok_u + Mw * world;
+    for (int64_t u = 0; u < total_recv_u * K; ++u) m_u_slots[u] = -1;
+
+    int32_t* p_eoff = static_cast<int32_t*>(eoff->data);
+    int32_t* p_ecnt = static_cast<int32_t*>(ecnt->data);
+    int32_t* p_sort = static_cast<int32_t*>(sorted->data);
+    int64_t cur = 0;
+    p_eoff[0] = 0;
+    for (int64_t e = 0; e < nexp; ++e) {
+        const auto& v = by_exp[(size_t)e];
+        p_ecnt[e] = (int32_t)v.size();
+        for (const RecSlot& rs : v) {
+            p_sort[cur] = rs.g_u * (int32_t)K + rs.slot;
+            stt(recv_ew, offlin(recv_ew, cur), rs.w);
+            m_u_slots[(int64_t)rs.g_u * K + rs.slot] = (int32_t)cur;
+            ++cur;
+        }
+        p_eoff[e + 1] = (int32_t)cur;
+    }
+    const int64_t s_cap = numel(sorted);
+    for (; cur < s_cap; ++cur) p_sort[cur] = -1;
+
+    if (!barrier(g)) return RAD_E_DEVICE;
+    return RAD_OK;
+}
+
+int ref_ep_a2a_combine(const RadArgs* a, RadStream) {
+    if (!a || !a->t || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor* edn     = a->t[0].data ? &a->t[0] : nullptr;
+    const RadTensor* recv_ew = a->t[1].data ? &a->t[1] : nullptr;
+    const RadTensor* meta_t  = a->t[2].data ? &a->t[2] : nullptr;
+    const RadTensor* shared  = (a->n_t > 3 && a->t[3].data) ? &a->t[3] : nullptr;
+    const RadTensor* sgate   = (a->n_t > 4 && a->t[4].data) ? &a->t[4] : nullptr;
+    const RadTensor* y       = (a->n_t > 5 && a->t[5].data) ? &a->t[5] : nullptr;
+    if (!edn || !recv_ew || !meta_t) return RAD_E_INVAL;
+
+    const int world   = (int)p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
+    const int64_t Mw  = p_int(a, "M", 0);
+    const int64_t ne  = p_int(a, "n_embd", 0);
+    const int64_t K   = p_int(a, "top_k", 0);
+    const char* act   = p_str(a, "act", "sigmoid");
+    const bool sig    = act && std::strcmp(act, "none") != 0;
+    if (world <= 0 || world > REF_MAX_RANKS || Mw <= 0 || ne <= 0 || K <= 0) return RAD_E_SHAPE;
+    if (a->rank < 0 || a->rank >= world) return RAD_E_INVAL;
+
+    const int32_t* meta = static_cast<const int32_t*>(meta_t->data);
+    const int32_t total_recv_u = meta[24];
+    const int32_t local_M      = meta[26];
+    const int32_t M_cap        = meta[27];
+    if (total_recv_u < 0 || total_recv_u > M_cap || local_M < 0 || local_M > M_cap || M_cap > Mw)
+        return RAD_E_SHAPE;
+    const int32_t* m_tok_u     = meta + kEpMetaHdr;
+    const int32_t* m_u_slots   = m_tok_u + M_cap * world;
+
+    RAD_REF_TRY(join(a->rank, world, false));
+    Group& g = group();
+
+    /* Local pre-reduce per received unique token g_u across its sorted slots, rounded once to
+     * edn->dtype (matching libr4d's P2P combine push payload). */
+    const uint32_t dt = edn->dtype;
+    std::vector<uint32_t> packed((size_t)total_recv_u * (size_t)ne, 0);
+    for (int32_t gu = 0; gu < total_recv_u; ++gu) {
+        const int32_t* us = &m_u_slots[(int64_t)gu * K];
+        for (int64_t c = 0; c < ne; ++c) {
+            float acc = 0.0f;
+            for (int64_t s = 0; s < K; ++s) {
+                const int32_t m = us[s];
+                if (m < 0) continue;
+                const float w = ld_dt(recv_ew->dtype, recv_ew->data, offlin(recv_ew, m));
+                const float v = ld_dt(dt, edn->data, offlin(edn, (int64_t)m * ne + c));
+                acc += w * v;
+            }
+            /* Store rounded bits via narrow_val / dt roundtrip. */
+            uint32_t bits = 0;
+            if (dt == RAD_BF16) bits = rad_f32_to_bf16(acc);
+            else if (dt == RAD_F16) bits = rad_f32_to_f16(acc);
+            else { std::memcpy(&bits, &acc, 4); }
+            packed[(size_t)gu * (size_t)ne + (size_t)c] = bits;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g.m);
+        auto& sl = g.ep_comb[a->rank];
+        sl.packed = std::move(packed);
+        for (int r = 0; r < world; ++r) {
+            sl.recv_n_u[r]    = meta[r];
+            sl.recv_base_u[r] = meta[8 + r];
+        }
+    }
+    if (!barrier(g)) return RAD_E_DEVICE;
+
+    if (local_M > 0 && y) {
+        const int my = a->rank;
+        for (int32_t t = 0; t < local_M; ++t) {
+            float gate = 1.0f;
+            if (shared && sgate) {
+                const float v0 = ld_dt(sgate->dtype, sgate->data, offlin(sgate, t));
+                gate = sig ? (1.0f / (1.0f + std::exp(-v0))) : v0;
+            }
+            for (int64_t c = 0; c < ne; ++c) {
+                float acc = 0.0f;
+                for (int p = 0; p < world; ++p) {
+                    const int32_t u = m_tok_u[(int64_t)t * world + p];
+                    if (u < 0) continue;
+                    const auto& psl = g.ep_comb[p];
+                    const int32_t gu = psl.recv_base_u[my] + u;
+                    const uint32_t bits = psl.packed[(size_t)gu * (size_t)ne + (size_t)c];
+                    float v = 0.0f;
+                    if (dt == RAD_BF16) v = rad_bf16_to_f32((uint16_t)bits);
+                    else if (dt == RAD_F16) v = rad_f16_to_f32((uint16_t)bits);
+                    else std::memcpy(&v, &bits, 4);
+                    acc += v;
+                }
+                if (shared) {
+                    const uint16_t sh_u16 = (y->dtype == RAD_BF16) ? rad_f32_to_bf16(
+                        ld_dt(shared->dtype, shared->data, offlin(shared, (int64_t)t * ne + c)) * gate) : 0;
+                    const float sh_v = (y->dtype == RAD_BF16)
+                        ? rad_bf16_to_f32(sh_u16)
+                        : ld_dt(shared->dtype, shared->data, offlin(shared, (int64_t)t * ne + c)) * gate;
+                    const float r_v = (y->dtype == RAD_BF16) ? rad_bf16_to_f32(rad_f32_to_bf16(acc)) : acc;
+                    stt(y, offlin(y, (int64_t)t * ne + c), r_v + sh_v);
+                } else {
+                    stt(y, offlin(y, (int64_t)t * ne + c), acc);
+                }
+            }
+        }
+    }
+
     if (!barrier(g)) return RAD_E_DEVICE;
     return RAD_OK;
 }
