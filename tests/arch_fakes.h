@@ -686,6 +686,8 @@ extern "C" int             rad_rank(RadCtx* c)       { return c->rank; }
  * Model slot. Every other test leaves slot_base zero, so its slot is its rank. */
 extern "C" int             rad_slot(RadCtx* c)       { return c->slot_base + c->rank; }
 extern "C" int             rad_world_size(RadCtx* c) { return c->world; }
+extern "C" int64_t         rad_dp_world_tok(RadCtx* c) { (void)c; return -1; }
+extern "C" int64_t         rad_dp_tbo_tok(RadCtx* c, int mb, int world) { (void)c; (void)mb; (void)world; return 0; }
 extern "C" int             rad_ctx_wgp_count(RadCtx*) { return 32; }
 /* The context itself, so a copy issued on the step's stream is recorded in it (rad_memcpy_async). */
 extern "C" RadStream       rad_stream(RadCtx* c)     { return (RadStream)c; }
