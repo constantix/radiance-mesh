@@ -1650,6 +1650,13 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     /* Each class's width on this rank: the Config's slice when split unevenly, else `n_ff_exp`.
      * The buffers between the GEMMs take the widest. Four classes when Config::ff_lo4 is set, else
      * the parity classes. */
+    /* The all-to-all arm serves four classes (any expert count); a TP group's parity slices
+     * (ff_lo) are then the four classes' by class parity, the same cut. */
+    if (c.dp_a2a && !c.expert_mx && c.ff_hi[0] > 0 && !(c.ff_hi4[0] > 0))
+        for (int q = 0; q < 4; ++q) {
+            c.ff_lo4[q] = c.ff_lo[q & 1];
+            c.ff_hi4[q] = c.ff_hi[q & 1];
+        }
     const bool split = c.cyclic6 || c.ff_hi[0] > 0 || c.ff_hi4[0] > 0;
     ncls = c.cyclic6 ? 1 : (c.ff_hi4[0] > 0 || (c.dp_a2a && !c.expert_mx)) ? 4 : 2;
     const int skip_mod6 = c.cyclic6 ? (g.rank - l % 6 + 7) % 6 : -1;
@@ -1752,7 +1759,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * take from an encoding is its own `s[i].ef`. */
     /* Under expert parallelism each owned expert is whole, so its weights are not sharded;
      * RAD_SHARD_ROW would make the loader slice it again (and refuse). */
-    const bool ep = c.n_expert != c.n_expert_all;
+    /* Whole experts: expert parallelism without a TP slice. Under DP attention a TP group of
+     * more than one rank owns its group's share of the experts and slices each like TP. */
+    const bool ep = c.n_expert != c.n_expert_all && !(c.dp_a2a && g.world > 1);
     if (ep && split) {
         fprintf(stderr, "radiance: a rank either owns whole experts or a slice of every one; this "
                         "configuration asks for both\n");
@@ -2448,7 +2457,29 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     }
     if (c.dp_a2a && !dp_prot_gids.empty()) {
         const int64_t np = (int64_t)dp_prot_gids.size();
-        const int64_t wp = c.n_ff_exp;
+        /* Every rank computes the protected experts for its own tokens, beside the all-to-all.
+         * Inside a TP group each rank holds a slice of each, as under TP (the plain experts' even
+         * split, else whole 64-wide tiles, lower ranks taking the extra), and the group's
+         * all-reduce after the combine sums the partials with the rest of the block's output. */
+        const int64_t full = g.n_ff_all > 0 ? g.n_ff_all : c.n_ff_exp;
+        int64_t wp = full, plo = 0, phi = 0;
+        const bool pslice = g.world > 1;
+        if (pslice) {
+            if (full % g.world == 0 && (full / g.world) % 64 == 0) {
+                wp = full / g.world;
+            } else if (full % 64 || full / 64 < g.world) {
+                fprintf(stderr, "radiance: layer %d's plain experts are %lld wide, which %d ranks "
+                                "cannot share in 64-wide tiles\n", l, (long long)full, g.world);
+                return RAD_E_INVAL;
+            } else {
+                const int64_t nt = full / 64, base = nt / g.world, extra = nt % g.world;
+                const int64_t t0 = (int64_t)g.rank * base + std::min<int64_t>(g.rank, extra);
+                const int64_t t1 = t0 + base + ((int64_t)g.rank < extra ? 1 : 0);
+                plo = t0 * 64;
+                phi = t1 * 64;
+                wp  = phi - plo;
+            }
+        }
         if (!w.moe) return RAD_E_INVAL;
         w_pgu.assign((size_t)np, 0);
         w_pdn.assign((size_t)np, 0);
@@ -2457,15 +2488,18 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             w_pgu[(size_t)j] = decl_w_n(b, nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l,
                                                 (long long)dp_prot_gids[(size_t)j]),
                                         RAD_BF16, {gu * wp, g.n_embd}, RAD_ACCESS_PER_TOKEN,
-                                        RAD_SHARD_NONE, grp_layer(l), 0, parts, 0);
+                                        pslice ? RAD_SHARD_ROW : RAD_SHARD_NONE, grp_layer(l), 0,
+                                        parts, pslice ? (int)gu : 0);
             if (!w_pgu[(size_t)j]) return RAD_E_INVAL;
+            if (phi > 0) RAD_ARCH_TRY(rad_weight_shard_span(b, w_pgu[(size_t)j], plo, phi));
         }
         for (int64_t j = 0; j < np; ++j) {
             w_pdn[(size_t)j] = decl_w(b, nm.f("blk.%d.ffn_down_exps.%lld.weight", l,
                                               (long long)dp_prot_gids[(size_t)j]),
                                       RAD_BF16, {g.n_embd, wp}, RAD_ACCESS_PER_TOKEN,
-                                      RAD_SHARD_NONE, grp_layer(l));
+                                      pslice ? RAD_SHARD_COL : RAD_SHARD_NONE, grp_layer(l));
             if (!w_pdn[(size_t)j]) return RAD_E_INVAL;
+            if (phi > 0) RAD_ARCH_TRY(rad_weight_shard_span(b, w_pdn[(size_t)j], plo, phi));
         }
         b_dp_psort = decl_b(b, nm.f("blk.%d.dp_psort", l), RAD_I32, {c.rows * c.top_k});
         b_dp_peoff = decl_b(b, nm.f("blk.%d.dp_peoff", l), RAD_I32, {np + 1});
@@ -2914,7 +2948,11 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
     }
 
-    if (!c.dp_a2a && g.world > 1 && !c.no_reduce) {
+    /* Under DP attention the all-reduce is the TP group's, after the all-to-all's combine: one
+     * collective over the group's own rows (local_T x n_embd), where reducing the expert outputs
+     * before the combine would carry world_T x top_k rows, and the HyperConn write behind the
+     * block takes it fused as under TP. */
+    if (g.world > 1 && !c.no_reduce) {
         const auto all_reduce = [&](const char* dtype, rad_buf buffer) {
             return decl_all_reduce(b, g, buffer, g.n_embd, g.max_tok, dtype);
         };
@@ -2929,7 +2967,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     }
     /* The same collective for a caller that runs it beside other work (issue_ar, a pipelined
      * prefill): at `overlap` 1 it gets the rows that hold fewer CUs while waiting on the link. */
-    if (!c.dp_a2a && g.world > 1 && !c.no_reduce && ar_overlap > 0)
+    if (g.world > 1 && !c.no_reduce && ar_overlap > 0)
         op_ar_ov = decl_all_reduce_overlap(b, g, w.h.x, ar_overlap);
 
     if (add_out)
@@ -3634,6 +3672,7 @@ inline void MoeQ::step_a2a_serial(RadCtx* c_, int64_t local_T, int64_t world_T) 
                 brows(A.recv_ew, world_T * k), brows(A.meta, 32 + world_T * (ep_w + k + 1)),
                 sh_in, sg_in, y_out);
     issue_dp_prot_post(c_, local_T);
+    if (local_T > 0 && issues_ar(local_T, local_T)) issue_ar(c_, 0, local_T, false);
 }
 
 inline void MoeQ::step_a2a_tbo(RadCtx* c_, int64_t local_T, int64_t la, int64_t lb,
@@ -3692,6 +3731,7 @@ inline void MoeQ::step_a2a_tbo(RadCtx* c_, int64_t local_T, int64_t la, int64_t 
     rad_lane_join(c_, 1, 0);
     rad_lane(c_, 0);
     issue_dp_prot_post(c_, local_T);
+    if (local_T > 0 && issues_ar(local_T, local_T)) issue_ar(c_, 0, local_T, false);
 }
 
 inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, bool ext_scatter) const {

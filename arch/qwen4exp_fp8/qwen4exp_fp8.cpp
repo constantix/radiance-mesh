@@ -518,29 +518,28 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * does not divide), so geom_from must not refuse it. attn_world_ok: this plugin's attention
      * blocks (rad_block_attn_gated_q.h) serve a smaller attention world when the two KV heads do
      * not divide the world. */
-    RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16, /*arch_splits_ff=*/true,
-                           /*attn_world_ok=*/true));
+    /* --dp-attn (RadBuildCtx::dp_size): the world is a DP x TP mesh. Everything but the routed
+     * experts is the TP model of the rank's DP group -- its geometry is built from the group's
+     * view of the context, TP rank and width -- and the routed experts are expert-parallel across
+     * the groups (MoeQ::Config::dp_a2a), each group's share sliced over its TP ranks like TP. */
+    RadBuildCtx gctx = *ctx;
     if (ctx->dp_attn) {
-        if (ctx->world_size < 2) {
-            fprintf(stderr, "radiance: qwen4exp: --dp-attn requires world >= 2\n");
+        const int tp = rad_build_tp_inner(ctx);
+        const int dp = rad_build_dp_size(ctx);
+        if (dp < 2) {
+            fprintf(stderr, "radiance: qwen4exp: --dp-attn needs at least two DP groups (world %d, "
+                            "--dp-size %d)\n", ctx->world_size, ctx->dp_size);
             return RAD_E_INVAL;
         }
-        m.dp_attn    = true;
-        m.tbo        = ctx->tbo != 0;
-        m.ep_world   = ctx->world_size;
-        m.ep_rank    = ctx->rank;
-        m.g.rank       = 0;
-        m.g.world      = 1;
-        m.g.n_head     = m.g.n_head_all;
-        m.g.n_head_kv  = m.g.n_head_kv_all;
-        m.g.n_ff       = m.g.n_ff_all;
-        m.g.n_vocab    = m.g.n_vocab_all;
-        m.g.vocab_off  = 0;
-        m.g.kv_off     = 0;
-        m.g.attn_world = 1;
-        m.g.attn_rank  = 0;
-        m.g.attn_zero  = false;
+        gctx.world_size = tp;
+        gctx.rank       = ctx->rank % tp;
+        m.dp_attn  = true;
+        m.tbo      = ctx->tbo != 0;
+        m.ep_world = dp;
+        m.ep_rank  = ctx->rank / tp;
     }
+    RAD_ARCH_TRY(geom_from(m.g, meta, &gctx, "bf16", RAD_BF16, /*arch_splits_ff=*/true,
+                           /*attn_world_ok=*/true));
     Geom& g = m.g;
 
     /* Qwen4-Exp's norms are all `x_hat * (1 + w)` (`Qwen3NextRMSNorm.forward` is
@@ -826,7 +825,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             int s;
             int64_t per = 0;
             if ((s = divide_or_fail(mc.n_expert_all, m.ep_world, "expert_count", &per)) < 0) return s;
-            mc.n_ff_exp    = g.n_ff_all;
+            /* A TP group of more than one rank slices its experts below, as TP does. */
+            if (g.world == 1) mc.n_ff_exp = g.n_ff_all;
             mc.n_expert    = per;
             mc.expert_base = (int64_t)m.ep_rank * per;
             mc.rows        = g.max_tok;
@@ -840,12 +840,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                  : g.max_tok;
             mc.dp_rows     = g.max_tok * m.ep_world;
             mc.dp_rows_b   = ((g.max_tok + 1) / 2) * m.ep_world;
-            mc.no_reduce   = 1;
-            if (!ctx->shape_probe && m.ep_rank == 0)
-                rad_note(b, "dp4+ep%d a2a%s: rank owns experts [%lld, %lld) of %lld whole; "
-                            "attention/GDN/shared unsharded", m.ep_world, m.tbo ? " + TBO" : "",
+            mc.no_reduce   = g.world > 1 ? 0 : 1;
+            if (!ctx->shape_probe && ctx->rank == 0)
+                rad_note(b, "dp%d x tp%d, ep%d a2a%s: DP group %d owns experts [%lld, %lld) of "
+                            "%lld%s; attention/GDN/shared/vocabulary TP%d inside the group",
+                         m.ep_world, g.world, m.ep_world, m.tbo ? " + TBO" : "", m.ep_rank,
                          (long long)mc.expert_base, (long long)(mc.expert_base + mc.n_expert),
-                         (long long)mc.n_expert_all);
+                         (long long)mc.n_expert_all,
+                         g.world > 1 ? ", each sliced over the group's ranks" : " whole",
+                         g.world);
         }
         /* bf16 experts are also split whole per rank: a slice of a bf16 expert is two row ranges
          * and a column range, which the file tier cannot read as one run, and a bf16 model is
@@ -1469,7 +1472,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                               m.gguf ? nm.ckpt("output.weight") : nm.ckpt("lm_head.weight"),
                               m.gguf ? nm.ckpt("token_embd.weight")
                                      : nm.ckpt("model.language_model.embed_tokens.weight")));
-    const int tok_shard = m.dp_attn ? RAD_SHARD_NONE : RAD_SHARD_ROW;
+    const int tok_shard = RAD_SHARD_ROW;   /* whole at one rank, as under a DP group of one */
     m.w_tok = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
                      RAD_ACCESS_VOCAB, tok_shard, grp_model());
     m.w_lm_head = decl_w(b, nm.f("output.weight"),
