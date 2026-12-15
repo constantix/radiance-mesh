@@ -328,7 +328,7 @@ bool Engine::serial_drafting() const {
 
 int Engine::advance_rank(int ri, Scheduler& sched, int mode, int round, bool from_proposal, int rows) {
     Rank& rk = *ranks_[(size_t)ri];
-    AdvanceArgs a = sched.advance_args(rk.dp ? 0 : ri);
+    AdvanceArgs a = sched.advance_args(cfg_.dp_attn ? ri - (int)dp_lead_of((size_t)ri) : ri);
     if (rows >= 0 && rows < a.n_seq) a.n_seq = rows;
     a.mode  = mode;
     a.round = round;
