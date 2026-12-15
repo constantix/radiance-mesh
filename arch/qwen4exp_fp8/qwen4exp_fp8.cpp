@@ -224,6 +224,15 @@ struct Model {
     /* the routed feed-forward's */
     rad_buf b_rlogits = 0, b_eids = 0, b_ew = 0, b_sorted = 0, b_eoff = 0, b_ecnt = 0;
     rad_buf b_egu = 0, b_edn = 0, b_emoe = 0, b_sgu = 0, b_sout = 0, b_sgate = 0;
+    struct A2aBufs {
+        rad_buf recv_x = 0, recv_s = 0, sorted = 0, eoff = 0, ecnt = 0;
+        rad_buf recv_ew = 0, meta = 0, edn = 0;
+    };
+    A2aBufs a2a[2]{};
+    bool    dp_attn = false;
+    bool    tbo = false;
+    int     ep_world = 1;
+    int     ep_rank = 0;
     ActQ  a_eff{}, a_sff{};
     /* The rotated codes of the block input, for the routed arm only: `q` and `s` are used and `x`
      * stays zero, since the bf16 source is `a_x`, unrotated. Declared only when the container asks
@@ -510,6 +519,27 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * not divide the world. */
     RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16, /*arch_splits_ff=*/true,
                            /*attn_world_ok=*/true));
+    if (ctx->dp_attn) {
+        if (ctx->world_size < 2) {
+            fprintf(stderr, "radiance: qwen4exp: --dp-attn requires world >= 2\n");
+            return RAD_E_INVAL;
+        }
+        m.dp_attn    = true;
+        m.tbo        = ctx->tbo != 0;
+        m.ep_world   = ctx->world_size;
+        m.ep_rank    = ctx->rank;
+        m.g.rank       = 0;
+        m.g.world      = 1;
+        m.g.n_head     = m.g.n_head_all;
+        m.g.n_head_kv  = m.g.n_head_kv_all;
+        m.g.n_ff       = m.g.n_ff_all;
+        m.g.n_vocab    = m.g.n_vocab_all;
+        m.g.vocab_off  = 0;
+        m.g.kv_off     = 0;
+        m.g.attn_world = 1;
+        m.g.attn_rank  = 0;
+        m.g.attn_zero  = false;
+    }
     Geom& g = m.g;
 
     /* Qwen4-Exp's norms are all `x_hat * (1 + w)` (`Qwen3NextRMSNorm.forward` is
@@ -717,7 +747,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * below): pairs of experts, the first pairs % world ranks taking one pair more. Worked
          * out here, before the probe, so that the probe reads an expert this rank owns. */
         const int64_t nb_all = g.n_ff_all % RAD_SCALE_GROUP ? 0 : g.n_ff_all / RAD_SCALE_GROUP;
-        const bool    whole_ep = g.world > 1 && nb_all > 0 && nb_all % g.world != 0 &&
+        const bool    whole_ep = !m.dp_attn && g.world > 1 && nb_all > 0 && nb_all % g.world != 0 &&
                                  g.world > nb_all && mc.n_expert % 2 == 0 &&
                                  mc.n_expert / 2 >= g.world;
         int64_t ep_first = 0, ep_pairs = 0;
@@ -727,7 +757,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             ep_pairs = base_p + (g.rank < extra ? 1 : 0);
             ep_first = 2 * ((int64_t)g.rank * base_p + std::min<int64_t>(g.rank, extra));
         }
-        mc.probed_expert = whole_ep ? ep_first
+        mc.probed_expert = m.dp_attn && mc.n_expert % m.ep_world == 0
+                               ? (int64_t)m.ep_rank * (mc.n_expert / m.ep_world)
+                         : whole_ep ? ep_first
                          : (g.world > 1 && mc.n_expert % g.world == 0)
                                ? (int64_t)g.rank * (mc.n_expert / g.world) : 0;
         {
@@ -789,6 +821,31 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * the full Hessian of every expert it holds, which the packer sums (rad_arch.h,
          * calib_dir). */
         mc.n_expert_all = mc.n_expert;
+        if (m.dp_attn) {
+            int s;
+            int64_t per = 0;
+            if ((s = divide_or_fail(mc.n_expert_all, m.ep_world, "expert_count", &per)) < 0) return s;
+            mc.n_ff_exp    = g.n_ff_all;
+            mc.n_expert    = per;
+            mc.expert_base = (int64_t)m.ep_rank * per;
+            mc.rows        = g.max_tok;
+            m.piece_rows   = mc.rows;
+            mc.dp_a2a      = 1;
+            mc.tbo         = m.tbo ? 1 : 0;
+            mc.ep_world    = m.ep_world;
+            mc.ep_rank     = m.ep_rank;
+            mc.dp_slot_tok = ctx->shape_probe
+                                 ? g_model[rad_build_slot(ctx)].moecfg.dp_slot_tok
+                                 : g.max_tok;
+            mc.dp_rows     = g.max_tok * m.ep_world;
+            mc.dp_rows_b   = ((g.max_tok + 1) / 2) * m.ep_world;
+            mc.no_reduce   = 1;
+            if (!ctx->shape_probe && m.ep_rank == 0)
+                rad_note(b, "dp4+ep%d a2a%s: rank owns experts [%lld, %lld) of %lld whole; "
+                            "attention/GDN/shared unsharded", m.ep_world, m.tbo ? " + TBO" : "",
+                         (long long)mc.expert_base, (long long)(mc.expert_base + mc.n_expert),
+                         (long long)mc.n_expert_all);
+        }
         /* bf16 experts are also split whole per rank: a slice of a bf16 expert is two row ranges
          * and a column range, which the file tier cannot read as one run, and a bf16 model is
          * served to calibrate and compare, not for decode speed. */
@@ -1132,8 +1189,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * bytes are not those of piece-tall passes (the class of difference another chunk size makes,
      * GUIDE 4.5). The planes below at `rows * top_k` grow with it. A sizing declare's max_tok is
      * its level's, so a level holds one pass of its own rows. */
-    if (m.pass_step) m.moecfg.rows = g.max_tok;
-    const int64_t ER       = m.moecfg.rows * m.moecfg.top_k;
+    if (m.pass_step && !m.dp_attn) m.moecfg.rows = g.max_tok;
+    const int64_t ER       = m.dp_attn ? (m.moecfg.dp_rows * m.moecfg.top_k)
+                                       : (m.moecfg.rows * m.moecfg.top_k);
     /* The pipelined step's all-reduces run on the second lane, in place over `x`, so it is the one
      * buffer that lane touches; it is live over the whole program anyway. */
     if (m.pipe_on) RAD_ARCH_TRY(rad_buf_concurrent(b, m.a_x.x));
@@ -1279,19 +1337,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_rlogits = decl_b(b, nm.f("moe_logits"), g.act_dtype, {T, m.moecfg.n_expert_all});
     m.b_eids    = decl_b(b, nm.f("moe_ids"),    RAD_I32,     {T, m.moecfg.top_k});
     m.b_ew      = decl_b(b, nm.f("moe_ew"),     g.act_dtype, {T, m.moecfg.top_k});
-    m.b_eoff    = decl_b(b, nm.f("moe_eoff"),   RAD_I32,     {m.moecfg.n_expert + 1});
-    /* PERSIST, not transient. `moe_scatter` writes the per-expert histogram and no declared op
-     * reads it (rad_route_report is a handoff, not an op), so as a transient liveness would let a
-     * later buffer alias it, and a wide prefill chunk would corrupt the counts (even negative).
-     *
-     * The model's routing table (rad_route_table): a row for each trunk layer and one for the
-     * draft head, at the model's expert count, which is the core's pitch whatever share of the
-     * experts this rank computes. Each router writes its layer's row, so a report copies nothing
-     * and a layer's counts last until its next pass. */
+    if (!m.dp_attn)
+        m.b_eoff = decl_b(b, nm.f("moe_eoff"),  RAD_I32,     {m.moecfg.n_expert + 1});
     m.b_ecnt    = decl_b(b, nm.f("moe_ecnt"),   RAD_I32,
                          {g.n_layer + 1, m.moecfg.n_expert_all}, RAD_BUF_PERSIST);
     RAD_ARCH_TRY(rad_route_table(b, m.b_ecnt));
-    m.b_sorted  = decl_b(b, nm.f("moe_sorted"), RAD_I32,     {ER});
+    if (!m.dp_attn)
+        m.b_sorted = decl_b(b, nm.f("moe_sorted"), RAD_I32,  {ER});
     m.b_egu     = decl_b(b, nm.f("moe_egu"),    g.act_dtype, {ER, 2 * m.moecfg.n_ff_exp});
     m.a_eff.x   = decl_b(b, nm.f("moe_eff"),    g.act_dtype, {ER, m.moecfg.n_ff_exp});
     /* ER rows, not max_tok: an expert plane has one row per (token, slot). declare_qs's default
@@ -1316,7 +1368,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (m.moecfg.expert_rot)
             RAD_ARCH_TRY(m.a_hr.declare_qs(b, nm, g, "moe_hr", g.n_embd));
     }
-    m.b_edn     = decl_b(b, nm.f("moe_edn"),    g.act_dtype, {ER, g.n_embd});
+    if (!m.dp_attn)
+        m.b_edn = decl_b(b, nm.f("moe_edn"),    g.act_dtype, {ER, g.n_embd});
     m.b_emoe    = decl_b(b, nm.f("moe_out"),    g.act_dtype, {T, g.n_embd});
     if (m.moecfg.n_ff_shared > 0) {
         m.b_sgu   = decl_b(b, nm.f("moe_sgu"),   g.act_dtype, {T, 2 * m.moecfg.n_ff_shared});
@@ -1329,6 +1382,40 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.a_sff.q8_rot = m.trunk_rot;
         m.b_sout  = decl_b(b, nm.f("moe_sout"),  g.act_dtype, {T, g.n_embd});
         m.b_sgate = decl_b(b, nm.f("moe_sgate"), g.act_dtype, {T, 1});
+    }
+    if (m.dp_attn) {
+        const uint32_t xdt = m.arm8 ? RAD_I8 : RAD_F8E4M3;
+        const int64_t grp = m.arm8 ? (!m.trunk_rot && m.a_hr.g8 > 0 ? m.a_hr.g8 : m.a_x.g8)
+                                   : (int64_t)RAD_SCALE_GROUP;
+        const int n_arms = m.tbo ? 2 : 1;
+        for (int arm = 0; arm < n_arms; ++arm) {
+            const int64_t mw = arm == 0 ? m.moecfg.dp_rows : m.moecfg.dp_rows_b;
+            const char* sfx = arm == 0 ? "a" : "b";
+            auto& A = m.a2a[arm];
+            A.recv_x  = decl_b(b, nm.f("moe_a2a_rx_%s", sfx), xdt, {mw, g.n_embd});
+            A.recv_s  = decl_b(b, nm.f("moe_a2a_rs_%s", sfx), RAD_F32, {mw, g.n_embd / grp});
+            A.sorted  = decl_b(b, nm.f("moe_a2a_srt_%s", sfx), RAD_I32, {mw * m.moecfg.top_k});
+            A.eoff    = decl_b(b, nm.f("moe_a2a_eof_%s", sfx), RAD_I32, {m.moecfg.n_expert + 1});
+            A.ecnt    = decl_b(b, nm.f("moe_a2a_ecn_%s", sfx), RAD_I32, {m.moecfg.n_expert});
+            A.recv_ew = decl_b(b, nm.f("moe_a2a_rew_%s", sfx), RAD_F32, {mw * m.moecfg.top_k});
+            A.meta    = decl_b(b, nm.f("moe_a2a_meta_%s", sfx), RAD_I32,
+                               {32 + mw * (m.ep_world + m.moecfg.top_k + 1)});
+            A.edn     = decl_b(b, nm.f("moe_a2a_edn_%s", sfx), g.act_dtype,
+                               {mw * m.moecfg.top_k, g.n_embd});
+            if (m.tbo) {
+                for (rad_buf rb : {A.recv_x, A.recv_s, A.sorted, A.eoff, A.ecnt,
+                                   A.recv_ew, A.meta, A.edn}) {
+                    if (rb) RAD_ARCH_TRY(rad_buf_concurrent(b, rb));
+                }
+            }
+        }
+        if (m.tbo) {
+            for (rad_buf rb : {m.a_x.x, m.a_x.q, m.a_x.s, m.a_x.q8, m.a_x.s8,
+                               m.a_hr.q, m.a_hr.s, m.a_hr.q8, m.a_hr.s8,
+                               m.b_eids, m.b_ew}) {
+                if (rb) RAD_ARCH_TRY(rad_buf_concurrent(b, rb));
+            }
+        }
     }
 
     m.b_hout   = decl_b(b, nm.f("hout"),   g.act_dtype, {g.max_logit_rows, g.n_embd});
@@ -1381,11 +1468,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                               m.gguf ? nm.ckpt("output.weight") : nm.ckpt("lm_head.weight"),
                               m.gguf ? nm.ckpt("token_embd.weight")
                                      : nm.ckpt("model.language_model.embed_tokens.weight")));
+    const int tok_shard = m.dp_attn ? RAD_SHARD_NONE : RAD_SHARD_ROW;
     m.w_tok = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
-                     RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+                     RAD_ACCESS_VOCAB, tok_shard, grp_model());
     m.w_lm_head = decl_w(b, nm.f("output.weight"),
                          weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
-                         {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+                         {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, tok_shard, grp_model());
     if (!m.w_tok || !m.w_lm_head) return RAD_E_INVAL;
     /* The rank's rows, stated explicitly: a vocabulary the world does not divide (248320 at three
      * ranks) is split by rad_arch.h's rule (ceil to a 128-row block, last rank short), not the
@@ -1454,6 +1542,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mw.ecnt_pitch = m.moecfg.n_expert_all;
     mw.egu = m.b_egu; mw.eff = m.a_eff; mw.edn = m.b_edn; mw.moe = m.b_emoe;
     mw.sgu = m.b_sgu; mw.sff = m.a_sff; mw.sout = m.b_sout; mw.sgate = m.b_sgate;
+    for (int arm = 0; arm < 2; ++arm) {
+        mw.a2a[arm].recv_x  = m.a2a[arm].recv_x;
+        mw.a2a[arm].recv_s  = m.a2a[arm].recv_s;
+        mw.a2a[arm].sorted  = m.a2a[arm].sorted;
+        mw.a2a[arm].eoff    = m.a2a[arm].eoff;
+        mw.a2a[arm].ecnt    = m.a2a[arm].ecnt;
+        mw.a2a[arm].recv_ew = m.a2a[arm].recv_ew;
+        mw.a2a[arm].meta    = m.a2a[arm].meta;
+        mw.a2a[arm].edn     = m.a2a[arm].edn;
+    }
 
     HyperConn::Wire hw{};
     hw.h = m.b_h; hw.x = m.a_x; hw.inj = m.b_inj;
@@ -1476,6 +1574,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     RAD_ARCH_TRY(m.calib.begin(b, nm, g, ctx, g.n_layer, std::max(q_dim, v_dim) * g.world,
                                std::max<int64_t>(g.n_embd, std::max(q_dim, v_dim) * g.world)));
+    if (m.tbo) RAD_ARCH_TRY(rad_lane1_window_begin(b));
     for (int64_t l = 0; l < g.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
         lay.full = is_full_attention(l, interval) ? 1 : 0;
@@ -1726,7 +1825,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                      lay.hc_ffn.op_ar_write != 0));
         /* The write behind the block takes its gather where it can, declared after the block so
          * the buffers it reads are the block's outputs in declaration order. */
-        {
+        if (!m.dp_attn) {
             HyperConn::GatherSrc gs{};
             gs.ye     = lay.mlp.w.edn;
             gs.ew     = lay.mlp.w.ew;
@@ -1768,7 +1867,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
 
     /* Each routed layer predicts the next one's experts at its router input (MoeQ::xp_next). */
-    for (size_t l = 0; l + 1 < m.layers.size(); ++l) m.layers[l].mlp.xp_next = &m.layers[l + 1].mlp;
+    if (m.tbo) RAD_ARCH_TRY(rad_lane1_window_end(b));
+    if (!m.dp_attn)
+        for (size_t l = 0; l + 1 < m.layers.size(); ++l)
+            m.layers[l].mlp.xp_next = &m.layers[l + 1].mlp;
 
     /* ---- sparse prefill gather of the wide stream before output_hc.
      *
@@ -2434,6 +2536,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
         return;
     }
 
+    if (m.dp_attn && T == 0) {
+        if (batch->draft_pass != 0) return;
+        for (const Layer& l : m.layers) l.mlp.step(c, batch);
+        return;
+    }
+
     /* An MTP pass runs only the head. The trunk already left its wide stream in `h`; the head
      * turns the rows it wants into a draft token or one more position of its own attention
      * history, by the sign of `draft_pass` (rad_block_mtp_hc.h). Zero is a trunk step. */
@@ -2533,6 +2641,19 @@ uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
     if (!c || !batch) return 0;
     if (batch->enc) return 1;
     Model& m = g_model[rad_slot(c)];
+    uint64_t dp_mix = 0;
+    if (m.dp_attn) {
+        dp_mix = (uint64_t)rad_dp_world_tok(c) * 0x9e3779b97f4a7c15ull;
+        if (m.tbo) {
+            dp_mix ^= (uint64_t)rad_dp_tbo_tok(c, 0, 1) * 0xbf58476d1ce4e5b9ull;
+            dp_mix ^= (uint64_t)rad_dp_tbo_tok(c, 1, 1) * 0x94d049bb133111ebull;
+        }
+    }
+    auto mix_dp = [&](uint64_t key) -> uint64_t {
+        if (!key || !m.dp_attn) return key;
+        const uint64_t r = key ^ dp_mix;
+        return r ? r : 1;
+    };
     /* Which side of the indexer's exactness bound the step is on by the attention group's exact
      * host bound, by which the full-attention layers and the indexer decide whether the step
      * needs scores (AttnGatedQ::qsa_within, qsa_exact_host). The core's key holds only the
@@ -2550,7 +2671,7 @@ uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
     /* A decode pass, a speculative verify or an MTP draft included, issues every launch at the
      * step's keyed context bound (RadArgs::kv_used_max_h), never the live maximum, so the core's
      * key holds its geometry. */
-    if (batch->phase == RAD_PHASE_DECODE) return 1 | sel;
+    if (batch->phase == RAD_PHASE_DECODE) return mix_dp(1 | sel);
     /* Mixed batches split the query rows into decode and prefill subsets before attention, which
      * read the live maximum. The whole-batch host summary cannot key those subset geometries
      * exactly, nor a drafter's or a verify's rows inside a prefill pass. */
@@ -2562,7 +2683,7 @@ uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
         if (layer.attn.kv_block != 4) return 0;
         has_full_attention = true;
     }
-    if (!has_full_attention) return 1 | sel;
+    if (!has_full_attention) return mix_dp(1 | sel);
     /* gqa 4 and 8 are Qwen4-35B-A3B's (TP4, TP1/2): their 4-token-page prefill launches the same
      * NWARPS * 16 / gqa query block as 6 and 12 (r4d_attn_paged_gqa8.hip), so the key below holds. */
     if (m.g.head_dim != 256 ||
@@ -2594,7 +2715,7 @@ uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
     const uint64_t grid = rad_prefill_grid_key(q_len, bq, splits, kv_heads, num_seqs, nwarps * 32);
     /* 0 stays "unknown"; the side of the bound rides in a bit the grid key's mix does not leave
      * meaningful, so two sides are two keys. */
-    return grid ? ((grid << 2) | 1 | sel) : 0;
+    return grid ? mix_dp((grid << 2) | 1 | sel) : 0;
 }
 
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
