@@ -359,7 +359,24 @@ typedef struct RadBuildCtx {
     /* ---- appended for DP attention + P2P all-to-all EP MoE + TBO */
     int      dp_attn;       /* --dp-attn: nonzero enables DP attention + A2A EP MoE across world_size */
     int      tbo;           /* --tbo: nonzero enables two-microbatch overlap around MoE A2A */
+    /* --dp-size: how many data-parallel attention groups the world splits into, under dp_attn.
+     * The world is a dp_size x (world_size / dp_size) mesh: rank r is in DP group
+     * r / (world_size / dp_size) and is rank r % (world_size / dp_size) of that group's
+     * tensor-parallel communicator, over which the plugin's ordinary collectives run (the core
+     * gives each its sub-group at init). ep_a2a_* ops run across the groups, between ranks of
+     * equal TP rank. 0 under dp_attn means world_size (pure DP: every rank its own group). */
+    int      dp_size;
 } RadBuildCtx;
+
+/* The tensor-parallel width inside one DP group: world_size without dp_attn. */
+static inline int rad_build_tp_inner(const RadBuildCtx* c) {
+    if (!c->dp_attn) return c->world_size;
+    const int dp = c->dp_size > 0 ? c->dp_size : c->world_size;
+    return dp > 0 && c->world_size % dp == 0 ? c->world_size / dp : 1;
+}
+static inline int rad_build_dp_size(const RadBuildCtx* c) {
+    return c->dp_attn ? c->world_size / rad_build_tp_inner(c) : 1;
+}
 
 /* The most instances (engine ranks) one process holds at once; every slot is below it. */
 #define RAD_MAX_SLOTS 32
