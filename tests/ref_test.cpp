@@ -2716,7 +2716,7 @@ TEST(op_vocabulary) {
         "gdn_conv_prep", "gdn_conv_update", "gdn_kkt_solve", "gdn_chunk_scan",
         "gdn_recurrent_update", "gdn_conv_recurrent_update", "gdn_gated_rmsnorm",
         "gdn_conv_update_tree", "gdn_recurrent_update_tree", "gdn_conv_recurrent_update_tree",
-        "all_reduce", "all_gather",
+        "all_reduce", "all_gather", "ep_a2a_dispatch", "ep_a2a_combine",
         "embed_lookup", "logits_gemm",
         "sample_penalties", "sample_dry", "sample_ngram_ban", "sample_temp", "sample_topk",
         "sample_topp", "sample_minp", "sample_typical", "sample_xtc", "sample_mask",
@@ -14500,6 +14500,11 @@ std::vector<Geo> geometries() {
         G("all_reduce", "numel", 16, a.i("world_size", 1).i("numel", R).s("dtype", "f32")
                                      .i("exact", 1)),
         G("all_gather", "numel", 16, a.i("world_size", 1).i("numel", R).s("dtype", "f32")),
+        G("ep_a2a_dispatch", "M", 3, a.i("world_size", 1).i("M", R).i("n_embd", 128)
+                                      .i("n_expert", 4).i("top_k", 2).i("group", 128)
+                                      .s("dtype", "i8")),
+        G("ep_a2a_combine", "M", 3, a.i("world_size", 1).i("M", R).i("n_embd", 16)
+                                     .i("top_k", 2).s("dtype", "bf16").s("act", "sigmoid")),
         G("embed_lookup", "M", 3, a.i("M", R).i("n_embd", 8).i("n_vocab", 20).s("dtype", "f32")),
         G("embed_lookup_q", "M", 3, a.i("M", R).i("n_embd", 8).i("n_vocab", 20)
                                     .s("dtype", "fp8_e4m3")),
@@ -14790,7 +14795,8 @@ bool undrawable(const char* op) {
            !std::strcmp(op, "lili_cand") ||
            /* Whole raster grids with segment boundaries: the window_order cases here and in
             * avx_check_hand.cpp build them. */
-           !std::strcmp(op, "window_order");
+           !std::strcmp(op, "window_order") ||
+           !std::strcmp(op, "ep_a2a_combine");
 }
 
 uint32_t lcg(uint32_t* s) { *s = *s * 1664525u + 1013904223u; return *s >> 8; }

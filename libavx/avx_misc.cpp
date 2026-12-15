@@ -16,6 +16,8 @@
 #include "avx_vec.h"
 #include "avx_common.h"
 
+#include <vector>
+
 using namespace avx;
 
 /* Reciprocal RMS of one n-wide stream, accumulated in f64 as libref's `group_rsqrt`. The rsqrt is
@@ -575,5 +577,189 @@ AVX_KERNEL(all_gather) {
         return RAD_OK;
     }
     for (int64_t i = 0; i < nel; ++i) stt(y, offlin(y, i), ldt(x, offlin(x, i)));
+    return RAD_OK;
+}
+
+/* ep_a2a_dispatch / ep_a2a_combine serve world_size 1 only (cross-rank falls through to libref). */
+static constexpr int kAvxEpMetaHdr = 32;
+struct AvxEpRecSlot { int32_t g_u, slot; float w; };
+
+AVX_KERNEL(ep_a2a_dispatch) {
+    if (a->n_t < 11) return RAD_E_INVAL;
+    const RadTensor* x          = rad_arg_in(a, 0);
+    const RadTensor* scale      = rad_arg_in(a, 1);
+    const RadTensor* ids        = rad_arg_in(a, 2);
+    const RadTensor* ew         = rad_arg_in(a, 3);
+    const RadTensor* recv_x     = rad_arg_in(a, 4);
+    const RadTensor* recv_scale = rad_arg_in(a, 5);
+    const RadTensor* sorted     = rad_arg_in(a, 6);
+    const RadTensor* eoff       = rad_arg_in(a, 7);
+    const RadTensor* ecnt       = rad_arg_in(a, 8);
+    const RadTensor* recv_ew    = rad_arg_in(a, 9);
+    const RadTensor* meta_t     = rad_arg_in(a, 10);
+    if (!recv_x || !sorted || !eoff || !ecnt || !recv_ew || !meta_t) return RAD_E_INVAL;
+
+    const int world   = (int)p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
+    const int64_t Mw  = band_rows(recv_x->shape[0], p_int(a, "M", 0));
+    const int64_t ne  = p_int(a, "n_embd", 0);
+    const int64_t nexp = p_int(a, "n_expert", 0);
+    const int64_t K   = p_int(a, "top_k", 0);
+    const int64_t grp = p_int(a, "group", 0);
+    if (world <= 0 || Mw <= 0 || ne <= 0 || nexp <= 0 || K <= 0) return RAD_E_SHAPE;
+    if (world > 1) return RAD_E_UNSUPPORTED;
+
+    const int64_t esz = rad_dtype_bytes(recv_x->dtype, 1);
+    if (esz <= 0) return RAD_E_DTYPE;
+    const int64_t ngrp = grp > 0 ? ne / grp : 0;
+    if (grp > 0 && (!recv_scale || ne % grp != 0)) return RAD_E_SHAPE;
+
+    const int64_t local_M = x ? x->shape[0] : 0;
+    if (local_M > Mw) return RAD_E_SHAPE;
+    if (local_M > 0 && (!ids || !ew || (grp > 0 && !scale))) return RAD_E_INVAL;
+
+    const int64_t need_meta = kAvxEpMetaHdr + Mw * (1 + K + 1);
+    if (numel(meta_t) < need_meta) return RAD_E_SHAPE;
+
+    std::vector<int32_t> tok_to_u((size_t)local_M, -1);
+    int32_t total_u = 0;
+    for (int64_t t = 0; t < local_M; ++t) {
+        for (int64_t j = 0; j < K; ++j) {
+            const int32_t gid = (int32_t)ldi(ids, offlin(ids, t * K + j));
+            if (gid < 0 || gid >= nexp) continue;
+            if (tok_to_u[(size_t)t] < 0) tok_to_u[(size_t)t] = total_u++;
+        }
+    }
+
+    uint8_t* dst_x = static_cast<uint8_t*>(recv_x->data);
+    int64_t recv_M = 0;
+    std::vector<std::vector<AvxEpRecSlot>> by_exp((size_t)nexp);
+    for (int64_t t = 0; t < local_M; ++t) {
+        const int32_t g_u = tok_to_u[(size_t)t];
+        if (g_u < 0) continue;
+        const uint8_t* src_x = static_cast<const uint8_t*>(x->data);
+        std::memcpy(dst_x + (size_t)g_u * (size_t)ne * (size_t)esz,
+                    src_x + (size_t)t * (size_t)ne * (size_t)esz,
+                    (size_t)ne * (size_t)esz);
+        if (grp > 0) {
+            for (int64_t c = 0; c < ngrp; ++c)
+                stt(recv_scale, offlin(recv_scale, (int64_t)g_u * ngrp + c),
+                    ldt(scale, offlin(scale, t * ngrp + c)));
+        }
+        int32_t slot = 0;
+        for (int64_t j = 0; j < K; ++j) {
+            const int32_t gid = (int32_t)ldi(ids, offlin(ids, t * K + j));
+            if (gid < 0 || gid >= nexp) continue;
+            const float w = ldt(ew, offlin(ew, t * K + j));
+            by_exp[(size_t)gid].push_back(AvxEpRecSlot{ g_u, slot, w });
+            ++slot;
+            ++recv_M;
+        }
+    }
+
+    int32_t* meta = static_cast<int32_t*>(meta_t->data);
+    std::memset(meta, 0, (size_t)kAvxEpMetaHdr * sizeof(int32_t));
+    meta[0]  = total_u;
+    meta[8]  = 0;
+    meta[16] = total_u;
+    meta[24] = total_u;
+    meta[25] = (int32_t)recv_M;
+    meta[26] = (int32_t)local_M;
+    meta[27] = (int32_t)Mw;
+    meta[28] = 1;
+    meta[29] = (int32_t)K;
+
+    int32_t* m_tok_u   = meta + kAvxEpMetaHdr;
+    for (int64_t t = 0; t < local_M; ++t) m_tok_u[t] = tok_to_u[(size_t)t];
+    int32_t* m_u_slots = m_tok_u + Mw;
+    for (int64_t u = 0; u < (int64_t)total_u * K; ++u) m_u_slots[u] = -1;
+
+    int32_t* p_eoff = static_cast<int32_t*>(eoff->data);
+    int32_t* p_ecnt = static_cast<int32_t*>(ecnt->data);
+    int32_t* p_sort = static_cast<int32_t*>(sorted->data);
+    int64_t cur = 0;
+    p_eoff[0] = 0;
+    for (int64_t e = 0; e < nexp; ++e) {
+        const auto& v = by_exp[(size_t)e];
+        p_ecnt[e] = (int32_t)v.size();
+        for (const AvxEpRecSlot& rs : v) {
+            p_sort[cur] = rs.g_u * (int32_t)K + rs.slot;
+            stt(recv_ew, offlin(recv_ew, cur), rs.w);
+            m_u_slots[(int64_t)rs.g_u * K + rs.slot] = (int32_t)cur;
+            ++cur;
+        }
+        p_eoff[e + 1] = (int32_t)cur;
+    }
+    const int64_t s_cap = numel(sorted);
+    for (; cur < s_cap; ++cur) p_sort[cur] = -1;
+    return RAD_OK;
+}
+
+AVX_KERNEL(ep_a2a_combine) {
+    if (a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor* edn     = rad_arg_in(a, 0);
+    const RadTensor* recv_ew = rad_arg_in(a, 1);
+    const RadTensor* meta_t  = rad_arg_in(a, 2);
+    const RadTensor* shared  = a->n_t > 3 ? rad_arg_in(a, 3) : nullptr;
+    const RadTensor* sgate   = a->n_t > 4 ? rad_arg_in(a, 4) : nullptr;
+    const RadTensor* y       = a->n_t > 5 ? rad_arg_in(a, 5) : nullptr;
+    if (!edn || !recv_ew || !meta_t) return RAD_E_INVAL;
+
+    const int world   = (int)p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
+    const int64_t Mw  = y ? band_rows(y->shape[0], p_int(a, "M", 0)) : p_int(a, "M", 0);
+    const int64_t ne  = p_int(a, "n_embd", 0);
+    const int64_t K   = p_int(a, "top_k", 0);
+    const char* act   = p_str(a, "act", "sigmoid");
+    const bool sig    = act && std::strcmp(act, "none") != 0;
+    if (world <= 0 || Mw <= 0 || ne <= 0 || K <= 0) return RAD_E_SHAPE;
+    if (world > 1) return RAD_E_UNSUPPORTED;
+
+    const int32_t* meta        = static_cast<const int32_t*>(meta_t->data);
+    const int32_t total_recv_u = meta[24];
+    const int32_t local_M      = meta[26];
+    const int32_t M_cap        = meta[27];
+    if (total_recv_u < 0 || total_recv_u > M_cap || local_M < 0 || local_M > M_cap || M_cap > Mw)
+        return RAD_E_SHAPE;
+    const int32_t* m_tok_u     = meta + kAvxEpMetaHdr;
+    const int32_t* m_u_slots   = m_tok_u + M_cap;
+
+    const uint32_t dt = edn->dtype;
+    std::vector<float> packed((size_t)total_recv_u * (size_t)ne, 0.0f);
+    for (int32_t gu = 0; gu < total_recv_u; ++gu) {
+        const int32_t* us = &m_u_slots[(int64_t)gu * K];
+        for (int64_t c = 0; c < ne; ++c) {
+            float acc = 0.0f;
+            for (int64_t s = 0; s < K; ++s) {
+                const int32_t m = us[s];
+                if (m < 0 || m >= Mw * K) continue;
+                const float w = ldt(recv_ew, offlin(recv_ew, m));
+                const float v = ldt(edn, offlin(edn, (int64_t)m * ne + c));
+                acc += w * v;
+            }
+            packed[(size_t)gu * (size_t)ne + (size_t)c] = narrow1(dt, acc);
+        }
+    }
+
+    if (local_M > 0 && y) {
+        for (int32_t t = 0; t < local_M; ++t) {
+            float gate = 1.0f;
+            if (shared && sgate) {
+                const float v0 = ldt(sgate, offlin(sgate, t));
+                gate = sig ? (1.0f / (1.0f + sc_exp(-v0))) : v0;
+            }
+            for (int64_t c = 0; c < ne; ++c) {
+                float acc = 0.0f;
+                const int32_t u = m_tok_u[t];
+                if (u >= 0) acc += packed[(size_t)u * (size_t)ne + (size_t)c];
+                if (shared) {
+                    const float sh_v = narrow1(y->dtype,
+                        ldt(shared, offlin(shared, (int64_t)t * ne + c)) * gate);
+                    const float r_v = narrow1(y->dtype, acc);
+                    stt(y, offlin(y, (int64_t)t * ne + c), r_v + sh_v);
+                } else {
+                    stt(y, offlin(y, (int64_t)t * ne + c), acc);
+                }
+            }
+        }
+    }
     return RAD_OK;
 }

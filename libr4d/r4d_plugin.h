@@ -583,6 +583,12 @@ int  r4d_rad_ar_hc_wide_win_host_init(const RadParam*, int, int rank, int world,
 /* Whether a row's (init, entry) pair is one the all-reduce code can serve: a windowed init only
  * with an entry that windows. r4d_rows.cpp checks the table against this at open. */
 int  r4d_ar_row_decl_ok(RadInitFn, RadLaunchFn);
+/* -- all-to-all EP dispatch / combine (r4d_ep_a2a.hip) -- */
+int  r4d_rad_ep_a2a_init(const RadParam*, int, int rank, int world, void** out);
+int  r4d_rad_ep_a2a_host_init(const RadParam*, int, int rank, int world, void** out);
+void r4d_rad_ep_a2a_fini(void*);
+int  r4d_rad_ep_a2a_dispatch(const RadArgs*, RadStream);
+int  r4d_rad_ep_a2a_combine (const RadArgs*, RadStream);
 /* Whether an init is one of the windowed ones - the row's half of the gates, on its own so a test
  * can state what its instance should be. And what an instance is: 1 its slot holds a whole message,
  * 0 one window. kernelcommon/rad_ar_entry.h. */
@@ -1017,6 +1023,8 @@ int r4d_shape_rope_table        (const RadParam*, int, int operand, RadOpdDesc*)
 
 int r4d_shape_all_reduce           (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_all_gather           (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_ep_a2a_dispatch      (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_ep_a2a_combine       (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_ln_had_quant_i8   (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_rmsnorm_quant_fp8 (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_rmsnorm      (const RadParam*, int, int operand, RadOpdDesc*);
