@@ -125,6 +125,17 @@ public:
                              const IdleTiers* tiers = nullptr)
         : s_(s), sampler_(sampler), tiers_(tiers) {}
 
+    void set_dp(std::vector<Scheduler*> scheds, std::vector<const IdleTiers*> tiers,
+                std::function<void()> wake = {}) {
+        std::lock_guard<std::mutex> lk(dp_mu_);
+        dp_scheds_ = std::move(scheds);
+        dp_tiers_ = std::move(tiers);
+        dp_wake_ = std::move(wake);
+        dp_owner_.clear();
+        dp_session_rank_.clear();
+        dp_rr_ = 0;
+    }
+
     int admit(const SamplingParams& sp, std::string* why) const override {
         if (!sampler_) return RAD_OK;
         return sampler_->check_request(sp, why);
@@ -159,9 +170,71 @@ public:
             for (size_t i = 0; i < n; ++i)
                 if (!ps[i]->session_label.empty()) labels_[(*ids)[i]] = ps[i]->session_label;
         }
-        s_->add_all(ps.data(), n, rc.data());
+        if (dp_scheds_.empty()) {
+            s_->add_all(ps.data(), n, rc.data());
+        } else {
+            const size_t nr = dp_scheds_.size();
+            std::vector<int64_t> load(nr, 0);
+            for (size_t k = 0; k < nr; ++k) {
+                const rad::SchedMetrics m = dp_scheds_[k]->observed_metrics();
+                load[k] = m.running + m.queue_depth;
+            }
+            std::vector<std::vector<std::unique_ptr<Request>>> per_ps(nr);
+            std::vector<std::vector<size_t>> per_idx(nr);
+            std::vector<size_t> assigned(n, 0);
+            {
+                std::lock_guard<std::mutex> lk(dp_mu_);
+                for (size_t i = 0; i < n; ++i) {
+                    int64_t min_load = load[0];
+                    for (size_t k = 1; k < nr; ++k)
+                        if (load[k] < min_load) min_load = load[k];
+                    size_t best = 0;
+                    bool picked = false;
+                    if (!ps[i]->session_label.empty()) {
+                        auto sit = dp_session_rank_.find(ps[i]->session_label);
+                        if (sit != dp_session_rank_.end() && sit->second < nr &&
+                            load[sit->second] <= min_load + 2) {
+                            best = sit->second;
+                            picked = true;
+                        }
+                    }
+                    if (!picked) {
+                        for (size_t off = 0; off < nr; ++off) {
+                            const size_t k = (dp_rr_ + off) % nr;
+                            if (load[k] == min_load) {
+                                best = k;
+                                dp_rr_ = (k + 1) % nr;
+                                break;
+                            }
+                        }
+                        if (!ps[i]->session_label.empty())
+                            dp_session_rank_[ps[i]->session_label] = best;
+                    }
+                    assigned[i] = best;
+                    dp_owner_[(*ids)[i]] = best;
+                    ++load[best];
+                }
+            }
+            for (size_t i = 0; i < n; ++i) {
+                const size_t k = assigned[i];
+                per_ps[k].push_back(std::move(ps[i]));
+                per_idx[k].push_back(i);
+            }
+            for (size_t k = 0; k < nr; ++k) {
+                if (per_ps[k].empty()) continue;
+                std::vector<int> sub_rc(per_ps[k].size(), RAD_OK);
+                dp_scheds_[k]->add_all(per_ps[k].data(), per_ps[k].size(), sub_rc.data());
+                for (size_t j = 0; j < per_idx[k].size(); ++j)
+                    rc[per_idx[k][j]] = sub_rc[j];
+            }
+            if (dp_wake_) dp_wake_();
+        }
         for (size_t i = 0; i < n; ++i) {
             if (rc[i] >= 0) continue;
+            if (!dp_scheds_.empty()) {
+                std::lock_guard<std::mutex> lk(dp_mu_);
+                dp_owner_.erase((*ids)[i]);
+            }
             {
                 std::lock_guard<std::mutex> lk(labels_mu_);
                 labels_.erase((*ids)[i]);
@@ -175,16 +248,61 @@ public:
         }
     }
 
-    void cancel(uint64_t id) override { s_->cancel(id); }
+    void cancel(uint64_t id) override {
+        if (dp_scheds_.empty()) { s_->cancel(id); return; }
+        Scheduler* target = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(dp_mu_);
+            auto it = dp_owner_.find(id);
+            if (it != dp_owner_.end() && it->second < dp_scheds_.size())
+                target = dp_scheds_[it->second];
+        }
+        if (target) target->cancel(id);
+        else for (Scheduler* ds : dp_scheds_) ds->cancel(id);
+        if (dp_wake_) dp_wake_();
+    }
     void reap(uint64_t id) override {
-        s_->reap(id);
+        if (dp_scheds_.empty()) {
+            s_->reap(id);
+        } else {
+            Scheduler* target = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(dp_mu_);
+                auto it = dp_owner_.find(id);
+                if (it != dp_owner_.end() && it->second < dp_scheds_.size())
+                    target = dp_scheds_[it->second];
+                dp_owner_.erase(id);
+            }
+            if (target) target->reap(id);
+            else for (Scheduler* ds : dp_scheds_) ds->reap(id);
+        }
         std::lock_guard<std::mutex> lk(labels_mu_);
         labels_.erase(id);
     }
 
-    int64_t reset_prefix_cache() override { return s_->reset_prefix_cache(); }
-    int64_t max_in_flight() const override { return s_->max_in_flight(); }
-    int     set_max_in_flight(int64_t n) override { return s_->set_max_in_flight(n); }
+    int64_t reset_prefix_cache() override {
+        if (dp_scheds_.empty()) return s_->reset_prefix_cache();
+        int64_t total = 0;
+        for (Scheduler* ds : dp_scheds_) total += ds->reset_prefix_cache();
+        return total;
+    }
+    int64_t max_in_flight() const override {
+        if (dp_scheds_.empty()) return s_->max_in_flight();
+        int64_t total = 0;
+        for (const Scheduler* ds : dp_scheds_) total += ds->max_in_flight();
+        return total;
+    }
+    int     set_max_in_flight(int64_t n) override {
+        if (dp_scheds_.empty()) return s_->set_max_in_flight(n);
+        const int64_t nr = (int64_t)dp_scheds_.size();
+        const int64_t each = n > 0 ? std::max<int64_t>(1, (n + nr - 1) / nr) : n;
+        int rc = RAD_OK;
+        for (Scheduler* ds : dp_scheds_) {
+            const int s = ds->set_max_in_flight(each);
+            if (s < 0 && rc == RAD_OK) rc = s;
+        }
+        return rc;
+    }
 
     /* The engine's LoRA slot names, indexed the same as ReqStat::lora_slot and the metrics'
      * loras array. Wired by the engine beside the other callbacks. */
@@ -195,19 +313,39 @@ public:
 
     int release_session(const std::string& label, uint64_t id, int64_t keep_tokens,
                         SessionReleased* out) override {
-        SessionRelease r;
-        const int rc = s_->release_session(label, id, keep_tokens, &r);
-        if (out) {
-            out->sessions = r.sessions;
-            out->entries = r.entries;
-            out->tokens = r.tokens;
-            out->device_bytes = r.device_bytes;
-            out->host_bytes = r.host_bytes;
-            out->snapshots = r.snapshots;
-            out->kept_tokens = r.kept_tokens;
-            out->kept_shared = r.kept_shared;
-            out->kept_live = r.kept_live;
+        if (dp_scheds_.empty()) {
+            SessionRelease r;
+            const int rc = s_->release_session(label, id, keep_tokens, &r);
+            if (out) {
+                out->sessions = r.sessions;
+                out->entries = r.entries;
+                out->tokens = r.tokens;
+                out->device_bytes = r.device_bytes;
+                out->host_bytes = r.host_bytes;
+                out->snapshots = r.snapshots;
+                out->kept_tokens = r.kept_tokens;
+                out->kept_shared = r.kept_shared;
+                out->kept_live = r.kept_live;
+            }
+            return rc;
         }
+        int rc = RAD_OK;
+        SessionReleased agg{};
+        for (Scheduler* ds : dp_scheds_) {
+            SessionRelease r;
+            const int s = ds->release_session(label, id, keep_tokens, &r);
+            if (s < 0 && rc == RAD_OK) rc = s;
+            agg.sessions += r.sessions;
+            agg.entries += r.entries;
+            agg.tokens += r.tokens;
+            agg.device_bytes += r.device_bytes;
+            agg.host_bytes += r.host_bytes;
+            agg.snapshots += r.snapshots;
+            agg.kept_tokens += r.kept_tokens;
+            agg.kept_shared += r.kept_shared;
+            agg.kept_live += r.kept_live;
+        }
+        if (out) *out = agg;
         return rc;
     }
 
@@ -215,50 +353,61 @@ public:
      * to "seconds ago" here, so only the monotonic clock is authoritative. */
     TierCounters tier_counters() const override {
         TierCounters c;
-        if (!tiers_) return c;
-        const IdleTiers::Stats& s = tiers_->stats();
-        c.to_host = s.to_host; c.dropped = s.dropped; c.promoted = s.promoted;
-        c.host_drops = s.host_drops; c.failures = s.failures;
-        c.held_back = s.held_back;
-        c.host_bytes = s.host_bytes;
-        c.restores = s.restores; c.restore_ns = s.restore_ns;
-        c.flushes = s.flushes; c.flush_ns = s.flush_ns;
-        c.ck_bytes = tiers_->ckpt_bytes();
-        c.ck_slots = tiers_->ckpt_slots();
-        c.host_on = tiers_->host_on();
+        auto add_tier = [&](const IdleTiers* t) {
+            if (!t) return;
+            const IdleTiers::Stats& s = t->stats();
+            c.to_host += s.to_host; c.dropped += s.dropped; c.promoted += s.promoted;
+            c.host_drops += s.host_drops; c.failures += s.failures;
+            c.held_back += s.held_back;
+            c.host_bytes += s.host_bytes;
+            c.restores += s.restores; c.restore_ns += s.restore_ns;
+            c.flushes += s.flushes; c.flush_ns += s.flush_ns;
+            c.ck_bytes += t->ckpt_bytes();
+            c.ck_slots += t->ckpt_slots();
+            c.host_on = c.host_on || t->host_on();
+        };
+        if (dp_tiers_.empty()) add_tier(tiers_);
+        else for (const IdleTiers* t : dp_tiers_) add_tier(t);
         return c;
     }
 
     int sessions(std::vector<SessionStat>* out, SessionOccupancy* occ) const override {
         out->clear();
-        if (!tiers_) return 0;
-        IdleTiers::Occupancy held;
-        const std::vector<IdleTiers::SessionInfo> v = tiers_->sessions(occ ? &held : nullptr);
-        if (occ) {
-            occ->host_bytes = held.host_bytes;
-            occ->host_cap_bytes = held.host_cap_bytes;
-        }
+        std::vector<const IdleTiers*> ts;
+        if (!dp_tiers_.empty()) ts = dp_tiers_;
+        else if (tiers_) ts.push_back(tiers_);
+        if (ts.empty()) return 0;
+        if (occ) { occ->host_bytes = 0; occ->host_cap_bytes = 0; }
         const uint64_t now = rad_mono_ns();
         const std::vector<std::string> lnames = lora_names();
-        out->reserve(v.size());
-        for (const IdleTiers::SessionInfo& s : v) {
-            SessionStat o;
-            o.id        = s.id;
-            o.model     = s.model;
-            o.label     = s.label;
-            o.lora      = s.last_lora_slot >= 0 && s.last_lora_slot < (int)lnames.size()
-                              ? lnames[(size_t)s.last_lora_slot] : std::string();
-            o.n_tokens  = s.n_tokens;
-            o.bytes     = s.bytes;
-            o.idle_s    = now > s.last_used_ns  ? (double)(now - s.last_used_ns)  / 1e9 : 0.0;
-            o.age_s     = now > s.first_seen_ns ? (double)(now - s.first_seen_ns) / 1e9 : 0.0;
-            o.on_device = s.on_device;
-            o.on_host   = s.on_host;
-            o.moving    = s.moving;
-            o.snapshots   = s.snapshots;
-            o.snap_bytes  = s.snap_bytes;
-            o.resume_tokens = s.resume_tokens;
-            out->push_back(std::move(o));
+        for (const IdleTiers* t : ts) {
+            if (!t) continue;
+            IdleTiers::Occupancy held;
+            const std::vector<IdleTiers::SessionInfo> v = t->sessions(occ ? &held : nullptr);
+            if (occ) {
+                occ->host_bytes += held.host_bytes;
+                occ->host_cap_bytes += held.host_cap_bytes;
+            }
+            out->reserve(out->size() + v.size());
+            for (const IdleTiers::SessionInfo& s : v) {
+                SessionStat o;
+                o.id        = s.id;
+                o.model     = s.model;
+                o.label     = s.label;
+                o.lora      = s.last_lora_slot >= 0 && s.last_lora_slot < (int)lnames.size()
+                                  ? lnames[(size_t)s.last_lora_slot] : std::string();
+                o.n_tokens  = s.n_tokens;
+                o.bytes     = s.bytes;
+                o.idle_s    = now > s.last_used_ns  ? (double)(now - s.last_used_ns)  / 1e9 : 0.0;
+                o.age_s     = now > s.first_seen_ns ? (double)(now - s.first_seen_ns) / 1e9 : 0.0;
+                o.on_device = s.on_device;
+                o.on_host   = s.on_host;
+                o.moving    = s.moving;
+                o.snapshots   = s.snapshots;
+                o.snap_bytes  = s.snap_bytes;
+                o.resume_tokens = s.resume_tokens;
+                out->push_back(std::move(o));
+            }
         }
         return (int)out->size();
     }
@@ -267,39 +416,44 @@ public:
      * running request whose prompt is not yet all in the KV. The table reports it separately. */
     int requests(std::vector<RequestStat>* out) const override {
         std::vector<Scheduler::ReqStat> raw(256);
-        const int n = s_->observed_requests(raw.data(), (int)raw.size());
+        std::vector<const Scheduler*> src;
+        if (dp_scheds_.empty()) src.push_back(s_);
+        else src.assign(dp_scheds_.begin(), dp_scheds_.end());
         const std::vector<std::string> lnames = lora_names();
         out->clear();
-        out->reserve((size_t)n);
-        for (int i = 0; i < n; ++i) {
-            const Scheduler::ReqStat& r = raw[(size_t)i];
-            RequestStat o;
-            o.id = r.id;
-            switch ((ReqState)r.state) {
-                case ReqState::Waiting:   o.state = "waiting";   break;
-                case ReqState::Preempted: o.state = "preempted"; break;
-                case ReqState::Running:
-                    o.state = r.computed_tokens < r.prompt_tokens ? "prefill" : "decode";
-                    break;
-                default:                  o.state = "done";      break;
+        for (const Scheduler* ds : src) {
+            const int n = ds->observed_requests(raw.data(), (int)raw.size());
+            out->reserve(out->size() + (size_t)n);
+            for (int i = 0; i < n; ++i) {
+                const Scheduler::ReqStat& r = raw[(size_t)i];
+                RequestStat o;
+                o.id = r.id;
+                switch ((ReqState)r.state) {
+                    case ReqState::Waiting:   o.state = "waiting";   break;
+                    case ReqState::Preempted: o.state = "preempted"; break;
+                    case ReqState::Running:
+                        o.state = r.computed_tokens < r.prompt_tokens ? "prefill" : "decode";
+                        break;
+                    default:                  o.state = "done";      break;
+                }
+                o.prompt_tokens   = r.prompt_tokens;
+                o.computed_tokens = r.computed_tokens;
+                o.cached_tokens   = r.cached_tokens;
+                o.output_tokens   = r.output_tokens;
+                o.max_tokens      = r.max_tokens;
+                o.ctx_tokens      = r.ctx_tokens;
+                o.kv_blocks       = r.kv_blocks;
+                o.kv_tokens       = r.kv_tokens;
+                o.n_draft         = r.n_draft;
+                o.slot            = r.slot;
+                o.lora = r.lora_slot >= 0 && r.lora_slot < (int)lnames.size() ? lnames[(size_t)r.lora_slot]
+                                                                               : std::string();
+                o.age_s           = r.age_s;
+                o.ttft_s          = r.ttft_s;
+                o.prefill_s       = r.prefill_s;
+                o.decode_tps      = r.decode_tps;
+                out->push_back(std::move(o));
             }
-            o.prompt_tokens   = r.prompt_tokens;
-            o.computed_tokens = r.computed_tokens;
-            o.cached_tokens   = r.cached_tokens;
-            o.output_tokens   = r.output_tokens;
-            o.max_tokens      = r.max_tokens;
-            o.ctx_tokens      = r.ctx_tokens;
-            o.kv_blocks       = r.kv_blocks;
-            o.kv_tokens       = r.kv_tokens;
-            o.n_draft         = r.n_draft;
-            o.slot            = r.slot;
-            o.lora = r.lora_slot >= 0 && r.lora_slot < (int)lnames.size() ? lnames[(size_t)r.lora_slot]
-                                                                           : std::string();
-            o.age_s           = r.age_s;
-            o.ttft_s          = r.ttft_s;
-            o.prefill_s       = r.prefill_s;
-            o.decode_tps      = r.decode_tps;
-            out->push_back(std::move(o));
         }
         {
             std::lock_guard<std::mutex> lk(labels_mu_);
@@ -308,13 +462,61 @@ public:
                 if (it != labels_.end()) o.session_id = it->second;
             }
         }
-        return n;
+        return (int)out->size();
     }
 
     /* Both read the copy the engine thread publishes (Scheduler::publish), never the
      * scheduler's live state: every caller is an observer. */
     SchedMetrics metrics() const override {
-        return bridge_metrics(s_->observed_metrics());
+        if (dp_scheds_.empty()) return bridge_metrics(s_->observed_metrics());
+        SchedMetrics agg = bridge_metrics(dp_scheds_[0]->observed_metrics());
+        double hit_num = agg.prefix_hit_rate * (double)agg.prefix_queries;
+        double lhit_num = agg.linear_hit_rate * (double)agg.prefix_queries;
+        double acc_num = agg.draft_acceptance * (double)agg.draft_tokens;
+        int64_t acc_den = agg.draft_tokens;
+        for (size_t k = 1; k < dp_scheds_.size(); ++k) {
+            const SchedMetrics m = bridge_metrics(dp_scheds_[k]->observed_metrics());
+            agg.running += m.running;
+            agg.preemptions += m.preemptions;
+            agg.preempt_forced += m.preempt_forced;
+            agg.aged_waiting += m.aged_waiting;
+            agg.oldest_wait_ms = std::max(agg.oldest_wait_ms, m.oldest_wait_ms);
+            agg.steps = std::max(agg.steps, m.steps);
+            agg.steps_prefill = std::max(agg.steps_prefill, m.steps_prefill);
+            agg.steps_mixed = std::max(agg.steps_mixed, m.steps_mixed);
+            agg.steps_decode = std::max(agg.steps_decode, m.steps_decode);
+            agg.prefill_tokens += m.prefill_tokens;
+            agg.decode_tokens += m.decode_tokens;
+            agg.draft_tokens += m.draft_tokens;
+            agg.draft_accepted += m.draft_accepted;
+            agg.attn_cached_tokens += m.attn_cached_tokens;
+            agg.linear_cached_tokens += m.linear_cached_tokens;
+            agg.checkpoints_written += m.checkpoints_written;
+            agg.waiting += m.waiting;
+            agg.preempted += m.preempted;
+            agg.kv_util = std::max(agg.kv_util, m.kv_util);
+            agg.kv_tokens_used += m.kv_tokens_used;
+            agg.kv_tokens_total += m.kv_tokens_total;
+            agg.kv_tokens_cached += m.kv_tokens_cached;
+            agg.kv_bytes_used += m.kv_bytes_used;
+            agg.kv_bytes_total += m.kv_bytes_total;
+            agg.kv_bytes_carved += m.kv_bytes_carved;
+            agg.kv_tokens_max += m.kv_tokens_max;
+            agg.prefix_queries += m.prefix_queries;
+            agg.prefill_tps += m.prefill_tps;
+            agg.decode_tps += m.decode_tps;
+            agg.total_requests += m.total_requests;
+            hit_num += m.prefix_hit_rate * (double)m.prefix_queries;
+            lhit_num += m.linear_hit_rate * (double)m.prefix_queries;
+            acc_num += m.draft_acceptance * (double)m.draft_tokens;
+            acc_den += m.draft_tokens;
+        }
+        if (agg.prefix_queries > 0) {
+            agg.prefix_hit_rate = hit_num / (double)agg.prefix_queries;
+            agg.linear_hit_rate = lhit_num / (double)agg.prefix_queries;
+        }
+        if (acc_den > 0) agg.draft_acceptance = acc_num / (double)acc_den;
+        return agg;
     }
 
 private:
@@ -322,6 +524,13 @@ private:
     Scheduler*            s_;
     const Sampler*        sampler_ = nullptr;
     const IdleTiers*      tiers_ = nullptr;
+    std::vector<Scheduler*>        dp_scheds_;
+    std::vector<const IdleTiers*>  dp_tiers_;
+    std::function<void()>          dp_wake_;
+    mutable std::mutex             dp_mu_;
+    std::unordered_map<uint64_t, size_t>    dp_owner_;
+    std::unordered_map<std::string, size_t> dp_session_rank_;
+    size_t                                  dp_rr_ = 0;
     /* Ids start at 1: zero is the "no request" value the sink and the metrics use. */
     std::atomic<uint64_t> next_{1};
     std::function<std::vector<std::string>()> lora_names_;

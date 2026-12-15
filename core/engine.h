@@ -949,6 +949,7 @@ private:
     std::vector<int32_t>          ckpt_slots_;
     std::vector<int32_t>          ckpt_win_;    /* KVManager::window_rows, same reuse */
     bool state_slots_of(uint64_t seq, std::vector<int32_t>* out) const;
+    bool state_slots_of_rank(int ri, uint64_t seq, std::vector<int32_t>* out) const;
 
     int  load_vocab();
     int  read_vocab();
@@ -960,18 +961,39 @@ private:
     RadBuildCtx build_ctx(int rank, int64_t max_tok) const;
     void probe_arena_levels();
     int  step_loop();
+    int  dp_step_loop();
+    void dp_wake();
+    void wake_all_scheds();
+    std::mutex                    dp_idle_mu_;
+    std::condition_variable       dp_idle_cv_;
+    std::atomic<uint64_t>         dp_wake_seq_{0};
     /* Issue the copy of the step's sampled ids to the host, then wait for and interpret them.
      * Split so the copy is issued before draft passes overwrite the ids. With `fence` the copy
      * records tok_end_, so the wait for the ids skips the passes (StepOut::early). */
     int  collect_issue(StepOut& so, bool fence = false);
+    int  collect_issue_rank(int ri, StepOut& so, bool fence = false);
     int  collect_step(const RadBatch* b, StepOut& so);
+    int  collect_step_rank(int ri, const Scheduler& sched, const RadBatch* b, StepOut& so);
     /* `row`'s logprobs for `token`, filed at `at` (default `row`): a tree verify emits a token from
      * its parent node's row but files it as the entry's j-th emitted token. */
-    int  row_logprobs(StepOut& so, int32_t row, int32_t token, int32_t at = -1);
+    int  row_logprobs(StepOut& so, int32_t row, int32_t token, int32_t at = -1, int ri = 0);
     /* The step's end on the card: after its last draft pass and the host readbacks, before the
      * step issued ahead. The engine waits on this event, not the stream, so the card runs the
      * next step while the host commits this one. */
     int  mark_step_end(const RadBatch* b, StepOut& so);
+    int  mark_step_end_rank(int ri, const RadBatch* b, StepOut& so);
+    int  stage_sampler_for(int dp_rank, const RadBatch* b, const StepPlan& plan, StepOut& so,
+                           std::vector<uint64_t>* cancel);
+    int  ckpt_stage_arm_rank(int ri, const Scheduler& sched, const RadBatch* b,
+                             std::vector<int32_t>* ckpt_slots);
+    int  restore_checkpoints_rank(int ri, Scheduler& sched, std::vector<int32_t>* ckpt_slots,
+                                  std::vector<int32_t>* ckpt_win);
+    int  save_checkpoints_rank(int ri, Scheduler& sched, std::vector<int32_t>* ckpt_slots,
+                               std::vector<int32_t>* ckpt_win);
+    int  advance_rank(int ri, Scheduler& sched, int mode, int round, bool from_proposal,
+                      int rows = -1);
+    int  issue_serial_drafter_dp(int step);
+    int  finish_serial_drafter_dp(int ri);
     RadEvent step_end_ = nullptr;
     /* The sampled ids' copy, ahead of the drafter's passes (collect_issue's `fence`). */
     RadEvent tok_end_ = nullptr;

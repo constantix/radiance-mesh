@@ -266,6 +266,18 @@ public:
     /* The runtime LoRA slot every row of the generator passes that follow runs with, -1 for none
      * (Ctx::issue_lora). Set by the pass loop before it releases the rank for a pass. */
     void set_gen_lora_slot(int32_t s) { gen_lora_slot_ = s; }
+    /* Per-step coordination metadata for --dp-attn / --tbo (world_tok < 0 means inactive). */
+    void set_dp_step(int64_t world_tok, int64_t local_a, int64_t local_b,
+                     int64_t world_a, int64_t world_b) {
+        dp_world_tok_ = world_tok;
+        dp_local_mb_[0] = local_a; dp_local_mb_[1] = local_b;
+        dp_world_mb_[0] = world_a; dp_world_mb_[1] = world_b;
+    }
+    int64_t dp_world_tok() const { return dp_world_tok_; }
+    int64_t dp_tbo_tok(int mb, bool world) const {
+        if (mb < 0 || mb > 1) return 0;
+        return world ? dp_world_mb_[mb] : dp_local_mb_[mb];
+    }
 
     /* ---------------------------------------------------------- run-phase queries */
     const RadBatch* batch()      const { return batch_; }
@@ -1046,6 +1058,9 @@ private:
 
     int         step_status_ = RAD_OK;
     std::string step_fail_;
+    int64_t     dp_world_tok_ = -1;
+    int64_t     dp_local_mb_[2] = { 0, 0 };
+    int64_t     dp_world_mb_[2] = { 0, 0 };
 
     int64_t n_issues_ = 0;
     int64_t n_stream_waits_ = 0;

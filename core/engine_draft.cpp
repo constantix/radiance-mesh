@@ -34,6 +34,9 @@ int Engine::step_state_init() {
     eog.erase(std::unique(eog.begin(), eog.end()), eog.end());
     /* Scheduler::ends_every_request reads the same ids. */
     sched_.set_eog(eog);
+    for (auto& rk : ranks_) {
+        if (rk->dp) rk->dp->sched.set_eog(eog);
+    }
     const int64_t n_slot = cfg_.max_seqs > 0 ? cfg_.max_seqs : 1;
     const int64_t slot_bytes = n_slot * (int64_t)sizeof(StepSlot);
     for (auto& rk : ranks_) {
@@ -268,6 +271,15 @@ int Engine::step_state_init() {
         RAD_TRY(rad_event_create_local(&prefill_ev_[i]));
         prefill_ev_free_[prefill_ev_free_n_++] = prefill_ev_[i];
     }
+    for (auto& rk : ranks_) {
+        if (!rk->dp) continue;
+        RAD_TRY(rad_dev_set(rk->device));
+        rk->dp->slots_host = static_cast<StepSlot*>(rad_dev_alloc(slot_bytes, RAD_MEM_HOST_PINNED));
+        if (!rk->dp->slots_host) return RAD_E_NOMEM;
+        RAD_TRY(rad_event_create(&rk->dp->step_end));
+        RAD_TRY(rad_event_create(&rk->dp->tok_end));
+    }
+    if (!ranks_.empty()) RAD_TRY(rad_dev_set(ranks_[0]->device));
     return RAD_OK;
 }
 
@@ -278,6 +290,17 @@ void Engine::step_state_fini() {
         if (rk->eog) rad_dev_free(rk->eog, RAD_MEM_DEVICE);
         rk->step_slots = nullptr;
         rk->eog = nullptr;
+        if (rk->dp) {
+            if (rk->dp->slots_host) rad_dev_free(rk->dp->slots_host, RAD_MEM_HOST_PINNED);
+            if (rk->dp->rb) rad_dev_free(rk->dp->rb, RAD_MEM_HOST_PINNED);
+            if (rk->dp->step_end) rad_event_destroy(rk->dp->step_end);
+            if (rk->dp->tok_end) rad_event_destroy(rk->dp->tok_end);
+            rk->dp->slots_host = nullptr;
+            rk->dp->rb = nullptr;
+            rk->dp->rb_cap = 0;
+            rk->dp->step_end = nullptr;
+            rk->dp->tok_end = nullptr;
+        }
     }
     if (slots_host_) rad_dev_free(slots_host_, RAD_MEM_HOST_PINNED);
     slots_host_ = nullptr;
@@ -325,47 +348,44 @@ bool Engine::serial_drafting() const {
     return drafter_.kind == RAD_DRAFT_SERIAL && drafter_.depth > 0;
 }
 
+int Engine::advance_rank(int ri, Scheduler& sched, int mode, int round, bool from_proposal, int rows) {
+    Rank& rk = *ranks_[(size_t)ri];
+    AdvanceArgs a = sched.advance_args(rk.dp ? 0 : ri);
+    if (rows >= 0 && rows < a.n_seq) a.n_seq = rows;
+    a.mode  = mode;
+    a.round = round;
+    a.st    = rk.step_slots;
+    a.eog   = rk.eog;
+    a.n_eog = rk.n_eog;
+    if (from_proposal) {
+        const RadDrafterDecl& dd = rk.program.drafter;
+        a.src = static_cast<const int32_t*>(dd.proposal ? rk.ctx.buf_ptr(dd.proposal)
+                                                        : rk.ctx.buf_ptr(rk.tok_buf));
+        a.src_pitch = (dd.proposal && dd.proposal_pitch > 0) ? dd.proposal_pitch : 1;
+        if (tree_ && mode == ADV_BTAKE) {
+            const rad_buf par = rk.program.drafter_parents;
+            a.par = static_cast<const int32_t*>(par ? rk.ctx.buf_ptr(par) : nullptr);
+            if (!a.par) {
+                RAD_ERR("drafter '%s': rank %d has no parents buffer", drafter_.name, ri);
+                return RAD_E_STATE;
+            }
+        }
+    } else {
+        a.src = static_cast<const int32_t*>(rk.ctx.buf_ptr(rk.tok_buf));
+    }
+    if (!a.src || !a.st) {
+        RAD_ERR("drafter '%s': rank %d has no %s to advance from", drafter_.name, ri,
+                a.st ? "proposal buffer" : "step state");
+        return RAD_E_STATE;
+    }
+    return step_advance(a, rk.ctx.stream());
+}
+
 /* One advance on every rank against the scheduler's latest build, over its first `rows` rows
  * when given, else all. */
 int Engine::advance_all(int mode, int round, bool from_proposal, int rows) {
-    for (size_t i = 0; i < ranks_.size(); ++i) {
-        Rank& rk = *ranks_[i];
-        AdvanceArgs a = sched_.advance_args((int)i);
-        if (rows >= 0 && rows < a.n_seq) a.n_seq = rows;
-        a.mode  = mode;
-        a.round = round;
-        a.st    = rk.step_slots;
-        a.eog   = rk.eog;
-        a.n_eog = rk.n_eog;
-        if (from_proposal) {
-            /* This rank's own handle: a buffer handle indexes the program that declared it, and a
-             * plugin may declare a different buffer list on each rank (DeepSeek-V4.1's drafter
-             * source rows exist on its attention ranks only), so rank 0's handle can name another
-             * buffer here, and an attention-zero rank would verify garbage proposals at positions
-             * of its own while the other ranks verify the head's. */
-            const RadDrafterDecl& dd = rk.program.drafter;
-            a.src = static_cast<const int32_t*>(dd.proposal ? rk.ctx.buf_ptr(dd.proposal)
-                                                            : rk.ctx.buf_ptr(rk.tok_buf));
-            a.src_pitch = (dd.proposal && dd.proposal_pitch > 0) ? dd.proposal_pitch : 1;
-            /* A tree drafter's parents, at the proposal's pitch (rad_drafter_tree). */
-            if (tree_ && mode == ADV_BTAKE) {
-                const rad_buf par = rk.program.drafter_parents;
-                a.par = static_cast<const int32_t*>(par ? rk.ctx.buf_ptr(par) : nullptr);
-                if (!a.par) {
-                    RAD_ERR("drafter '%s': rank %zu has no parents buffer", drafter_.name, i);
-                    return RAD_E_STATE;
-                }
-            }
-        } else {
-            a.src = static_cast<const int32_t*>(rk.ctx.buf_ptr(rk.tok_buf));
-        }
-        if (!a.src || !a.st) {
-            RAD_ERR("drafter '%s': rank %zu has no %s to advance from", drafter_.name, i,
-                    a.st ? "proposal buffer" : "step state");
-            return RAD_E_STATE;
-        }
-        RAD_TRY(step_advance(a, rk.ctx.stream()));
-    }
+    for (size_t i = 0; i < ranks_.size(); ++i)
+        RAD_TRY(advance_rank((int)i, sched_, mode, round, from_proposal, rows));
     return RAD_OK;
 }
 
