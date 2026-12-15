@@ -244,7 +244,8 @@ rad_weight Builder::decl_weight(const char* name, const RadWeightDecl* d) {
         /* Unsharded, the declaration must match the plane (or, for several, the logical weight);
          * a mismatch is reported now rather than as a byte count at load. The loader checks a
          * shard's share. */
-        const bool whole = d->shard == RAD_SHARD_NONE || prog_.ctx.world_size <= 1;
+        const bool whole = d->shard == RAD_SHARD_NONE || prog_.ctx.world_size <= 1 ||
+                           prog_.ctx.dp_attn != 0;
         /* A reshape is allowed: one whole plane of single elements (a byte or more each) declared
          * under another shape with the same count, e.g. a conv kernel [O, C, T, H, W] read as
          * [O, C*T*H*W]. Row-major bytes are unchanged. */

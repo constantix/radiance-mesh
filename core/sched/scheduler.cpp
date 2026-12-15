@@ -3550,6 +3550,11 @@ const RadBatch* Scheduler::step(int* status) {
     return b;
 }
 
+const RadBatch* Scheduler::idle_batch(int step, int draft_pass) {
+    std::lock_guard<std::mutex> lk(mu_);
+    return builder_.build_idle(*kv_, step, draft_pass);
+}
+
 /* ------------------------------------------------------------------ media */
 bool Scheduler::prefill_continues() const {
     std::lock_guard<std::mutex> lk(mu_);
