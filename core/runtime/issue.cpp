@@ -1646,6 +1646,10 @@ int rad_kv_layer_index(RadCtx* c, rad_kvgroup group, int layer) {
 int             rad_rank(RadCtx* c)       { return c ? static_cast<rad::Ctx*>(c)->rank() : 0; }
 int             rad_slot(RadCtx* c)       { return c ? static_cast<rad::Ctx*>(c)->slot() : 0; }
 int             rad_world_size(RadCtx* c) { return c ? static_cast<rad::Ctx*>(c)->world_size() : 1; }
+int64_t         rad_dp_world_tok(RadCtx* c) { return c ? static_cast<rad::Ctx*>(c)->dp_world_tok() : -1; }
+int64_t         rad_dp_tbo_tok(RadCtx* c, int mb, int world) {
+    return c ? static_cast<rad::Ctx*>(c)->dp_tbo_tok(mb, world != 0) : 0;
+}
 int             rad_ctx_wgp_count(RadCtx* c) {
     return c ? static_cast<rad::Ctx*>(c)->wgp_count() : 32;
 }

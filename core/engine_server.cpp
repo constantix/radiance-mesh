@@ -55,6 +55,15 @@ int Engine::run_server() {
      * hold the session table the sessions view reads. */
     server::SchedulerBridge sched_bridge(&sched_, ranks_.empty() ? nullptr : &ranks_[0]->sampler,
                                         ranks_.empty() ? nullptr : &ranks_[0]->tiers);
+    if (cfg_.dp_attn && !ranks_.empty()) {
+        std::vector<Scheduler*> dp_scheds;
+        std::vector<const IdleTiers*> dp_tiers;
+        for (auto& rk : ranks_) {
+            dp_scheds.push_back(rk->dp ? &rk->dp->sched : &sched_);
+            dp_tiers.push_back(&rk->tiers);
+        }
+        sched_bridge.set_dp(std::move(dp_scheds), std::move(dp_tiers), [this] { dp_wake(); });
+    }
     /* The dashboard names LoRA slots the same way the scheduler indexes them. */
     sched_bridge.set_lora_names([this] { return lora_names(); });
     server::TokenizerBridge tok_bridge(vocab_);

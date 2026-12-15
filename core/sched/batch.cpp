@@ -1093,12 +1093,25 @@ int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& 
 /* ------------------------------------------------------------------ build */
 const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, int step,
                                     BuildFault* fault) {
+    return build_impl(plan, kv, step, fault, /*allow_empty=*/false);
+}
+
+const RadBatch* BatchBuilder::build_idle(const IKVManager& kv, int step, int draft_pass,
+                                         int phase) {
+    StepPlan plan;
+    plan.phase = phase;
+    plan.draft_pass = draft_pass;
+    return build_impl(plan, kv, step, nullptr, /*allow_empty=*/true);
+}
+
+const RadBatch* BatchBuilder::build_impl(const StepPlan& plan, const IKVManager& kv, int step,
+                                         BuildFault* fault, bool allow_empty) {
     if (fault) *fault = BuildFault{};
     auto fail = [&](int st, uint64_t seq = 0, const char* why = nullptr) -> const RadBatch* {
         if (fault) *fault = BuildFault{ st < 0 ? st : RAD_E_STATE, seq, why };
         return nullptr;
     };
-    if (plan.e.empty()) return nullptr;
+    if (plan.e.empty() && !allow_empty) return nullptr;
     if ((int64_t)plan.e.size() > max_seqs_ || plan.n_tok > max_tok_) {
         RAD_ERR("step plan of %d sequences / %lld tokens exceeds the pools sized at %lld / %lld",
                 (int)plan.e.size(), (long long)plan.n_tok,
@@ -1155,7 +1168,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     }
     carve(s, ring_.host + off);
     Out& o = out_[out_next_];
-    o.has_seqs = true;
+    o.has_seqs = !plan.e.empty();
     o.seqs.clear();
     o.seq_ctx.clear();
     for (const StepEntry& e : plan.e) {

@@ -154,6 +154,11 @@ public:
     const RadBatch* build(const StepPlan& plan, const IKVManager& kv, int step,
                           BuildFault* fault = nullptr);
 
+    /* Build a valid 0-token batch on this builder's slab so an idle DP rank can enter
+     * collective MoE ops alongside active peers. */
+    const RadBatch* build_idle(const IKVManager& kv, int step, int draft_pass = 0,
+                               int phase = RAD_PHASE_DECODE);
+
     /* The last build's batch for one rank: build()'s result with that rank's slab pointers. */
     const RadBatch* batch_for(int rank) const;
     /* Program::plugin_words as declared: the most words one request may carry. Admission checks
@@ -444,6 +449,8 @@ private:
     int  reserve(int64_t need, int64_t* off);
     int  run_derivations(const StepPlan& plan, Set& s, int32_t step, int64_t n_out,
                          int32_t ckpt_cut);
+    const RadBatch* build_impl(const StepPlan& plan, const IKVManager& kv, int step,
+                               BuildFault* fault, bool allow_empty);
     int  build_groups(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o, int step,
                       uint64_t* bad_seq = nullptr);
 };

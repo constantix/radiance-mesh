@@ -1047,6 +1047,8 @@ struct Config {
     std::vector<std::string> kernel_hierarchy;   /* ordered; first wins */
 
     int   tp = 1;
+    bool  dp_attn = false;            /* --dp-attn: data-parallel attention + A2A expert-parallel MoE */
+    bool  tbo = false;                /* --tbo: two-microbatch overlap across MoE A2A */
     /* The tensor-parallel wire, a deployment choice. 1 is the exact bf16 all-reduce. 0 accepts a
      * lossy wire: at two ranks libr4d sends a Walsh-Hadamard-rotated 6-bit payload (6 bits per
      * element plus a bf16 scale per 64) instead of 16 bits per element, 2.4x fewer bytes over
