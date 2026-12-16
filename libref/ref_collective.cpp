@@ -328,7 +328,7 @@ int ref_ep_a2a_dispatch(const RadArgs* a, RadStream) {
     if (local_M > Mw) return RAD_E_SHAPE;
     if (local_M > 0 && (!ids || !ew || (grp > 0 && !scale))) return RAD_E_INVAL;
 
-    Group& g = group_of(a);
+    Group& g = group_of(a, world);
     RAD_REF_TRY(join(g, a->rank, world, false));
 
     /* Sender deduplicates local tokens -> peer ranks. */
@@ -478,7 +478,7 @@ int ref_ep_a2a_combine(const RadArgs* a, RadStream) {
     const int32_t* m_tok_u     = meta + kEpMetaHdr;
     const int32_t* m_u_slots   = m_tok_u + M_cap * world;
 
-    Group& g = group_of(a);
+    Group& g = group_of(a, world);
     RAD_REF_TRY(join(g, a->rank, world, false));
 
     /* Local pre-reduce per received unique token g_u across its sorted slots, rounded once to
