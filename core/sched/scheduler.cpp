@@ -3753,22 +3753,88 @@ bool Scheduler::ends_every_request() const {
     return !plan_.e.empty();
 }
 
-const RadBatch* Scheduler::step_next_locked() {
+/* --pp lanes: which sequences the step issued ahead carries.
+ *
+ * The open step's rows continue only after its last stage has sampled them, so a continuation
+ * keeps the first stage idle while the last runs. A decoding sequence the open step does not
+ * carry committed its last step earlier: its StepSlot is final on the card (and in the first
+ * stage's mirror of the step before, Engine::pp_mirror_slots), its proposal is published
+ * (set_draft) and n_computed is exact, so a step of those can enter the first stage at once.
+ *
+ * The lanes are not stored. The open step's complement is the next lane, so two disjoint halves
+ * alternate by themselves; a lane takes at most half the decoding sequences (rounded up), so
+ * arrivals, finishes and an odd count rebalance at the next step, and a sequence left out joins
+ * the step after (the complement again), so none waits more than one extra step. With no
+ * sequence outside the open step (one sequence, or right after a step built by step()) the step
+ * continues the open step's first half, which starts the alternation.
+ *
+ * Only a step built after the commit can serve a running sequence that has no token to continue
+ * from (a prompt mid-chunk) or an open step that ends mid-prompt, so those return false. */
+bool Scheduler::lane_pick_locked(std::vector<int32_t>* slots, bool* lane) const {
+    slots->clear();
+    *lane = false;
+    for (const StepEntry& e : plan_.e)
+        if (!e.produces_token) return false;
+    const size_t P = plan_.e.size();
+    size_t R = 0;
+    for (int32_t slot : running_) {
+        const SchedReq& s = *reqs_[(size_t)slot];
+        if (!s.req || s.req->state != ReqState::Running || s.entry >= 0) continue;
+        if (!s.lane_ready) return false;
+        ++R;
+    }
+    const size_t T = (P + R + 1) / 2;
+    if (R > 0) {
+        *lane = true;
+        for (int32_t slot : running_) {
+            if (slots->size() >= T) break;
+            const SchedReq& s = *reqs_[(size_t)slot];
+            if (!s.req || s.req->state != ReqState::Running || s.entry >= 0) continue;
+            slots->push_back(slot);
+        }
+    } else {
+        for (size_t i = 0; i < P && i < T; ++i) slots->push_back(plan_.e[i].slot);
+    }
+    return !slots->empty();
+}
+
+const RadBatch* Scheduler::step_next_lane() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return lanes_ ? step_next_locked(/*lane_only=*/true) : nullptr;
+}
+
+const RadBatch* Scheduler::rebuild_next() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!next_open_) return nullptr;
+    return builder_.build(plan_next_, *kv_, step_);
+}
+
+const RadBatch* Scheduler::step_next_locked(bool lane_only) {
     if (!step_open_ || next_open_ || plan_.e.empty()) return nullptr;
     /* An admission is a decision about the pool and the queue that the full step makes. */
     if (!waiting_.empty()) return nullptr;
     /* Once the hold is spent, the held chunk goes into the next full step rather than waiting
      * behind decode steps issued ahead. */
     if (held_prefill_ > 0 && interleave_left_ == 0) return nullptr;
-    /* Before the loop below, which reserves the next step's KV. */
-    if (ends_every_request()) return nullptr;
+    /* The rows: every row of the open step, or under --pp lanes lane_pick_locked's. */
+    next_lane_ = false;
+    lane_slots_.clear();
+    if (lanes_) {
+        if (!lane_pick_locked(&lane_slots_, &next_lane_)) return nullptr;
+        if (lane_only && !next_lane_) return nullptr;
+    } else {
+        for (const StepEntry& e : plan_.e) lane_slots_.push_back(e.slot);
+    }
+    /* Before the loop below, which reserves the next step's KV. A lane's rows are not the open
+     * step's. */
+    if (!next_lane_ && ends_every_request()) return nullptr;
     /* The hybrid (scheduler.h): a sequence whose lookup matches long on the text committed so far
      * verifies the lookup's proposal next, which only step() can plan, after the commit. Off, this
      * is never entered and no step is held back from issuing ahead. */
     if (hybrid_on() && draft_.head_runs()) {
-        for (const StepEntry& e : plan_.e) {
-            if (e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
-            SchedReq& s = *reqs_[(size_t)e.slot];
+        for (int32_t slot : lane_slots_) {
+            if (slot < 0 || (size_t)slot >= reqs_.size()) continue;
+            SchedReq& s = *reqs_[(size_t)slot];
             if (!s.req || !s.req->may_speculate) continue;
             int32_t look[RAD_SCHED_MAX_SPEC];
             int match = 0;
@@ -3782,15 +3848,17 @@ const RadBatch* Scheduler::step_next_locked() {
 
     plan_next_.reset();
     plan_next_.spec_is_tree = tree_;
-    for (const StepEntry& e : plan_.e) {
-        if (e.slot < 0 || (size_t)e.slot >= reqs_.size()) return nullptr;
-        SchedReq& s = *reqs_[(size_t)e.slot];
+    for (int32_t slot : lane_slots_) {
+        if (slot < 0 || (size_t)slot >= reqs_.size()) return nullptr;
+        SchedReq& s = *reqs_[(size_t)slot];
         if (!s.req || s.req->state != ReqState::Running || !s.running) return nullptr;
         Request& r = *s.req;
+        /* A continuation's row in the open step; a lane's sequence has none. */
+        const StepEntry* e = next_lane_ ? nullptr : &plan_.e[(size_t)s.entry];
         /* A mid-prompt chunk continues as a prefill from where the host knows it is. A grammar
          * that cannot rewind decides at commit whether the next step may speculate; one that can,
          * or no grammar, keeps its answer. */
-        if (!e.produces_token || !r.speculation_fixed) return nullptr;
+        if ((e && !e->produces_token) || !r.speculation_fixed) return nullptr;
         /* --draft-suffix: a sequence whose history ended in a recurring pattern at the last commit
          * is likely to continue it; its next step is built after the commit, where the lookup can
          * read the committed end (a step issued ahead is made on the card from the head's drafts). */
@@ -3802,15 +3870,26 @@ const RadBatch* Scheduler::step_next_locked() {
          * brings to max_tokens gets no step issued ahead: it would run a whole forward pass for a
          * request that finishes at the commit, and max_tokens=1 pays a decode step after its
          * prefill. Scored rows only -- every other decode keeps the step of overlap it had. */
-        if (r.token_scores && r.max_tokens > 0 &&
+        if (e && r.token_scores && r.max_tokens > 0 &&
             (int64_t)r.output.size() + 1 >= r.max_tokens) return nullptr;
 
         /* The furthest context the row can reach: every position this step verifies committed,
          * counted from the last commit rather than this step's own bound (which would add a
          * window of slack per step issued ahead). The card knows the real position; this sizes
-         * the pool, the block tables and every host-side ceiling. */
-        const int64_t ctx_up = r.n_computed + e.n_tokens;
-        const int32_t d      = s.draft_next;
+         * the pool, the block tables and every host-side ceiling. A lane's sequence has
+         * committed, so its context is exact, and its proposal is the one set_draft published
+         * from the card's slot, cut as step() cuts it (the card verifies a prefix of what it
+         * drafted). */
+        const int64_t ctx_up = e ? r.n_computed + e->n_tokens : r.n_computed;
+        int32_t d = s.draft_next;
+        if (!e) {
+            d = (r.may_speculate && !kv_->has_runtime_window(r.id)) ? s.n_draft : 0;
+            const int cap = draft_.adaptive() ? draft_cap(s) : draft_.next_depth();
+            if (d > cap) d = cap;
+            const int64_t spare = ctx_limit_ - 1 - ctx_up;
+            if (ctx_limit_ > 0 && d > spare) d = spare > 0 ? (int32_t)spare : 0;
+            if (d < 0) d = 0;
+        }
         const int64_t want   = 1 + d;
         if (ctx_limit_ > 0 && ctx_up + want > ctx_limit_) return nullptr;
         if (kv_->ensure_from(r.id, ctx_up + want, r.n_computed) < 0) return nullptr;
@@ -3818,8 +3897,8 @@ const RadBatch* Scheduler::step_next_locked() {
         StepEntry n;
         n.req            = &r;
         n.seq            = r.id;
-        n.slot           = e.slot;
-        n.card           = e.card;
+        n.slot           = slot;
+        n.card           = s.card;
         n.n_tokens       = (int32_t)want;
         n.ctx_len        = (int32_t)ctx_up;
         n.n_spec         = d;
@@ -3951,6 +4030,7 @@ int Scheduler::commit(StepResult& res) {
                 s.pending_free = false;
                 --n_deferred_;
             }
+            s.lane_ready = false;
             committed_.push_back({e.seq, (uint64_t)r.output.size(), false});
             continue;
         }
@@ -4254,6 +4334,9 @@ int Scheduler::commit(StepResult& res) {
                       drafted_end ? "an end-of-generation id among the drafts"
                                   : "no end-of-generation id among the drafts");
         }
+        /* --pp lanes: the card's acceptance ran behind this step (Engine::issue_serial_drafter),
+         * so a step issued ahead can continue it from its slot. */
+        s.lane_ready = e.produces_token && r.state == ReqState::Running;
         committed_.push_back({e.seq, (uint64_t)r.output.size(), r.state == ReqState::Running});
     }
 

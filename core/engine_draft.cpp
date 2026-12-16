@@ -56,6 +56,22 @@ int Engine::step_state_init() {
                                      rk->ctx.stream()));
         RAD_TRY(rad_stream_sync(rk->ctx.stream()));
     }
+    /* --pp: the first stage's mirrors and their events (Engine::pp_mirror_slots). */
+    for (size_t i = 0; i < ranks_.size(); ++i) {
+        Rank& rk = *ranks_[i];
+        if (pp_source((int)i) == (int)i) continue;
+        Rank& fr = *ranks_[(size_t)pp_source((int)i)];
+        for (int m = 0; m < 2; ++m) {
+            RAD_TRY(rad_dev_set(rk.device));
+            rk.pp_slots[m] = static_cast<StepSlot*>(rad_dev_alloc(slot_bytes, RAD_MEM_DEVICE));
+            if (!rk.pp_slots[m]) return RAD_E_NOMEM;
+            RAD_TRY(rad_memset_async(rk.pp_slots[m], 0, slot_bytes, rk.ctx.stream()));
+            RAD_TRY(rad_event_create(&rk.pp_read[m]));
+            RAD_TRY(rad_stream_sync(rk.ctx.stream()));
+            RAD_TRY(rad_dev_set(fr.device));
+            RAD_TRY(rad_event_create(&rk.pp_copied[m]));
+        }
+    }
     if (!ranks_.empty()) RAD_TRY(rad_dev_set(ranks_[0]->device));
     slots_host_ = static_cast<StepSlot*>(rad_dev_alloc(slot_bytes, RAD_MEM_HOST_PINNED));
     if (!slots_host_) return RAD_E_NOMEM;
@@ -286,6 +302,10 @@ void Engine::step_state_fini() {
             rk->dp->step_end = nullptr;
             rk->dp->tok_end = nullptr;
         }
+        for (StepSlot*& m : rk->pp_slots) {
+            if (m) rad_dev_free(m, RAD_MEM_DEVICE);
+            m = nullptr;
+        }
     }
     if (slots_host_) rad_dev_free(slots_host_, RAD_MEM_HOST_PINNED);
     slots_host_ = nullptr;
@@ -330,50 +350,49 @@ bool Engine::serial_drafting() const {
 
 /* One advance on every rank against the scheduler's latest build, over its first `rows` rows
  * when given, else all. */
-int Engine::pp_copy_slots(int rank) {
-    Rank& rk = *ranks_[(size_t)rank];
-    Rank& fr = *ranks_[(size_t)pp_source(rank)];
-    if (!fr.pp_ev) {
-        RAD_TRY(rad_dev_set(fr.device));
-        RAD_TRY(rad_event_create(&fr.pp_ev));
-    }
-    if (!rk.pp_read) {
-        RAD_TRY(rad_dev_set(rk.device));
-        RAD_TRY(rad_event_create(&rk.pp_read));
-    }
-    RAD_TRY(rad_dev_set(ranks_[0]->device));   /* the scheduler thread's card */
+int Engine::pp_mirror_slots() {
+    const int m = pp_mi_ ^ 1;
     const int64_t bytes = (cfg_.max_seqs > 0 ? cfg_.max_seqs : 1) * (int64_t)sizeof(StepSlot);
-    /* On the writer's stream, so the copy reads the slots through the card that wrote them and
-     * releases them to the peer at system scope, once this rank's last advance has read its own;
-     * the event then orders this rank behind the copy. */
-    RAD_TRY(rad_event_wait(fr.ctx.stream(), rk.pp_read));
-    RAD_TRY(rad_memcpy_async(rk.step_slots, fr.step_slots, bytes, fr.ctx.stream()));
-    RAD_TRY(rad_event_record(fr.pp_ev, fr.ctx.stream()));
-    RAD_TRY(rad_event_wait(rk.ctx.stream(), fr.pp_ev));
+    for (size_t i = 0; i < ranks_.size(); ++i) {
+        Rank& rk = *ranks_[i];
+        if (!rk.pp_slots[m]) continue;
+        Rank& fr = *ranks_[(size_t)pp_source((int)i)];
+        /* On the writer's stream, behind the step's last advance there, so the copy reads the
+         * slots through the card that wrote them and releases them to the peer at system scope;
+         * once the last trunk advance that read this mirror has run. */
+        RAD_TRY(rad_event_wait(fr.ctx.stream(), rk.pp_read[m]));
+        RAD_TRY(rad_memcpy_async(rk.pp_slots[m], fr.step_slots, bytes, fr.ctx.stream()));
+        RAD_TRY(rad_event_record(rk.pp_copied[m], fr.ctx.stream()));
+    }
+    pp_mi_ = m;
     return RAD_OK;
 }
 
 /* One rank's advance against `sched`'s latest build (a DP group's own scheduler under DP attention). */
 int Engine::advance_rank(int ri, Scheduler& sched, int mode, int round, bool from_proposal, int rows) {
     Rank& rk = *ranks_[(size_t)ri];
-    /* --pp: a first-stage rank samples and drafts nothing. The modes that read sampled ids or
-     * proposals only build the slots (ADV_ACCEPT, ADV_TAKE, ...) or a draft pass's rows, which
-     * it does not run, so it skips them; before a mode that reads the slots it takes its
-     * last-stage peer's whole slot state instead (Engine::pp_copy_slots), one copy a step. */
-    const bool reads_ids = mode != ADV_TRUNK && mode != ADV_BLOCK && mode != ADV_CTXTREE;
-    if (pp_source(ri) != ri) {
-        if (reads_ids) return RAD_OK;
-        RAD_TRY(pp_copy_slots(ri));
-    }
+    /* --pp: a first-stage rank samples and drafts nothing. The modes that build the slots
+     * from sampled ids or proposals (ADV_ACCEPT, ADV_TAKE, ...) or a draft pass's rows, which
+     * it does not run, it skips; its trunk advance reads a mirror of its last-stage peer's
+     * slots instead (Engine::pp_mirror_slots), which ADV_TRUNK only reads. Block and tree
+     * drafters, whose advances also read the slots, are refused under --pp. */
+    const bool mirror = pp_source(ri) != ri;
+    if (mirror && mode != ADV_TRUNK) return RAD_OK;
+    if (adv_stage_ >= 0 && pp_stage(ri) != adv_stage_) return RAD_OK;
     AdvanceArgs a = sched.advance_args(cfg_.dp_attn ? ri - (int)dp_lead_of((size_t)ri) : ri);
     if (rows >= 0 && rows < a.n_seq) a.n_seq = rows;
     a.mode  = mode;
     a.round = round;
     a.st    = rk.step_slots;
+    if (mirror) {
+        const int m = pp_trunk_mirror_;
+        RAD_TRY(rad_event_wait(rk.ctx.stream(), rk.pp_copied[m]));
+        a.st = rk.pp_slots[m];
+    }
     a.eog   = rk.eog;
     a.n_eog = rk.n_eog;
-    if (pp_source(ri) != ri) {
-        a.src = reinterpret_cast<const int32_t*>(rk.step_slots);   /* never read here */
+    if (mirror) {
+        a.src = reinterpret_cast<const int32_t*>(a.st);   /* never read by ADV_TRUNK */
     } else if (from_proposal) {
         /* This rank's own handle: a buffer handle indexes the program that declared it, and a
          * plugin may declare a different buffer list on each rank (DeepSeek-V4.1's drafter
@@ -402,7 +421,7 @@ int Engine::advance_rank(int ri, Scheduler& sched, int mode, int round, bool fro
         return RAD_E_STATE;
     }
     RAD_TRY(step_advance(a, rk.ctx.stream()));
-    if (rk.pp_read) RAD_TRY(rad_event_record(rk.pp_read, rk.ctx.stream()));
+    if (mirror) RAD_TRY(rad_event_record(rk.pp_read[pp_trunk_mirror_], rk.ctx.stream()));
     return RAD_OK;
 }
 
@@ -762,6 +781,8 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
 
     RAD_TRY(advance_all(ADV_ACCEPT, 0, false));
     RAD_TRY(collect_issue(so, /*fence=*/true));
+    /* --pp lanes: the next lane into the first stage before any round the host may wait on. */
+    RAD_TRY(pp_lane_early());
 
     /* serial_begin needs a pass budget even for history alone. The scheduler's speculative
      * depth is still zero there, so it stages history rows but never reserves a proposal row. */
@@ -985,7 +1006,11 @@ int Engine::finish_serial_drafter(const StepOut& so) {
         }
     }
     sched_.serial_end(serial_done_);
-    for (DepthPend& pd : depth_pend_) pd.depth = 0;     /* settled above, or never verified */
+    /* Settled above, or never verified. Only this step's rows: under --pp lanes another lane's
+     * chain waits for its verify in the step issued ahead. A recycled card is told apart by its
+     * sequence. */
+    for (const StepEntry& e : plan.e)
+        if (e.card >= 0 && (size_t)e.card < depth_pend_.size()) depth_pend_[(size_t)e.card].depth = 0;
     if (serial_done_ <= 0 || serial_rows_ <= 0) return RAD_OK;
 
     Rank& r0 = *ranks_[0];

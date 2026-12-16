@@ -763,6 +763,10 @@ private:
      * release must set it; a stale value would make a draft pass issue only its sampler. */
     enum { kIssueAll = 0, kIssueModel = 1, kIssueSampler = 2 };
     std::atomic<int>              issue_what_{kIssueAll};
+    /* --pp: the one stage a release asks to issue (the others pass the barrier idle), or -1 for
+     * every rank. The step issued ahead as a lane goes to the first stage before the open step's
+     * drafter and to the last after it (Engine::pp_lane_early). */
+    std::atomic<int>              issue_stage_{-1};
     std::atomic<int>              step_status_{RAD_OK};
     std::atomic<bool>             stopping_{false};
     /* Set only by the stepper thread (after step/gen_loop finishes or in fail_loop) right before
@@ -1487,9 +1491,30 @@ private:
     /* Under --pp, the last-stage rank a first-stage rank takes its sampled tokens from: the one of
      * equal TP rank. Itself without a pipeline or on the last stage. */
     int  pp_source(int rank) const { return samples(rank) ? rank : rank % cfg_.tp_inner(); }
-    /* A first-stage rank's slot state (sched/advance.h StepSlot) from its last-stage source's,
-     * copied on the source's stream and ordered by cross-card events (Rank::pp_ev, pp_read). */
-    int  pp_copy_slots(int rank);
+    /* --pp: the first stage samples nothing, so its trunk advance (ADV_TRUNK, the only advance
+     * it runs) reads a mirror of its last-stage source's StepSlots (Rank::pp_slots). Every step
+     * ends by copying the source's slots into the mirror the step before did not write, on the
+     * source's stream behind the step's last advance; `pp_mi_` names the newest. A continuation
+     * reads it, behind the step it continues; a lane (Scheduler::next_lane) reads the other, taken
+     * a step earlier, which holds every sequence the open step does not carry, so the first stage
+     * waits for no work of the open step. */
+    int  pp_mirror_slots();
+    int  pp_mi_ = 0;
+    int  pp_trunk_mirror_ = 0;   /* the mirror the next ADV_TRUNK reads on the first stage */
+    /* A rank's pipeline stage: 0 first, pp - 1 last (RadBuildCtx::pp_size). */
+    int  pp_stage(int rank) const { return samples(rank) ? cfg_.pp - 1 : 0; }
+    /* --pp lanes with a drafter, whose rounds the host may wait on (--draft-depth adaptive): the
+     * step issued ahead, when it is a lane, is built right after the open step's acceptance and
+     * released to the first stage alone, which needs nothing of the open step, so it does not
+     * wait behind the drafter's host waits. issue_ahead then releases it to the last stage,
+     * behind the drafter, building it again if the drafter's builds replaced the slab.
+     * `pp_early_ok_` is the step loop's leave to issue ahead (no other engine shares the cards). */
+    int  pp_lane_early();
+    const RadBatch* pp_early_ = nullptr;
+    uint64_t        pp_early_builds_ = 0;
+    bool            pp_early_ok_ = false;
+    /* advance_all on one stage's ranks only, or -1 for all. */
+    int  adv_stage_ = -1;
 };
 
 }  /* namespace rad */

@@ -68,45 +68,62 @@ bucket's bound, and reading it moved the whole slot on every decode step.
 ## The engine
 
 - Only the last stage samples, drafts and couples (`Engine::samples`, `sampling_ranks()`).
-- A first-stage rank advances its step state (sched/advance.h) from the ids its last-stage peer
-  sampled or proposed. They are copied on the peer's stream behind its sampler and ordered by
-  cross-card events (`Engine::pp_source_ids`). The copy is made only in the modes that read ids,
-  and only on steps that sampled something, so prompt chunks never wait on the last stage.
+- The first stage runs no advance but the trunk's (sched/advance.h `ADV_TRUNK`, before a step
+  issued ahead), which only reads the StepSlots. It reads a mirror of its last-stage peer's
+  slots (`Rank::pp_slots[2]`, `Engine::pp_mirror_slots`): every step ends with a copy of the
+  peer's slots into the mirror the step before did not write, on the peer's stream behind the
+  step's last advance. Cross-card events order the copy behind that mirror's last read and the
+  read behind the copy.
 - One block table serves every rank. KV block counts are capped at the least rank's, and every
   stage declares the same KV groups in the same order. That includes the n-gram embedding's
   windows (`PleLayer::declare_groups`), which only stage 0 reads.
 - A step that was not issued ahead keeps the TP step gate unless another engine contends for the
   cards. The drain that hands the gate back would otherwise serialize the stages.
 
-Prompt chunks therefore overlap across stages: stage 0 runs chunk k+1 while stage 1 runs chunk k.
-Decode steps run the stages in series. A decode step depends on the previous step's token, and
-ping-pong lanes, which would overlap two disjoint halves of the batch, are not implemented.
+Prompt chunks overlap across stages: stage 0 runs chunk k+1 while stage 1 runs chunk k.
+
+## Decode lanes
+
+A decode step depends on the token the step before sampled, so a step that continues the open
+step's rows cannot enter stage 0 before stage 1 has finished the open step. With two or more
+decoding sequences the step issued ahead therefore carries a different set: two disjoint
+**lanes** alternate, and stage 0 runs one while stage 1 (with the sampler and the drafter) runs
+the other.
+
+- **Which rows** (`Scheduler::lane_pick_locked`). The step issued ahead carries the decoding
+  sequences the open step does not. Their last step has committed, so their StepSlots, their
+  published proposal (`set_draft`) and `n_computed` are final, and they are device rows as in
+  any step issued ahead. A lane takes at most half the decoding sequences (rounded up). With
+  nothing outside the open step (one sequence, or right after a step built after the commit) the
+  step continues the open step's first half, which starts the alternation. No lane ids are
+  stored: the open step's complement is the next lane. Finishes, arrivals and an odd count
+  rebalance at the next step, and a sequence a lane leaves out goes in the step after.
+- **When not.** An arrival (admission), a prompt mid-chunk, a held prefill, a grammar that
+  cannot rewind, a suffix-hot sequence or a full pool need a step built after the commit
+  (`step()`), as without lanes; that step carries every sequence, and the alternation starts
+  again after it. A sequence is a lane candidate once a step that produced a token for it has
+  committed (`SchedReq::lane_ready`).
+- **Stage 0's slots.** A continuation's trunk reads the mirror of the open step's end, which
+  waits for stage 1 as it must. A lane's reads the mirror of the step before (`Scheduler::
+  next_lane`, `Engine::pp_trunk_mirror_`), which holds every sequence the open step does not
+  carry, so stage 0 waits for nothing of the open step.
+- **Issue order** (`Engine::pp_lane_early`). With a drafter, the host can wait inside the open
+  step's draft rounds (`--draft-depth adaptive` reads their statistics). A lane is therefore
+  built right after the open step's acceptance and released to stage 0 alone (`issue_stage_`),
+  before any round. `issue_ahead` releases it to stage 1 behind the drafter, building it again
+  when the drafter's builds have replaced the slab: every build uploads to every rank in the same
+  order, so each stage's slab holds the lane's build when its pass reads it.
+- **Draft sizes.** A lane row verifies the proposal its last step published, cut to the window
+  as `step()` cuts it. The card drafted at least that many, and the commit emits accepted tokens
+  from the host's copy. `--draft-depth-load`'s online calibration keeps each lane's pending chain
+  until that lane's verify settles it.
+- **Safety.** A sequence is in at most one of the two steps in flight. A cancel or finish frees
+  its blocks once the step carrying it has committed (`in_step` covers both steps), as for any
+  step issued ahead. Preemption runs only in `step()`, with nothing in flight.
+
+`RADIANCE_PP_LANES=0` turns lanes off (the server logs `pp: decode lanes on|off`).
 
 ## Not supported under `--pp`
 
 Media input (pass `--mm-max-patches 0`), DFlash2 / block drafters, tree drafters, and `--pp`
 other than 2 (qwen4exp only).
-
-## Next: ping-pong lanes for decode
-
-Decode at two or more streams runs the stages in series today, so aggregate decode tracks TP2
-and stays below TP4. The design below keeps every existing piece:
-
-- **Scheduler.** `Scheduler::step_next_locked` builds the step issued ahead from every entry of
-  the current plan (a continuation). Under `--pp`, it would instead build it from the decoding
-  sequences that are *not* in the current plan. Their last step was committed one iteration
-  earlier, so their `StepSlot`s, drafts (`set_draft`) and `n_computed` are final, and the entries
-  are dev rows exactly as now. When the current plan holds every sequence (after a full step),
-  the step continues the first half of the plan. Alternation then follows by itself, new
-  requests rebalance on the next full step, and no lane ids are stored. Decode-ready needs a
-  per-`SchedReq` flag set at commit for entries that produced a token, and cleared by a prefill
-  entry or preemption.
-- **Stage 0's slots.** `Engine::pp_copy_slots` copies the peer's slots right before the trunk
-  advance, behind the last stage's current step, which is exactly the wait lanes must avoid. With
-  lanes, each step's end (after its last advance on the last stage) would copy the slots into one
-  of two mirrors on stage 0, `pp_slots[step & 1]`, with an event each. Stage 0's `ADV_TRUNK` for
-  step M then reads the mirror of the newest step that held its sequences: M-1 for a
-  continuation, M-2 under lanes. It sets `AdvanceArgs::st` to that mirror, which `ADV_TRUNK`
-  only reads. The next copy into a mirror waits on that mirror's read event.
-- **Host.** Unchanged. The loop already issues step N+1 before collecting step N, and stages
-  N+1's sampler after N commits.

@@ -106,11 +106,13 @@ struct Engine::Rank {
     StepSlot* step_slots = nullptr;
     int32_t*  eog = nullptr;
     int32_t   n_eog = 0;
-    /* --pp, a first-stage rank: `pp_ev` is its last-stage source's, recorded behind the copy of
-     * the source's slots into this rank's (Engine::pp_copy_slots); `pp_read` this rank's, behind
-     * its last advance, so the next copy waits until the slots were read. */
-    RadEvent  pp_ev = nullptr;
-    RadEvent  pp_read = nullptr;
+    /* --pp, a first-stage rank: two mirrors of its last-stage source's slots, taken at the end
+     * of alternate steps (Engine::pp_mirror_slots). `pp_copied[m]` is recorded on the source's
+     * card behind the copy into mirror m; `pp_read[m]` on this card behind the trunk advance that
+     * read it, so the next copy into m waits for that read. */
+    StepSlot* pp_slots[2] = {};
+    RadEvent  pp_copied[2] = {};
+    RadEvent  pp_read[2] = {};
 
     /* Independent per-rank scheduler and step state when --dp-attn is enabled; null in TP mode. */
     struct DpState {
@@ -139,8 +141,10 @@ struct Engine::Rank {
      * done this before ctx.shutdown(); a rank dropped elsewhere (a rebuild, a failed bring-up)
      * has not. */
     ~Rank() {
-        if (pp_ev) rad_event_destroy(pp_ev);
-        if (pp_read) rad_event_destroy(pp_read);
+        for (int m = 0; m < 2; ++m) {
+            if (pp_copied[m]) rad_event_destroy(pp_copied[m]);
+            if (pp_read[m]) rad_event_destroy(pp_read[m]);
+        }
         if (mover.detach_compute() < 0)
             fatal("rank %d: refusing to free memory after the mover's copies did not drain: %s",
                   index, rad_dev_last_error());
