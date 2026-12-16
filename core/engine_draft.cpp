@@ -342,66 +342,40 @@ bool Engine::serial_drafting() const {
 
 /* One advance on every rank against the scheduler's latest build, over its first `rows` rows
  * when given, else all. */
-/* The bytes a declared buffer holds, from its declaration. */
-static int64_t decl_bytes(const Program& p, rad_buf h) {
-    if (!h || (size_t)h >= p.buffers.size()) return 0;
-    const RadBufDecl& d = p.buffers[h].decl;
-    int64_t n = 1;
-    for (uint32_t k = 0; k < d.rank; ++k) n *= d.shape[k];
-    const int64_t b = rad_dtype_bytes(d.dtype, n);
-    return b > 0 ? b : 0;
-}
-
-int Engine::pp_source_ids(int rank, const void* src, int64_t bytes, const int32_t** out) {
-    *out = static_cast<const int32_t*>(src);
-    const int from = pp_source(rank);
-    if (from == rank || !src || bytes <= 0) return RAD_OK;
+int Engine::pp_copy_slots(int rank) {
     Rank& rk = *ranks_[(size_t)rank];
-    Rank& fr = *ranks_[(size_t)from];
-    if (rk.pp_ids_bytes < bytes) {
-        RAD_TRY(rad_dev_set(rk.device));
-        if (!rk.pp_read) RAD_TRY(rad_event_create(&rk.pp_read));
-        /* Nothing still reads the old copy: freed behind this rank's stream. */
-        RAD_TRY(rad_stream_sync(rk.ctx.stream()));
-        if (rk.pp_ids) rad_dev_free(rk.pp_ids, RAD_MEM_DEVICE);
-        rk.pp_ids = rad_dev_alloc(bytes, RAD_MEM_DEVICE);
-        rk.pp_ids_bytes = rk.pp_ids ? bytes : 0;
-        if (!rk.pp_ids) {
-            RAD_ERR("rank %d: no %lld bytes for its stage's ids: %s", rank, (long long)bytes,
-                    rad_dev_last_error());
-            return RAD_E_NOMEM;
-        }
-    }
+    Rank& fr = *ranks_[(size_t)pp_source(rank)];
     if (!fr.pp_ev) {
         RAD_TRY(rad_dev_set(fr.device));
         RAD_TRY(rad_event_create(&fr.pp_ev));
     }
+    if (!rk.pp_read) {
+        RAD_TRY(rad_dev_set(rk.device));
+        RAD_TRY(rad_event_create(&rk.pp_read));
+    }
     RAD_TRY(rad_dev_set(ranks_[0]->device));   /* the scheduler thread's card */
-    /* On the writer's stream, so the copy reads the ids through the card that wrote them and
-     * releases them to the peer at system scope; the event then orders this rank behind it. */
-    RAD_TRY(rad_event_wait(fr.ctx.stream(), rk.pp_read));   /* the last advance read it */
-    RAD_TRY(rad_memcpy_async(rk.pp_ids, src, bytes, fr.ctx.stream()));
+    const int64_t bytes = (cfg_.max_seqs > 0 ? cfg_.max_seqs : 1) * (int64_t)sizeof(StepSlot);
+    /* On the writer's stream, so the copy reads the slots through the card that wrote them and
+     * releases them to the peer at system scope, once this rank's last advance has read its own;
+     * the event then orders this rank behind the copy. */
+    RAD_TRY(rad_event_wait(fr.ctx.stream(), rk.pp_read));
+    RAD_TRY(rad_memcpy_async(rk.step_slots, fr.step_slots, bytes, fr.ctx.stream()));
     RAD_TRY(rad_event_record(fr.pp_ev, fr.ctx.stream()));
     RAD_TRY(rad_event_wait(rk.ctx.stream(), fr.pp_ev));
-    *out = static_cast<const int32_t*>(rk.pp_ids);
     return RAD_OK;
 }
 
 /* One rank's advance against `sched`'s latest build (a DP group's own scheduler under DP attention). */
 int Engine::advance_rank(int ri, Scheduler& sched, int mode, int round, bool from_proposal, int rows) {
     Rank& rk = *ranks_[(size_t)ri];
-    /* --pp: a first-stage rank samples and drafts nothing; it advances from its last-stage
-     * source's ids (Engine::pp_source_ids). */
-    Rank& sr = *ranks_[(size_t)pp_source(ri)];
-    /* The modes that read no ids need no copy (advance_impl.h): a first-stage rank's trunk
-     * step then waits on nothing of the last stage's. */
-    bool reads = mode != ADV_TRUNK && mode != ADV_BLOCK && mode != ADV_CTXTREE;
-    /* An acceptance reads the rows that sampled; a step of prompt chunks alone has none, and
-     * a copy would hold the first stage's next chunk behind this one's last stage. */
-    if (reads && mode == ADV_ACCEPT && pp_source(ri) != ri) {
-        bool any = false;
-        for (const StepEntry& e : sched.plan().e) any = any || e.produces_token;
-        reads = any;
+    /* --pp: a first-stage rank samples and drafts nothing. The modes that read sampled ids or
+     * proposals only build the slots (ADV_ACCEPT, ADV_TAKE, ...) or a draft pass's rows, which
+     * it does not run, so it skips them; before a mode that reads the slots it takes its
+     * last-stage peer's whole slot state instead (Engine::pp_copy_slots), one copy a step. */
+    const bool reads_ids = mode != ADV_TRUNK && mode != ADV_BLOCK && mode != ADV_CTXTREE;
+    if (pp_source(ri) != ri) {
+        if (reads_ids) return RAD_OK;
+        RAD_TRY(pp_copy_slots(ri));
     }
     AdvanceArgs a = sched.advance_args(cfg_.dp_attn ? ri - (int)dp_lead_of((size_t)ri) : ri);
     if (rows >= 0 && rows < a.n_seq) a.n_seq = rows;
@@ -410,19 +384,19 @@ int Engine::advance_rank(int ri, Scheduler& sched, int mode, int round, bool fro
     a.st    = rk.step_slots;
     a.eog   = rk.eog;
     a.n_eog = rk.n_eog;
-    if (from_proposal) {
+    if (pp_source(ri) != ri) {
+        a.src = reinterpret_cast<const int32_t*>(rk.step_slots);   /* never read here */
+    } else if (from_proposal) {
         /* This rank's own handle: a buffer handle indexes the program that declared it, and a
          * plugin may declare a different buffer list on each rank (DeepSeek-V4.1's drafter
          * source rows exist on its attention ranks only), so rank 0's handle can name another
          * buffer here, and an attention-zero rank would verify garbage proposals at positions
          * of its own while the other ranks verify the head's. */
-        const RadDrafterDecl& dd = sr.program.drafter;
-        const rad_buf from = dd.proposal ? dd.proposal : sr.tok_buf;
-        RAD_TRY(pp_source_ids(ri, sr.ctx.buf_ptr(from), reads ? decl_bytes(sr.program, from) : 0,
-                              &a.src));
+        const RadDrafterDecl& dd = rk.program.drafter;
+        a.src = static_cast<const int32_t*>(dd.proposal ? rk.ctx.buf_ptr(dd.proposal)
+                                                        : rk.ctx.buf_ptr(rk.tok_buf));
         a.src_pitch = (dd.proposal && dd.proposal_pitch > 0) ? dd.proposal_pitch : 1;
-        /* A tree drafter's parents, at the proposal's pitch (rad_drafter_tree). Not under --pp,
-         * which refuses a tree drafter. */
+        /* A tree drafter's parents, at the proposal's pitch (rad_drafter_tree). */
         if (tree_ && mode == ADV_BTAKE) {
             const rad_buf par = rk.program.drafter_parents;
             a.par = static_cast<const int32_t*>(par ? rk.ctx.buf_ptr(par) : nullptr);
@@ -432,8 +406,7 @@ int Engine::advance_rank(int ri, Scheduler& sched, int mode, int round, bool fro
             }
         }
     } else {
-        RAD_TRY(pp_source_ids(ri, sr.ctx.buf_ptr(sr.tok_buf),
-                              reads ? decl_bytes(sr.program, sr.tok_buf) : 0, &a.src));
+        a.src = static_cast<const int32_t*>(rk.ctx.buf_ptr(rk.tok_buf));
     }
     if (!a.src || !a.st) {
         RAD_ERR("drafter '%s': rank %d has no %s to advance from", drafter_.name, ri,
@@ -445,6 +418,8 @@ int Engine::advance_rank(int ri, Scheduler& sched, int mode, int round, bool fro
     return RAD_OK;
 }
 
+/* One advance on every rank against the scheduler's latest build, over its first `rows` rows
+ * when given, else all. */
 int Engine::advance_all(int mode, int round, bool from_proposal, int rows) {
     for (size_t i = 0; i < ranks_.size(); ++i)
         RAD_TRY(advance_rank((int)i, sched_, mode, round, from_proposal, rows));
