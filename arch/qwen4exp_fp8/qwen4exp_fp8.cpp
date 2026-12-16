@@ -2451,7 +2451,9 @@ static void issue_taps(RadCtx* c, const Model& m, int64_t li, int64_t T) {
 /* Intermediate prefill chunks with n_out == 0 only need the final attention layer's persistent KV
  * and QSA state when no downstream consumer reads the final residual. */
 static bool kv_only_last_chunk(const Model& m, const RadBatch* batch) {
-    return batch->phase == RAD_PHASE_PREFILL && batch->n_tok_decode == 0 && batch->n_out <= 0 &&
+    /* Only on the last stage: a --pp first stage's last layer is not the model's, and the next
+     * stage reads its every row (the handoff, p2p_send, would never be issued). */
+    return m.last && batch->phase == RAD_PHASE_PREFILL && batch->n_tok_decode == 0 && batch->n_out <= 0 &&
            !m.has_tail_tap && m.cs_head < 0 && !m.calib.on && !m.moecfg.calib &&
            !dbg_resid_on() && !batch->control_vector && !m.have_mtp;
 }
