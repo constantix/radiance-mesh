@@ -1229,6 +1229,9 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.dp_attn    = cfg_.dp_attn ? 1 : 0;
     bc.tbo        = cfg_.tbo ? 1 : 0;
     bc.dp_size    = cfg_.dp_attn ? cfg_.dp_groups() : 0;
+    bc.pp_size   = cfg_.pp > 1 ? cfg_.pp : 0;
+    bc.pp_split0 = cfg_.pp_split0;
+    bc.pp_split1 = cfg_.pp_split1;
     bc.tp_wire_lossy = cfg_.tp_wire_exact ? 0 : 1;
     /* The engine always states the KV dtype. RAD_DT_INVALID (zero) remains valid in the ABI for
      * other callers and means the plugin's default. */

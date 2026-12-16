@@ -366,17 +366,44 @@ typedef struct RadBuildCtx {
      * gives each its sub-group at init). ep_a2a_* ops run across the groups, between ranks of
      * equal TP rank. 0 under dp_attn means world_size (pure DP: every rank its own group). */
     int      dp_size;
+    /* ---- appended for pipeline parallelism (--pp). Trailing and zero-defaulted: a plugin built
+     * against the older struct never sees a pipeline. */
+    /* --pp: pipeline stages the world splits into, each a tensor-parallel group of
+     * world_size / pp_size ranks (rad_build_tp_inner). 0 or 1: no pipeline. A stage runs a
+     * contiguous range of the model's layers and hands its residual stream to the next stage's
+     * rank of equal TP rank over `p2p_send` / `p2p_recv`. The LAST stage holds ranks
+     * [0, tp_inner): the engine's lead rank samples, so the stage with the output head, the
+     * sampler and any draft head is the one rank 0 is in. Stage s holds ranks
+     * [(pp_size - 1 - s) * tp_inner, (pp_size - s) * tp_inner) (rad_build_pp_stage). */
+    int      pp_size;
+    /* --pp-split: the layers each stage runs, in stage order; 0 leaves the plugin's balanced
+     * default. Only two stages are described (pp_split0 + pp_split1 must be the layer count). */
+    int      pp_split0;
+    int      pp_split1;
 } RadBuildCtx;
 
-/* The tensor-parallel width inside one DP group: world_size without dp_attn. */
+/* Pipeline geometry (RadBuildCtx::pp_size). Without a pipeline the world is one stage. A
+ * pipeline and DP attention are exclusive meshes (the config refuses both): under dp_attn the
+ * world is one stage. */
+static inline int rad_build_pp_size(const RadBuildCtx* c) {
+    return !c->dp_attn && c->pp_size > 1 && c->world_size % c->pp_size == 0 ? c->pp_size : 1;
+}
+
+/* The tensor-parallel width inside one pipeline stage or DP group: world_size without either. */
 static inline int rad_build_tp_inner(const RadBuildCtx* c) {
-    if (!c->dp_attn) return c->world_size;
+    if (!c->dp_attn) return c->world_size / rad_build_pp_size(c);
     const int dp = c->dp_size > 0 ? c->dp_size : c->world_size;
     return dp > 0 && c->world_size % dp == 0 ? c->world_size / dp : 1;
 }
 static inline int rad_build_dp_size(const RadBuildCtx* c) {
     return c->dp_attn ? c->world_size / rad_build_tp_inner(c) : 1;
 }
+/* The pipeline stage `rank` is in: 0 runs the embedding and the first layers, pp_size - 1 the
+ * last layers, the output head and the sampler. Rank 0 is always in the last stage. */
+static inline int rad_build_pp_stage_of(const RadBuildCtx* c, int rank) {
+    return rad_build_pp_size(c) - 1 - rank / rad_build_tp_inner(c);
+}
+static inline int rad_build_pp_stage(const RadBuildCtx* c) { return rad_build_pp_stage_of(c, c->rank); }
 
 /* The most instances (engine ranks) one process holds at once; every slot is below it. */
 #define RAD_MAX_SLOTS 32

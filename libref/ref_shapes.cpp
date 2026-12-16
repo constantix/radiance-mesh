@@ -2840,6 +2840,17 @@ SHAPE_FN(all_reduce) {
     return o.t(D, { numel }).finish("all_reduce", operand, out);
 }
 
+SHAPE_FN(p2p_send) {
+    const int64_t M = G("M"), n = G("n");
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    return Opd().t(act_dt(p, n_p), { M, n }).finish("p2p_send", operand, out);
+}
+SHAPE_FN(p2p_recv) {
+    const int64_t M = G("M"), n = G("n");
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    return Opd().t(act_dt(p, n_p), { M, n }).finish("p2p_recv", operand, out);
+}
+
 SHAPE_FN(all_gather) {
     const int64_t numel = G("numel"), W = GD("world_size", 1);
     if (numel <= 0 || W <= 0) return RAD_E_UNSUPPORTED;

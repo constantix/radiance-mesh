@@ -1387,6 +1387,11 @@ static const RadConstraint cArGather2[] = {
 };
 /* The same gather at a width whose handshake is the wide family's tree, not one peer flag; the
  * dtype set is cArGather2's. */
+/* A pipeline handoff's two ends: a link of two, peer-accessible, 16-byte rows. */
+static const RadConstraint cP2p[] = {
+    C_EQ("world_size", 2), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
+    C_P2P,
+};
 static const RadConstraint cArGather4[] = {
     C_EQ("world_size", 4), C_IN("dtype", "bf16 fp16 f16 fp32 f32 i8 u8 fp8_e4m3"),
     C_P2P,
@@ -5001,6 +5006,18 @@ ROW_DEV("ar_gather_2rank", "all_gather", "ar",
     "exactly 2 ranks, peer-accessible; y is [2 * numel] with rank r's input at r * numel; scratch sized by the full message; cudagraph-safe",
     D_10,
     R4D_PRIO_AR_ONESHOT, cArGather2, ROW(tAr), nullptr, r4d_rad_ar_win_init, r4d_rad_ar_fini, r4d_rad_ar_gather_2rank, nullptr, nullptr, nullptr, r4d_shape_all_gather),
+
+ROW_DEV("p2p_send_push", "p2p_send", "ar",
+    "pipeline handoff, sending end: push into the receiver's landing slot over P2P, a salted check word a block",
+    "world_size 2 (rank 0 of the link), peer-accessible; M * n * esize a multiple of 16 bytes; one block to 256 KiB, then up to 64; cudagraph-safe",
+    "bytes, bit for bit",
+    R4D_PRIO_AR_ONESHOT, cP2p, NOTUNE, r4d_rad_p2p_init, r4d_rad_p2p_fini, r4d_rad_p2p_send, nullptr, nullptr, nullptr, r4d_shape_p2p_send),
+
+ROW_DEV("p2p_recv_checked", "p2p_recv", "ar",
+    "pipeline handoff, receiving end: two landing slots by launch parity, each block's bytes held to the sender's salted check word before y is final",
+    "world_size 2 (rank 1 of the link), peer-accessible; M * n * esize a multiple of 16 bytes; cudagraph-safe",
+    "bytes, bit for bit",
+    R4D_PRIO_AR_ONESHOT, cP2p, NOTUNE, r4d_rad_p2p_init, r4d_rad_p2p_fini, r4d_rad_p2p_recv, nullptr, nullptr, nullptr, r4d_shape_p2p_recv),
 
 ROW_DEV("ar_gather_4rank", "all_gather", "ar",
     "all-gather, one-shot push over P2P IPC scratch, per-block handshake",

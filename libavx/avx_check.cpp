@@ -714,6 +714,9 @@ int main(int argc, char** argv) {
         const RadKernelInfo* kr = ref.kernel_at(i);
         if (!kr || !kr->op) continue;
         if (lib.host_row(kr->op)) continue;
+        /* A pipeline handoff has no world-1 form, and libavx serves no wider world (README):
+         * libref's mailbox is the host path, one per process, like the collectives'. */
+        if (!std::strcmp(kr->op, "p2p_send") || !std::strcmp(kr->op, "p2p_recv")) continue;
         if (lib.row(kr->op)) ++device_only;
         if (ck.own) std::printf("COVER   %-24s libref implements it, %s does not\n", kr->op, who);
         ++missing;
