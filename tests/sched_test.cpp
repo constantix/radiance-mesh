@@ -10122,6 +10122,287 @@ TEST(lanes_verify_the_published_proposal) {
     CHECK_EQ(r->output[had + 2], 7);
 }
 
+/* ================================================================== --pp lanes, depth 3 */
+/* Scheduler::step_next2: with the other lane one ahead, the open lane's next step is built before
+ * the open step commits, so three steps are in flight. The tests drive the order the engine uses
+ * (Engine::issue_ahead_pp3): step_next2 before the open step's commit, then promote_next. */
+static bool disjoint(const std::vector<uint64_t>& a, const std::vector<uint64_t>& b) {
+    for (uint64_t x : a)
+        if (std::find(b.begin(), b.end(), x) != b.end()) return false;
+    return true;
+}
+
+/* Starts four (or `n`) sequences and runs them into the depth-3 steady state: the step after the
+ * prompts carries all, the step one ahead continues its first half and the step two ahead the
+ * other half. On return the open step is the first half and the second half is one ahead. */
+static void depth3_start(Fixture& f, int n, std::vector<uint64_t>* out, int max_tokens = 64) {
+    f.sch.set_lanes(2);
+    f.sch.set_pp_depth(3);
+    const std::vector<uint64_t> ids = lane_ids(f, n, max_tokens);
+    *out = ids;
+    f.step_commit();                                   /* the prompts, each sampling a token */
+    REQUIRE(f.sch.step() != nullptr);                  /* every sequence decodes */
+    REQUIRE(f.sch.step_next() != nullptr);
+    CHECK(!f.sch.next_lane());                         /* a continuation of the first half */
+    REQUIRE(f.sch.step_next2() != nullptr);            /* and of the second */
+    CHECK(f.sch.next2_open());
+    f.commit_plain();
+    f.sch.promote_next();
+    CHECK(f.sch.next_open());
+}
+
+/* The steady state: every step two ahead continues the open step, the two lanes alternate, three
+ * steps are in flight at every commit, and every sequence gains one token every other step. */
+TEST(depth3_keeps_three_steps_in_flight_and_alternates_two_lanes) {
+    Fixture f(/*blocks=*/300, /*states=*/64);
+    CHECK_OK(f.start());
+    std::vector<uint64_t> ids;
+    depth3_start(f, 4, &ids);
+    std::vector<std::vector<uint64_t>> hist{ plan_seqs(f.sch) };
+    for (int k = 0; k < 8; ++k) {
+        REQUIRE(f.sch.step_next2() != nullptr);       /* before the open step commits */
+        CHECK(f.sch.next_open());
+        CHECK(f.sch.next2_open());
+        f.commit_plain();
+        f.sch.promote_next();
+        CHECK(f.sch.next_open());                      /* the step two ahead is now one ahead */
+        CHECK(!f.sch.next2_open());
+        hist.push_back(plan_seqs(f.sch));
+    }
+    for (size_t k = 0; k + 1 < hist.size(); ++k) {
+        CHECK_EQ(hist[k].size(), (size_t)2);
+        CHECK(disjoint(hist[k], hist[k + 1]));
+        if (k + 2 < hist.size()) CHECK(hist[k] == hist[k + 2]);
+    }
+    /* Drain: no step two ahead, the two in flight commit. */
+    f.commit_plain();
+    f.sch.promote_next();
+    f.commit_plain();
+    CHECK(!f.sch.next_open());
+    size_t total = 0;
+    for (uint64_t id : ids) total += f.sch.find(id)->output.size();
+    /* The prompts 4, the step of all four 4, then ten steps of two. */
+    CHECK_EQ(total, (size_t)(4 + 4 + 2 * 10));
+    /* RADIANCE_PP_DEPTH=2: no step two ahead. */
+    f.sch.set_pp_depth(2);
+    REQUIRE(f.sch.step() != nullptr);
+    REQUIRE(f.sch.step_next() != nullptr);
+    CHECK(f.sch.step_next2() == nullptr);
+    f.commit_plain();
+}
+
+/* An end of generation found at the open step's commit while the step two ahead (its continuation)
+ * is queued: that step's rows for the finished sequences emit nothing at its commit, and their
+ * blocks, state slots and sampler state stay until that step has committed. */
+TEST(depth3_eog_with_the_continuation_queued_emits_no_phantom_token) {
+    Fixture f(/*blocks=*/300, /*states=*/64);
+    CHECK_OK(f.start());
+    std::vector<uint64_t> ids;
+    depth3_start(f, 4, &ids);
+    const std::vector<uint64_t> a = plan_seqs(f.sch);
+    REQUIRE(f.sch.step_next2() != nullptr);           /* continues a */
+    std::vector<size_t> len;
+    for (uint64_t id : a) len.push_back(f.sch.find(id)->output.size());
+    const int64_t free0 = f.kv.free_blocks(0);
+    CHECK_OK(f.commit(7, /*eos=*/1));                  /* a ends */
+    for (size_t i = 0; i < a.size(); ++i) {
+        const Request* r = f.sch.find(a[i]);
+        CHECK_EQ((int)r->state, (int)ReqState::Finished);
+        CHECK_EQ(r->output.size(), len[i] + 1);
+    }
+    CHECK_EQ(f.kv.free_blocks(0), free0);              /* the step two ahead still writes them */
+    std::vector<uint64_t> done;
+    f.sch.take_completed(&done);
+    CHECK(done.empty());                               /* its sampler is staged after one more commit */
+    f.sch.promote_next();                              /* the other lane */
+    /* Two live sequences left: the step two ahead continues one of them, so they split. */
+    CHECK(f.sch.step_next2() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.kv.free_blocks(0), free0);
+    f.sch.take_completed(&done);
+    CHECK(done.empty());
+    f.sch.promote_next();                              /* a's continuation, on the card already */
+    for (uint64_t id : plan_seqs(f.sch)) CHECK(std::find(a.begin(), a.end(), id) != a.end());
+    f.commit_plain();
+    for (size_t i = 0; i < a.size(); ++i)
+        CHECK_EQ(f.sch.find(a[i])->output.size(), len[i] + 1);   /* no phantom token */
+    CHECK(f.kv.free_blocks(0) > free0);
+    f.sch.take_completed(&done);
+    CHECK_EQ(done.size(), a.size());
+    /* The other lane goes on alone, one sequence a step. */
+    for (int k = 0; k < 4 && f.sch.next_open(); ++k) {
+        f.sch.promote_next();
+        CHECK_EQ(plan_seqs(f.sch).size(), (size_t)1);
+        for (uint64_t id : plan_seqs(f.sch)) CHECK(std::find(a.begin(), a.end(), id) == a.end());
+        (void)f.sch.step_next2();
+        f.commit_plain();
+    }
+    (void)ids;
+}
+
+/* max_tokens: the step two ahead leaves out a row the open step surely brings to its limit, and
+ * one that reaches it only on accepted drafts is dropped at the commit; every request ends at
+ * exactly max_tokens. */
+TEST(depth3_ends_exactly_at_max_tokens) {
+    Fixture f(/*blocks=*/300, /*states=*/64);
+    CHECK_OK(f.start());
+    std::vector<uint64_t> ids;
+    depth3_start(f, 6, &ids, /*max_tokens=*/9);
+    for (int k = 0; k < 40; ++k) {
+        (void)f.sch.step_next2();
+        f.commit_plain();
+        if (f.sch.next_open()) { f.sch.promote_next(); continue; }
+        if (!f.sch.step()) break;
+    }
+    for (uint64_t id : ids) {
+        const Request* r = f.sch.find(id);
+        CHECK_EQ((int)r->state, (int)ReqState::Finished);
+        CHECK_EQ(r->output.size(), (size_t)9);
+    }
+    CHECK(!f.sch.next_open());
+    CHECK_EQ(f.kv.free_blocks(0), (int64_t)300);
+}
+
+/* A cancel in any of the three steps in flight: a sequence keeps its blocks until the last step
+ * carrying it commits -- the open step's row that the step two ahead continues until that one,
+ * the other lane's (one ahead) until its own. */
+TEST(depth3_cancel_in_any_step_in_flight_frees_after_the_last_carrier) {
+    Fixture f(/*blocks=*/300, /*states=*/64);
+    CHECK_OK(f.start());
+    std::vector<uint64_t> ids;
+    depth3_start(f, 4, &ids);
+    const std::vector<uint64_t> a = plan_seqs(f.sch);
+    REQUIRE(f.sch.step_next2() != nullptr);           /* N + 2 continues a */
+    uint64_t b = 0;
+    for (uint64_t id : ids)
+        if (std::find(a.begin(), a.end(), id) == a.end()) { b = id; break; }
+    REQUIRE(b != 0);
+    const int64_t free0 = f.kv.free_blocks(0);
+    CHECK_OK(f.sch.cancel(a[0]));                      /* in N and N + 2 */
+    CHECK_OK(f.sch.cancel(b));                         /* in N + 1 */
+    CHECK_EQ(f.kv.free_blocks(0), free0);
+    const size_t a0_len = f.sch.find(a[0])->output.size();
+    f.commit_plain();                                  /* N */
+    CHECK_EQ(f.kv.free_blocks(0), free0);              /* N + 2 still writes a[0]'s */
+    f.sch.promote_next();
+    f.commit_plain();                                  /* N + 1: b's go back */
+    const int64_t free1 = f.kv.free_blocks(0);
+    CHECK(free1 > free0);
+    f.sch.promote_next();
+    f.commit_plain();                                  /* N + 2: a[0]'s go back */
+    CHECK(f.kv.free_blocks(0) > free1);
+    CHECK_EQ(f.sch.find(a[0])->output.size(), a0_len);
+    CHECK_EQ((int)f.sch.find(a[0])->state, (int)ReqState::Cancelled);
+    /* Reaped while carried: kept until the carrier commits, then gone. */
+    CHECK_OK(f.sch.reap(a[0]));
+    CHECK_OK(f.sch.reap(b));
+    CHECK(f.sch.find(a[0]) == nullptr);
+    CHECK(f.sch.find(b) == nullptr);
+}
+
+/* An arrival: no step is built two ahead, the steps in flight drain, and a step built after the
+ * last commit admits it beside every running sequence. */
+TEST(depth3_drains_for_an_arrival) {
+    Fixture f(/*blocks=*/300, /*states=*/64);
+    CHECK_OK(f.start());
+    std::vector<uint64_t> ids;
+    depth3_start(f, 4, &ids);
+    auto r = f.request(40, 64);
+    r->speculation_fixed = true;
+    const uint64_t late = f.add(std::move(r));
+    CHECK(f.sch.step_next2() == nullptr);
+    f.commit_plain();
+    f.sch.promote_next();
+    CHECK(f.sch.step_next2() == nullptr);
+    CHECK(f.sch.step_next() == nullptr);               /* nothing in flight behind it */
+    f.commit_plain();
+    CHECK(!f.sch.next_open());
+    REQUIRE(f.sch.step() != nullptr);
+    const std::vector<uint64_t> all = plan_seqs(f.sch);
+    CHECK_EQ(all.size(), (size_t)5);
+    CHECK(std::find(all.begin(), all.end(), late) != all.end());
+    f.commit_plain();
+}
+
+/* Uneven lanes (a finish) even out through the step two ahead: it takes at most half the decoding
+ * sequences, leftovers first, and no sequence waits more than three steps. */
+TEST(depth3_rebalances_after_a_finish_without_starving) {
+    Fixture f(/*blocks=*/400, /*states=*/64);
+    CHECK_OK(f.start());
+    f.sch.set_lanes(2);
+    f.sch.set_pp_depth(3);
+    std::vector<uint64_t> ids = lane_ids(f, 7, /*max_tokens=*/64);
+    f.sch.find(ids[0])->max_tokens = 4;
+    f.sch.find(ids[1])->max_tokens = 5;
+    f.step_commit();
+    REQUIRE(f.sch.step() != nullptr);
+    std::map<uint64_t, int> last;
+    int step = 0;
+    int max_gap = 0;
+    auto note = [&]() {
+        for (uint64_t x : plan_seqs(f.sch)) {
+            if (last.count(x)) max_gap = std::max(max_gap, step - last[x]);
+            last[x] = step;
+        }
+        ++step;
+    };
+    note();
+    bool built_two = false;
+    for (int k = 0; k < 24; ++k) {
+        if (!f.sch.next_open()) REQUIRE(f.sch.step_next() != nullptr);
+        built_two = (f.sch.step_next2() != nullptr) || built_two;
+        f.commit_plain();
+        f.sch.promote_next();
+        note();
+        size_t running = 0;
+        for (uint64_t id : ids)
+            if (f.sch.find(id)->state == ReqState::Running) ++running;
+        size_t live = 0;
+        for (uint64_t x : plan_seqs(f.sch))
+            if (f.sch.find(x)->state == ReqState::Running) ++live;
+        if (k > 8) CHECK(live <= (running + 1) / 2);
+    }
+    CHECK(built_two);
+    CHECK(max_gap <= 3);
+    CHECK_EQ((int)f.sch.find(ids[0])->state, (int)ReqState::Finished);
+    CHECK_EQ((int)f.sch.find(ids[1])->state, (int)ReqState::Finished);
+    CHECK_EQ(f.sch.find(ids[0])->output.size(), (size_t)4);
+    CHECK_EQ(f.sch.find(ids[1])->output.size(), (size_t)5);
+}
+
+/* Behind a drafter: the step two ahead verifies the drafts the open step's drafter issued
+ * (expect_draft before it is built, set_draft after the commit, checked against that count), and
+ * its commit emits the accepted ones. The other lane's published proposal is untouched. */
+TEST(depth3_verifies_the_open_steps_drafts) {
+    Fixture f(/*blocks=*/300, /*states=*/64);
+    f.start_spec(4);
+    std::vector<uint64_t> ids;
+    depth3_start(f, 4, &ids);
+    const std::vector<uint64_t> a = plan_seqs(f.sch);
+    for (uint64_t id : a) f.sch.expect_draft(id, 3);   /* the drafter ran 3 rounds for a */
+    REQUIRE(f.sch.step_next2() != nullptr);
+    f.commit_plain();                                  /* N */
+    CHECK_EQ(f.set_draft(a[0], {21, 22}), RAD_E_STATE);  /* not the count N + 2 verifies */
+    for (uint64_t id : a) CHECK_OK(f.set_draft(id, {21, 22, 23}));
+    f.sch.promote_next();                              /* the other lane */
+    f.commit_plain();
+    f.sch.promote_next();                              /* N + 2 */
+    for (const StepEntry& e : f.sch.plan().e) {
+        CHECK(std::find(a.begin(), a.end(), e.seq) != a.end());
+        CHECK_EQ((int)e.n_spec, 3);
+        CHECK_EQ((int)e.n_tokens, 4);
+        CHECK(e.dev);
+    }
+    const size_t had = f.sch.find(a[0])->output.size();
+    CHECK_OK(f.commit(9, 0, [](const StepEntry&) { return 2; }));
+    const Request* r = f.sch.find(a[0]);
+    REQUIRE_EQ(r->output.size(), had + 3);
+    CHECK_EQ(r->output[had], 21);
+    CHECK_EQ(r->output[had + 1], 22);
+    CHECK_EQ(r->output[had + 2], 9);
+    (void)ids;
+}
+
 /* ================================================================== terminal paths */
 /* A lone request that outgrows the whole pool fails with the reason the client sees and gives its
  * blocks back; nothing is preempted, since there is nobody to preempt and preempting itself would

@@ -758,6 +758,7 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.sched_tokens = 0;
     s.entry = -1;
     s.entry_next = -1;
+    s.entry_next2 = -1;
     s.pending_free = false;
     s.reap_pending = false;
     s.ckpt_src = -1;
@@ -829,7 +830,7 @@ int Scheduler::set_draft(uint64_t id, const int32_t* tokens, int n, const int32_
      * must match that count, unclamped. Under the adaptive window the rounds ran for the deepest
      * sequence and expect_draft() cut this one's count to its window, so a longer proposal is cut
      * to the planned count (the window may have moved at the commit since). */
-    if (next_open_ && s.entry_next >= 0) {
+    if (carried(s)) {
         if (draft_.adaptive() && n > s.draft_next) n = s.draft_next;
         if (n != s.draft_next) {
             RAD_ERR("request %llu: %d draft(s) published for a step planned to verify %d",
@@ -1375,12 +1376,12 @@ void Scheduler::take_completed(std::vector<uint64_t>* out) {
     out->clear();
     std::lock_guard<std::mutex> lk(mu_);
     if (!next_open_) { out->swap(completed_); return; }
-    /* A request the next step still carries is held back: that step's sampler is staged for it
+    /* A request a step issued ahead still carries is held back: that step's sampler is staged for it
      * after this one commits, so its sampler state must outlive the finish by one step. */
     size_t keep = 0;
     for (uint64_t id : completed_) {
         auto it = by_id_.find(id);
-        const bool held = it != by_id_.end() && reqs_[(size_t)it->second]->entry_next >= 0;
+        const bool held = it != by_id_.end() && carried(*reqs_[(size_t)it->second]);
         if (held) completed_[keep++] = id;
         else out->push_back(id);
     }
@@ -1463,7 +1464,8 @@ void Scheduler::shutdown(const char* reason, int status) {
     /* Nothing will commit again, so no entry of the last step still owns its slot. */
     step_open_ = false;
     next_open_ = false;
-    for (auto& up : reqs_) if (up) { up->entry = -1; up->entry_next = -1; up->export_copy = false; up->export_snap_copy = false; }
+    next2_open_ = false;
+    for (auto& up : reqs_) if (up) { up->entry = -1; up->entry_next = -1; up->entry_next2 = -1; up->export_copy = false; up->export_snap_copy = false; }
     block_.clear();
     serial_.clear();
     for (auto& ip : enc_want_)
@@ -3737,19 +3739,22 @@ bool Scheduler::is_eog(int32_t id) const {
  * forward pass and drafter passes, and a request arriving as the reply ends (a client's next turn)
  * would wait behind them, about a decode step of TTFT. A wrong guess costs one step built after
  * the commit instead of before it. */
+bool Scheduler::ends_request(const StepEntry& e) const {
+    if (!e.produces_token || e.slot < 0 || (size_t)e.slot >= reqs_.size()) return false;
+    const SchedReq& s = *reqs_[(size_t)e.slot];
+    if (!s.req || s.req->state != ReqState::Running) return false;
+    const Request& r = *s.req;
+    const int32_t n_drafts = e.draft ? std::min(e.n_spec, e.n_draft) : 0;
+    if (r.max_tokens > 0 && (int64_t)r.output.size() + 1 + n_drafts >= r.max_tokens) return true;
+    if (r.ignore_eos || n_drafts == 0) return false;
+    for (int32_t k = 0; k < n_drafts; ++k)
+        if (is_eog(e.draft[k])) return true;
+    return false;
+}
+
 bool Scheduler::ends_every_request() const {
-    for (const StepEntry& e : plan_.e) {
-        if (!e.produces_token || e.slot < 0 || (size_t)e.slot >= reqs_.size()) return false;
-        const SchedReq& s = *reqs_[(size_t)e.slot];
-        if (!s.req || s.req->state != ReqState::Running) return false;
-        const Request& r = *s.req;
-        const int32_t n_drafts = e.draft ? std::min(e.n_spec, e.n_draft) : 0;
-        if (r.max_tokens > 0 && (int64_t)r.output.size() + 1 + n_drafts >= r.max_tokens) continue;
-        if (r.ignore_eos || n_drafts == 0) return false;
-        bool end = false;
-        for (int32_t k = 0; k < n_drafts && !end; ++k) end = is_eog(e.draft[k]);
-        if (!end) return false;
-    }
+    for (const StepEntry& e : plan_.e)
+        if (!ends_request(e)) return false;
     return !plan_.e.empty();
 }
 
@@ -3817,7 +3822,7 @@ const RadBatch* Scheduler::step_next_lane() {
 const RadBatch* Scheduler::rebuild_next() {
     std::lock_guard<std::mutex> lk(mu_);
     if (!next_open_) return nullptr;
-    return builder_.build(plan_next_, *kv_, step_);
+    return builder_.build(plan_next_, *kv_, next_step_no_);
 }
 
 const RadBatch* Scheduler::step_next_locked(bool lane_only) {
@@ -3839,11 +3844,24 @@ const RadBatch* Scheduler::step_next_locked(bool lane_only) {
     /* Before the loop below, which reserves the next step's KV. A lane's rows are not the open
      * step's. */
     if (!next_lane_ && ends_every_request()) return nullptr;
+    const RadBatch* b = build_ahead_locked(plan_next_, lane_slots_, &SchedReq::entry_next);
+    if (!b) return nullptr;
+    next_open_ = true;
+    next_step_no_ = step_;
+    return b;
+}
+
+/* The rows of a step issued ahead, every one a device row: a row of the open step continues it
+ * (its context counted to the furthest the open step can reach, its drafts the ones the drafter
+ * issued for it), any other is a decoding sequence that committed its last step (its context
+ * exact, its proposal the published one). */
+const RadBatch* Scheduler::build_ahead_locked(StepPlan& p, const std::vector<int32_t>& slots,
+                                              int32_t SchedReq::*slot_field) {
     /* The hybrid (scheduler.h): a sequence whose lookup matches long on the text committed so far
      * verifies the lookup's proposal next, which only step() can plan, after the commit. Off, this
      * is never entered and no step is held back from issuing ahead. */
     if (hybrid_on() && draft_.head_runs()) {
-        for (int32_t slot : lane_slots_) {
+        for (int32_t slot : slots) {
             if (slot < 0 || (size_t)slot >= reqs_.size()) continue;
             SchedReq& s = *reqs_[(size_t)slot];
             if (!s.req || !s.req->may_speculate) continue;
@@ -3857,15 +3875,15 @@ const RadBatch* Scheduler::step_next_locked(bool lane_only) {
         }
     }
 
-    plan_next_.reset();
-    plan_next_.spec_is_tree = tree_;
-    for (int32_t slot : lane_slots_) {
+    p.reset();
+    p.spec_is_tree = tree_;
+    for (int32_t slot : slots) {
         if (slot < 0 || (size_t)slot >= reqs_.size()) return nullptr;
         SchedReq& s = *reqs_[(size_t)slot];
         if (!s.req || s.req->state != ReqState::Running || !s.running) return nullptr;
         Request& r = *s.req;
-        /* A continuation's row in the open step; a lane's sequence has none. */
-        const StepEntry* e = next_lane_ ? nullptr : &plan_.e[(size_t)s.entry];
+        /* A continuation's row in the open step; a committed sequence (a lane's) has none. */
+        const StepEntry* e = s.entry >= 0 ? &plan_.e[(size_t)s.entry] : nullptr;
         /* A mid-prompt chunk continues as a prefill from where the host knows it is. A grammar
          * that cannot rewind decides at commit whether the next step may speculate; one that can,
          * or no grammar, keeps its answer. */
@@ -3922,17 +3940,17 @@ const RadBatch* Scheduler::step_next_locked(bool lane_only) {
         n.is_prefill     = false;
         n.produces_token = true;
         n.dev            = true;
-        plan_next_.e.push_back(n);
-        plan_next_.n_tok += want;
-        if (d > plan_next_.n_spec) plan_next_.n_spec = d;
+        p.e.push_back(n);
+        p.n_tok += want;
+        if (d > p.n_spec) p.n_spec = d;
     }
-    plan_next_.phase        = RAD_PHASE_DECODE;
-    plan_next_.n_seq_decode = (int64_t)plan_next_.e.size();
-    plan_next_.n_tok_decode = plan_next_.n_tok;
+    p.phase        = RAD_PHASE_DECODE;
+    p.n_seq_decode = (int64_t)p.e.size();
+    p.n_tok_decode = p.n_tok;
     {
         int64_t k = 0;
         int32_t row = 0;
-        for (StepEntry& e : plan_next_.e) {
+        for (StepEntry& e : p.e) {
             e.dev_tok = (int32_t)(k + e.n_tokens - 1 - e.n_spec);
             e.dev_out = row;
             e.dev_aux = e.n_spec;
@@ -3940,11 +3958,95 @@ const RadBatch* Scheduler::step_next_locked(bool lane_only) {
             k += e.n_tokens;
         }
     }
-    const RadBatch* b = builder_.build(plan_next_, *kv_, step_);
-    if (!b) { plan_next_.reset(); return nullptr; }
-    for (size_t i = 0; i < plan_next_.e.size(); ++i)
-        reqs_[(size_t)plan_next_.e[i].slot]->entry_next = (int32_t)i;
-    next_open_ = true;
+    const RadBatch* b = builder_.build(p, *kv_, step_);
+    if (!b) { p.reset(); return nullptr; }
+    for (size_t i = 0; i < p.e.size(); ++i)
+        (*reqs_[(size_t)p.e[i].slot]).*slot_field = (int32_t)i;
+    return b;
+}
+
+/* --pp depth 3: the step two ahead.
+ *
+ * With two lanes, the step one ahead carries the other lane, and the open step's rows continue
+ * only after its last stage has sampled them. Built after the commit, that continuation reaches
+ * the first stage a host turnaround (commit, sampler staging, build) after the first stage
+ * finished the other lane. Built now, before the commit, it waits on the card for the open step's
+ * end, as any continuation does (Engine::issue_ahead), and the first stage goes from one lane to
+ * the next without the host.
+ *
+ * Its rows: the leftovers (committed decoding sequences in no step in flight), then the open
+ * step's rows the step one ahead does not carry, at most half the decoding sequences (rounded
+ * up), so the lanes even out after a finish as lane_pick_locked's do. A row of the open step left
+ * out commits and is a leftover for the next step two ahead; leftovers go first, so none waits
+ * more than one extra step. An open-step row that surely reaches max_tokens at this commit stays
+ * out: it would run a whole pass for a request that has finished.
+ *
+ * A row the step one ahead already continues (right after a step built by step(), which the step
+ * one ahead continues the first half of) is not the step two ahead's. Only where a lane could be
+ * built: every running sequence decodes, and none needs a step built after the commit. */
+bool Scheduler::next2_pick_locked(std::vector<int32_t>* slots) const {
+    slots->clear();
+    if (!lanes_ || pp_depth_ < 3) return false;
+    if (!step_open_ || !next_open_ || next2_open_ || plan_.e.empty()) return false;
+    if (!waiting_.empty()) return false;
+    if (held_prefill_ > 0 && interleave_left_ == 0) return false;
+    for (const StepEntry& e : plan_.e)
+        if (!e.produces_token) return false;
+    size_t B = 0;
+    for (const StepEntry& e : plan_next_.e) {
+        const SchedReq& s = *reqs_[(size_t)e.slot];
+        if (s.req && s.req->state == ReqState::Running) ++B;
+    }
+    std::vector<int32_t> left;
+    for (int32_t slot : running_) {
+        const SchedReq& s = *reqs_[(size_t)slot];
+        if (!s.req || s.req->state != ReqState::Running || s.entry >= 0 || s.entry_next >= 0)
+            continue;
+        if (!s.lane_ready) return false;
+        left.push_back(slot);
+    }
+    std::vector<int32_t> cont;
+    for (const StepEntry& e : plan_.e) {
+        const SchedReq& s = *reqs_[(size_t)e.slot];
+        if (!s.req || s.req->state != ReqState::Running || s.entry_next >= 0) continue;
+        const Request& r = *s.req;
+        if (r.max_tokens > 0 && (int64_t)r.output.size() + 1 >= r.max_tokens) continue;
+        cont.push_back(e.slot);
+    }
+    const size_t D = B + left.size() + cont.size();
+    if (D < lane_min_) return false;
+    const size_t T = (D + 1) / 2;
+    for (int32_t slot : left)
+        if (slots->size() < T) slots->push_back(slot);
+    bool every_ends = !cont.empty() && left.empty();
+    for (int32_t slot : cont) {
+        if (slots->size() >= T) break;
+        slots->push_back(slot);
+        const SchedReq& s = *reqs_[(size_t)slot];
+        every_ends = every_ends && ends_request(plan_.e[(size_t)s.entry]);
+    }
+    /* As ends_every_request for a continuation: a step whose every row likely ends is not issued. */
+    if (every_ends) return false;
+    return !slots->empty();
+}
+
+const RadBatch* Scheduler::step_next2_locked() {
+    if (!next2_pick_locked(&lane_slots_)) return nullptr;
+    const RadBatch* b = build_ahead_locked(plan_next2_, lane_slots_, &SchedReq::entry_next2);
+    if (!b) return nullptr;
+    next2_open_ = true;
+    next2_step_no_ = step_;
+    return b;
+}
+
+const RadBatch* Scheduler::step_next2() {
+    std::lock_guard<std::mutex> lk(mu_);
+    const RadBatch* b = step_next2_locked();
+    if (!b)
+        for (const StepEntry& e : plan_.e)
+            if (e.slot >= 0 && (size_t)e.slot < reqs_.size() && reqs_[(size_t)e.slot] &&
+                reqs_[(size_t)e.slot]->entry_next < 0)
+                reqs_[(size_t)e.slot]->draft_next = 0;
     return b;
 }
 
@@ -3956,6 +4058,17 @@ void Scheduler::promote_next() {
     draft_cycle();
     std::swap(plan_, plan_next_);
     plan_next_.reset();
+    /* --pp depth 3: the step two ahead is now one ahead. */
+    if (next2_open_) {
+        std::swap(plan_next_, plan_next2_);
+        plan_next2_.reset();
+        next_step_no_ = next2_step_no_;
+        for (size_t i = 0; i < plan_next_.e.size(); ++i) {
+            SchedReq& s = *reqs_[(size_t)plan_next_.e[i].slot];
+            s.entry_next  = (int32_t)i;
+            s.entry_next2 = -1;
+        }
+    }
     step_prefill_tok_ = 0;
     step_decode_tok_  = 0;
     for (size_t i = 0; i < plan_.e.size(); ++i) {
@@ -3982,7 +4095,8 @@ void Scheduler::promote_next() {
     step_start_ = std::chrono::steady_clock::now();
     ++step_;
     step_open_ = true;
-    next_open_ = false;
+    next_open_ = next2_open_;
+    next2_open_ = false;
     open_start_ns_.store(step_start_.time_since_epoch().count(), std::memory_order_relaxed);
     open_phase_.store(RAD_PHASE_DECODE, std::memory_order_release);
 }
@@ -4035,7 +4149,7 @@ int Scheduler::commit(StepResult& res) {
             /* Unless the drafter's snapshot still names it, the next step carries it, or an
              * async P2P export is still reading its KV blocks: the sweep below, or that step's
              * commit / finish_export, releases it once nothing does. */
-            if (s.pending_free && !block_holds(r.id) && !(next_open_ && s.entry_next >= 0) &&
+            if (s.pending_free && !block_holds(r.id) && !carried(s) &&
                 !s.export_busy()) {
                 free_kv(s);
                 s.pending_free = false;
@@ -4125,7 +4239,7 @@ int Scheduler::commit(StepResult& res) {
              * the end it reaches. Always call rollback() when not pipelined (even if a == e.n_spec)
              * so lookahead or deferred pipelined blocks are reclaimed (KVManager::rollback fast-
              * returns RAD_OK when valid >= s->n_tokens). */
-            if (!(next_open_ && s.entry_next >= 0) && !kv_->has_runtime_window(r.id)) {
+            if (!carried(s) && !kv_->has_runtime_window(r.id)) {
                 int st = kv_->rollback(r.id, valid);
                 if (st < 0) RAD_WARN("kv rollback for request %llu: %s",
                                      (unsigned long long)r.id, rad_strerror(st));
@@ -4258,7 +4372,7 @@ int Scheduler::commit(StepResult& res) {
 
         /* A request the next step carries (or whose KV blocks an async P2P export is still
          * reading) finishes now but keeps its blocks until both finish. */
-        const bool carried = next_open_ && s.entry_next >= 0;
+        const bool carried = this->carried(s);
         const bool defer_free = carried || s.export_busy();
 
         /* Finish. emit() already stops at max_tokens, so the resize below is a backstop: a >=
