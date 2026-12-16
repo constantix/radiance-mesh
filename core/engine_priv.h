@@ -106,6 +106,14 @@ struct Engine::Rank {
     StepSlot* step_slots = nullptr;
     int32_t*  eog = nullptr;
     int32_t   n_eog = 0;
+    /* --pp, a first-stage rank (no sampler, no drafter): the ids its last-stage source rank
+     * sampled or proposed, copied here on the source's stream behind its sampler and waited for on
+     * this rank's (Engine::pp_source_ids). `pp_ev` is the source's, recorded behind the copy;
+     * `pp_read` this rank's, behind the advance that read the copy, so the next copy waits. */
+    void*     pp_ids = nullptr;
+    int64_t   pp_ids_bytes = 0;
+    RadEvent  pp_ev = nullptr;
+    RadEvent  pp_read = nullptr;
 
     /* Independent per-rank scheduler and step state when --dp-attn is enabled; null in TP mode. */
     struct DpState {
@@ -134,6 +142,9 @@ struct Engine::Rank {
      * done this before ctx.shutdown(); a rank dropped elsewhere (a rebuild, a failed bring-up)
      * has not. */
     ~Rank() {
+        if (pp_ids) rad_dev_free(pp_ids, RAD_MEM_DEVICE);
+        if (pp_ev) rad_event_destroy(pp_ev);
+        if (pp_read) rad_event_destroy(pp_read);
         if (mover.detach_compute() < 0)
             fatal("rank %d: refusing to free memory after the mover's copies did not drain: %s",
                   index, rad_dev_last_error());

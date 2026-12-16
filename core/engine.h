@@ -23,6 +23,7 @@
 #include "cvec.h"
 #include <map>
 #include <set>
+#include <span>
 #include "build/startup.h"
 #include "diag/diag.h"
 #include "mem/ckpt_store.h"
@@ -331,6 +332,11 @@ private:
      * than broadcast (spec §1). */
     struct Rank;
     std::vector<std::unique_ptr<Rank>> ranks_;
+    /* The ranks that sample: every rank, or under --pp the last stage's (Engine::samples). */
+    std::span<std::unique_ptr<Rank>> sampling_ranks() {
+        return { ranks_.data(), cfg_.pp > 1 ? std::min(ranks_.size(), (size_t)cfg_.tp_inner())
+                                            : ranks_.size() };
+    }
     /* Per rank and KV group, that rank's stream view or null; the batch builder takes these, since it
      * cannot reach each rank's manager. */
     std::vector<std::vector<const RadKVStream*>> rank_stream_views_;
@@ -1471,6 +1477,15 @@ private:
     int  xstats_open();
     void xstats_close();
     void rank_loop(int rank);
+    /* Whether `rank` runs the sampler (and any drafter): every rank without a pipeline; under
+     * --pp the last stage's, which is rank 0's, ranks [0, tp / pp) (RadBuildCtx::pp_size). */
+    bool samples(int rank) const { return cfg_.pp <= 1 || rank < cfg_.tp_inner(); }
+    /* Under --pp, the last-stage rank a first-stage rank takes its sampled tokens from: the one of
+     * equal TP rank. Itself without a pipeline or on the last stage. */
+    int  pp_source(int rank) const { return samples(rank) ? rank : rank % cfg_.tp_inner(); }
+    /* `rank`'s ids to advance from at `src` (`bytes` of them), on a first-stage rank a copy of its
+     * source's, ordered behind the source's stream (see Rank::pp_ids). */
+    int  pp_source_ids(int rank, const void* src, int64_t bytes, const int32_t** out);
 };
 
 }  /* namespace rad */
