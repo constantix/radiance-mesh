@@ -49,7 +49,8 @@ Stage 0 ends its step with `p2p_send(b_h)`, the residual stream `[T, hc * n_embd
 starts with `p2p_recv(b_h)`.
 
 - **libr4d** (`libr4d/r4d_p2p.hip`): the receiver owns two fine-grained landing slots, so a send
-  can run one handoff ahead. The sender:
+  can run one handoff ahead (enough for three decode steps in flight, see "Three steps in
+  flight"). The sender:
   1. waits for the receiver's ack of handoff `seq - 2`;
   2. pushes the rows with a running archk hash;
   3. stores a salted check word;
@@ -129,9 +130,83 @@ sequence goes in every step.
   step issued ahead. Preemption runs only in `step()`, with nothing in flight.
 
 `RADIANCE_PP_LANES=N` starts lanes at N decoding sequences instead, and `0` turns them off. The
-server logs which (`pp: decode lanes from N decoding sequence(s)` or `pp: decode lanes off`).
+server logs which (`pp: decode lanes from N decoding sequence(s), D steps in flight` or
+`pp: decode lanes off`).
 
-Measured on 4× R9700 (2048 tokens a stream, aggregate tok/s, lanes off → on, TP4 for scale):
+### Three steps in flight
+
+With two steps in flight, the first stage finishes the other lane (N + 1) at about the time the
+last stage finishes the open step N, and then idles until the host has collected and committed N
+and built and issued N + 2. That host turnaround cost the first stage about 18% of its time at
+eight streams. By default the engine therefore keeps a third step in flight: N + 2, the open
+lane's next step, is built and issued before N commits (`Scheduler::step_next2`,
+`Engine::issue_ahead_pp3`). `RADIANCE_PP_DEPTH=2` turns this off, on the same binary.
+
+- **Rows.** N + 2 continues N's rows, as a step issued ahead of a non-pipelined deployment does:
+  device rows at the furthest context N can reach, verifying the drafts N's drafter issued
+  (`expect_draft`, `draft_next`). Leftovers (committed decoding sequences in no step in flight)
+  join it, leftovers first, and it takes at most half the decoding sequences (rounded up). A row
+  of N that N + 1 already continues is not N + 2's, nor is one N surely brings to `max_tokens`.
+  Uneven lanes after a finish therefore even out within two steps, and a row left out waits at
+  most one extra step.
+- **When not.** As for a lane: an arrival, a prompt mid-chunk, a held prefill, a grammar that
+  cannot rewind or a suffix-hot sequence, and below the lanes' threshold. The steps in flight then
+  drain and `step()` builds the next one after the last commit.
+- **Issue order.** Every step issued ahead goes to the first stage when it is built and to the last
+  stage one step later, behind the open step's sampler, acceptance and draft rounds; issued
+  earlier, the last stage would run it before them. At N's end (behind its drafter and the mirror
+  copy of its slots) the engine:
+  1. builds N + 2 and releases it to the first stage, whose trunk reads the mirror of N's end, so
+     it waits on the card for the last stage's N instead of the host's commit;
+  2. releases N + 1 to the last stage, building it again because step 1 replaced the slab (every
+     build uploads to every rank in order). That leaves the slab holding N + 1 for its sampler and
+     acceptance in the next step.
+  While another engine contends for the cards, or a flex or quiet window waits, only step 2 runs,
+  so the steps in flight drain.
+- **Mirrors and landing slots stay at two.** N + 2's trunk reads the mirror of N's end. The copy
+  into a mirror waits for the trunk that last read it (`pp_read`), and that trunk runs on the first
+  stage before the step whose end overwrites the mirror can reach the last stage. Likewise every
+  step issued two ahead waits for the open step's end, which comes after the last stage has
+  received the open step's handoff. So at most two handoffs are ever unreceived, which
+  `p2p_send`'s two parity slots and its wait for the ack of handoff `seq - 2` already cover.
+- **Safety.** A sequence is in at most one of the two steps issued ahead (`entry_next`,
+  `entry_next2`). `Scheduler::carried` covers both: commit keeps the blocks, state slots and KV
+  tail of a sequence one of them carries, `take_completed` keeps its sampler state, and `set_draft`
+  checks the published count against the one the carrying step verifies. A sequence that ends at
+  N's commit (end of generation, `max_tokens`, cancel) has a row in N + 2 that runs on the card and
+  emits nothing at N + 2's commit (its request is no longer running), and its blocks go back after
+  that commit.
+
+What it buys, on 2.10.1 (Qwen4-35B IQ6R, C = 8, 384–1024 tokens a stream, `rocprofv3` kernel
+trace; "both" is the time both stages run at once):
+
+| C = 8 | depth 2 | depth 3 |
+|---|---|---|
+| spec 0: stage 0 / stage 1 / both busy | 81% / 89% / 72% | 86% / 95% / 83% |
+| spec 0: time a handoff | 4338 µs | 4051 µs |
+| MTP: stage 0 / stage 1 / both busy | 81–84% / 91–93% / 74–79% | 74–77% / 83–87% / 61–67% |
+
+Without a drafter the third step closes the host's gap: the first stage now waits only for the
+last, which is busy 95% of the time and so the bound. Decode gains up to 3% at 16–32 streams and
+is level below. Behind MTP the host already has the draft rounds to queue every step, and depth 3
+adds a second release and a second build of the open step to that. Under the profiler's
+per-dispatch cost the stages then wait on the host more, not less. Untraced, MTP decode is level
+with depth 2 (±2%, see the table below).
+
+Decode, aggregate tok/s, 2048 tokens a stream, default splits (20,20 / 24,24 at spec 0, 22,18 /
+26,22 behind MTP); TP4 for scale:
+
+| | TP4 | PP2 d2 | PP2 d3 |
+|---|---|---|---|
+| Qwen4-35B spec 0, C = 1 / 8 / 16 / 32 | 226 / 1044 / 1597 / 1421 | 186 / 976 / 1496 / 2201 | 186 / 966 / 1490 / 2266 |
+| Qwen4-35B MTP, C = 1 / 8 / 16 / 32 | 514 / 1374 / 1779 / 2248 | 321 / 1666 / 2239 / 2925 | 321 / 1680 / 2298 / 2961 |
+| QFN spec 0, C = 1 / 8 / 16 / 32 | 170 / 726 / 1079 / 1362 | 141 / 675 / 1001 / 1424 | 142 / 686 / 1028 / 1468 |
+| QFN MTP, C = 1 / 8 / 16 / 32 | 271 / 857 / 1121 / 1477 | 194 / 952 / 1264 / 1714 | 196 / 936 / 1241 / 1752 |
+
+MTP decode at two to four streams swings ±25% from run to run on either depth, with the text
+the batch happens to produce: the step and acceptance counts of a run match between depths.
+
+Measured before 2.10.0 on 4× R9700 (2048 tokens a stream, aggregate tok/s, lanes off → on, TP4 for scale):
 
 | C=32 | lanes off | lanes | TP4 |
 |---|---|---|---|
@@ -152,3 +227,16 @@ even split.
 Media input (pass `--mm-max-patches 0`), DFlash2 / block drafters, tree drafters, and `--pp`
 other than 2 (qwen4exp only). `--pp` and DP attention (`--dp-attn`, `--dp-size`) are
 exclusive meshes: the config refuses the pair.
+
+## Known issues
+
+- **Long prompts are not bit-reproducible.** A greedy request with a prompt of about 20K tokens
+  (ten chunks) can come back different from one server session to the next, at either depth: the
+  first token's logprob moves in the third decimal place (for example −0.317 against −0.280), and
+  a near-tied later token can then differ. A 4K-token prompt, short prompts and decode reproduce
+  exactly and match TP2 bit for bit. TP2 and TP4 reproduce the long prompt exactly. A drain of
+  every stream after each chunk does not remove it, and neither does `--checkpoint-slots 0`, so
+  the race is inside one prefill step under `--pp`.
+- **Single-stream MTP decode trails TP2.** At C = 1 behind MTP, a step costs about 1 ms more than
+  on TP2 (8.95 against 7.96 ms on Qwen4-35B: 322 against 362 tok/s) with the same steps, drafts
+  and acceptance, whatever the split. Spec 0 is level (186 tok/s on both).
