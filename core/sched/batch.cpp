@@ -1666,6 +1666,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     ring_.head = off + used;
     out_last_ = out_next_;
     out_next_ = (out_next_ + 1) % kOut;
+    ++n_built_;
     return &o.batch[0];
 }
 

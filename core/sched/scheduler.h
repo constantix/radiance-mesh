@@ -93,6 +93,7 @@ struct SchedReq {
     void drafter_reset() {
         n_draft      = 0;
         draft_next   = 0;
+        lane_ready   = false;
         draft_suffix = false;
         suffix_hot   = false;
         conv_cursor  = 0;
@@ -127,6 +128,11 @@ struct SchedReq {
      * drafts the drafter issued for it, which that step verifies. */
     int32_t  entry_next = -1;
     int32_t  draft_next = 0;
+    /* --pp lanes (Scheduler::set_lanes): its last step produced a token and committed, so the
+     * card's StepSlot holds where it continues and the step issued ahead may carry it as a device
+     * row without the host building it. Set at commit, cleared by a mid-prompt chunk, a finish or
+     * drafter_reset (admission, preemption). */
+    bool     lane_ready = false;
 
     /* Cancelled while a step in flight or a drafter snapshot still names it; its blocks are
      * released once nothing does. Freed earlier, a kernel still writing a block would put one
@@ -488,7 +494,25 @@ public:
      * finished request keeps them until that step has run. */
     void            expect_draft(uint64_t id, int n);
     const RadBatch* step_next();
-    const RadBatch* step_next_locked();
+    const RadBatch* step_next_locked(bool lane_only = false);
+    /* --pp 2 decode lanes. Off, the step issued ahead continues every row of the open one, whose
+     * last stage it must wait for. On, it carries the decoding sequences the open step does not
+     * (lane_pick_locked), which the first stage can run while the last runs the open step, and
+     * next_lane() says which kind step_next built. */
+    void            set_lanes(bool on) { std::lock_guard<std::mutex> lk(mu_); lanes_ = on; }
+    bool            next_lane() const { std::lock_guard<std::mutex> lk(mu_); return next_lane_; }
+    /* The step issued ahead when it is a lane, built before the open step's drafter runs so the
+     * first stage can start it at once (Engine::pp_lane_early); null, changing nothing, when
+     * step_next would build anything else. */
+    const RadBatch* step_next_lane();
+    /* The step issued ahead built again, for the stages that issue it after other builds have
+     * replaced the slab's contents (every build uploads to every rank). */
+    const RadBatch* rebuild_next();
+    uint64_t        builds() const { return builder_.builds(); }
+    /* The slots the step issued ahead carries, in order, and whether they are a lane (sequences
+     * not in the open step) rather than a continuation of the open step's first rows. False when
+     * only a step built after the commit can serve the running set. */
+    bool            lane_pick_locked(std::vector<int32_t>* slots, bool* lane) const;
     /* Whether the step just issued likely ends every request it carries; step_next_locked then
      * issues nothing behind it. */
     bool            ends_every_request() const;
@@ -899,6 +923,10 @@ private:
     /* Both kept sorted by (priority desc, arrival asc). running_ is sorted so the preemption
      * victim is the back; waiting_ so admission takes the front. */
     std::vector<int32_t> running_;
+    /* --pp lanes (set_lanes, step_next_locked). */
+    bool                 lanes_ = false;
+    bool                 next_lane_ = false;
+    std::vector<int32_t> lane_slots_;
     std::vector<int32_t> waiting_;
     std::vector<uint64_t> completed_;
     /* Requests that began to wait for their copy out since take_exports last ran, and how many
