@@ -2716,7 +2716,7 @@ TEST(op_vocabulary) {
         "gdn_conv_prep", "gdn_conv_update", "gdn_kkt_solve", "gdn_chunk_scan",
         "gdn_recurrent_update", "gdn_conv_recurrent_update", "gdn_gated_rmsnorm",
         "gdn_conv_update_tree", "gdn_recurrent_update_tree", "gdn_conv_recurrent_update_tree",
-        "all_reduce", "all_gather",
+        "all_reduce", "all_gather", "p2p_send", "p2p_recv",
         "embed_lookup", "logits_gemm",
         "sample_penalties", "sample_dry", "sample_ngram_ban", "sample_temp", "sample_topk",
         "sample_topp", "sample_minp", "sample_typical", "sample_xtc", "sample_mask",
@@ -8843,6 +8843,48 @@ TEST(op_collectives_world2) {
     CHECK_EQ(g1.at(1), 22.0f); CHECK_EQ(g1.at(3), 22.0f);
 }
 
+/* A pipeline handoff on the host backend: the sender's rows arrive byte for byte, in order, with
+ * the sender one handoff ahead of the receiver (two landing slots). */
+TEST(op_p2p_world2) {
+    /* The third send waits for a slot that never frees: time it out quickly. */
+    auto set_timeout = (void (*)(int))plugin_sym("ref_collective_timeout_ms");
+    if (set_timeout) set_timeout(300);
+    const int kN = 3;
+    std::vector<T> xs, ys;
+    for (int k = 0; k < kN; ++k) {
+        xs.emplace_back(RAD_F32, std::vector<int64_t>{2, 3});
+        ys.emplace_back(RAD_F32, std::vector<int64_t>{2, 3});
+        xs.back().f({1.0f + k, 2, 3, 4, 5, -6.5f - k});
+    }
+    int st[2] = { 0, 0 };
+    auto end = [&](int r) {
+        const RadKernelInfo* k = kern(r == 0 ? "p2p_send" : "p2p_recv");
+        if (!k || !k->init) { st[r] = RAD_E_NOKERNEL; return; }
+        A geo; geo.i("world_size", 2).i("M", 2).i("n", 3).s("dtype", "f32").i("tp_group", 4242);
+        const RadArgs* g = geo.get(r, 2);
+        void* inst = nullptr;
+        st[r] = k->init(g->p, g->n_p, r, 2, &inst);
+        /* The receiver takes the two that landed. */
+        for (int i = 0; i < (r == 0 ? kN : 2) && st[r] == RAD_OK; ++i) {
+            A a; a.t(r == 0 ? xs[(size_t)i] : ys[(size_t)i]).i("world_size", 2).i("M", 2).i("n", 3)
+                 .s("dtype", "f32");
+            RadArgs args = *a.get(r, 2);
+            args.instance = inst;
+            st[r] = k->launch(&args, nullptr);
+        }
+        if (k->fini) k->fini(inst);
+    };
+    std::thread t0(end, 0);
+    t0.join();   /* the receiver has not started: the third send waits for a free slot */
+    std::thread t1(end, 1);
+    t1.join();
+    CHECK_EQ(st[0], (int)RAD_E_DEVICE);   /* timed out: two slots, not three */
+    CHECK_OK(st[1]);
+    for (int k = 0; k < 2; ++k)
+        for (int64_t i = 0; i < 6; ++i) CHECK_EQ(ys[(size_t)k].at(i), xs[(size_t)k].at(i));
+    if (set_timeout) set_timeout(0);
+}
+
 /* ================================================================== sampling */
 /* Every scalar is a field of the params row, not a parameter (see SP above and
  * abi/rad_sample.h). These cases check that arithmetic against the schema core/sample/sampler.h
@@ -14500,6 +14542,8 @@ std::vector<Geo> geometries() {
         G("all_reduce", "numel", 16, a.i("world_size", 1).i("numel", R).s("dtype", "f32")
                                      .i("exact", 1)),
         G("all_gather", "numel", 16, a.i("world_size", 1).i("numel", R).s("dtype", "f32")),
+        G("p2p_send", "M", 3, a.i("world_size", 2).i("M", R).i("n", 8).s("dtype", "f32")),
+        G("p2p_recv", "M", 3, a.i("world_size", 2).i("M", R).i("n", 8).s("dtype", "f32")),
         G("embed_lookup", "M", 3, a.i("M", R).i("n_embd", 8).i("n_vocab", 20).s("dtype", "f32")),
         G("embed_lookup_q", "M", 3, a.i("M", R).i("n_embd", 8).i("n_vocab", 20)
                                     .s("dtype", "fp8_e4m3")),
@@ -14790,7 +14834,9 @@ bool undrawable(const char* op) {
            !std::strcmp(op, "lili_cand") ||
            /* Whole raster grids with segment boundaries: the window_order cases here and in
             * avx_check_hand.cpp build them. */
-           !std::strcmp(op, "window_order");
+           !std::strcmp(op, "window_order") ||
+           /* A pipeline handoff needs its other end (op_p2p_world2). */
+           !std::strcmp(op, "p2p_send") || !std::strcmp(op, "p2p_recv");
 }
 
 uint32_t lcg(uint32_t* s) { *s = *s * 1664525u + 1013904223u; return *s >> 8; }

@@ -530,11 +530,16 @@ int Registry::init_instance(Resolved& r, int rank, int world_size) {
      * an init may keep pointers into what it was handed. */
     const Geometry* g = &r.geom;
     std::shared_ptr<const ResolvedPluginOptions> opts = resolved_options_();
-    if (tp_group_ >= 0 || ar_windowed_ || opts->of(r.row->plugin)) {
+    /* A sub-communicator (Resolved::comm_sub: a pipeline stage's TP group or a stage handoff link)
+     * gets its own group key past every engine's slot base, so its ranks rendezvous only together. */
+    const long long group = r.comm_sub >= 0
+        ? (long long)(r.comm_sub + 1) * 1000000LL + (tp_group_ >= 0 ? tp_group_ : 0)
+        : tp_group_;
+    if (group >= 0 || ar_windowed_ || opts->of(r.row->plugin)) {
         std::lock_guard<std::mutex> lk(mu_);
         init_geoms_.push_back(r.geom);
         Geometry& x = init_geoms_.back();
-        if (tp_group_ >= 0) x.set_i("tp_group", tp_group_);
+        if (group >= 0) x.set_i("tp_group", group);
         if (ar_windowed_)   x.set_i("ar_windowed", 1);
         opts->add_to(r.row->plugin, &x);
         g = &x;

@@ -1832,8 +1832,9 @@ int Engine::load_weights() {
                     w.file_plane_offset[k] = file_->plane(*e, w.sel[k]).offset;
             }
             w.file_offset = w.file_plane_offset[0];
-            const bool direct = weight_file_direct(w, cfg_.tp);
-            const bool relaid = e && !se && weight_file_relaid(r->program, w, cfg_.tp);
+            const int share_world = cfg_.tp_inner();
+            const bool direct = weight_file_direct(w, share_world);
+            const bool relaid = e && !se && weight_file_relaid(r->program, w, share_world);
             if (se && (w.tier == Tier::Mapped || w.tier == Tier::SSD)) {
                 RAD_ERR("rank %d: '%s' comes from the weight sidecar %s (--weight-sidecar) and was "
                         "placed on the %s tier, which reads the container where it lies; a sidecar's "
@@ -1976,7 +1977,7 @@ int Engine::load_weights() {
             /* This rank's share of the selected planes (format/share.h). */
             PlaneShare sh[RAD_ENC_MAX_PLANES];
             std::string why;
-            if (weight_share(w, src_enc, src_rank, src_shape, cfg_.tp, r->index, sh, &why) !=
+            if (weight_share(w, src_enc, src_rank, src_shape, share_world, r->index % share_world, sh, &why) !=
                 RAD_OK) {
                 RAD_ERR("rank %d: '%s' at --tp %d: %s", r->index, w.name.c_str(), cfg_.tp,
                         why.c_str());
@@ -2172,7 +2173,7 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
             PlaneShare sh[RAD_ENC_MAX_PLANES];
             std::string why;
             if (weight_share(w, se ? side_->encoding(*se) : file_->encoding(*e), se ? se->rank : e->rank,
-                             se ? se->shape : e->shape, cfg_.tp, r->index, sh, &why) != RAD_OK) {
+                             se ? se->shape : e->shape, cfg_.tp_inner(), r->index % cfg_.tp_inner(), sh, &why) != RAD_OK) {
                 RAD_ERR("restore: rank %d: '%s' at --tp %d: %s", r->index, w.name.c_str(), cfg_.tp,
                         why.c_str());
                 return RAD_E_SHAPE;

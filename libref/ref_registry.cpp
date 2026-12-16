@@ -758,6 +758,10 @@ ROW("ref_all_reduce", "all_reduce", "ar", "sum across ranks, f32, ascending rank
     nullptr, 0, ref_collective_init, ref_collective_fini, ref_all_reduce, ref_all_reduce_scratch),
 ROW("ref_all_gather", "all_gather", "ar", "gather every rank's shard", DT_FLOAT,
     nullptr, 0, ref_collective_init, ref_collective_fini, ref_all_gather, nullptr),
+ROW("ref_p2p_send", "p2p_send", "ar", "pipeline handoff, sending end: rows into the link's landing slot", DT_ANY,
+    nullptr, 0, ref_p2p_init, ref_p2p_fini, ref_p2p_send, nullptr),
+ROW("ref_p2p_recv", "p2p_recv", "ar", "pipeline handoff, receiving end: the landed rows, byte for byte", DT_ANY,
+    nullptr, 0, ref_p2p_init, ref_p2p_fini, ref_p2p_recv, nullptr),
 
 ROWL("ref_embed_lookup", "embed_lookup", "vocab", "embedding gather",
      DT_FLOAT ", or a table of E4M3 / int8 codes with a scale plane, joined",

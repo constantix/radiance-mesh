@@ -245,10 +245,10 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
         mu.bytes = align_up(mu.bytes, a) + weight_bytes(wi);
         /* pin_mapped: the whole unit is mapped, not the one weight. */
         if (w < device_ok.size() && !device_ok[w]) mu.mapped = true;
-        if (!weight_file_direct(wi, prog.ctx.world_size)) mu.direct = false;
+        if (!weight_file_direct(wi, rad_build_tp_inner(&prog.ctx))) mu.direct = false;
         if (!container ||
-            !(weight_file_direct(wi, prog.ctx.world_size) ||
-              (file_relayout && weight_file_relaid(prog, wi, prog.ctx.world_size) &&
+            !(weight_file_direct(wi, rad_build_tp_inner(&prog.ctx)) ||
+              (file_relayout && weight_file_relaid(prog, wi, rad_build_tp_inner(&prog.ctx)) &&
                weight_bytes(wi) <= RAD_PLACE_FILE_WINDOW_BYTES)))
             mu.file_ok = false;
         if (w < host_ok.size() && !host_ok[w]) mu.host = false;
@@ -346,7 +346,7 @@ int Planner::pin_mapped(const Program& prog, Plan* p) {
         for (rad_weight w : mu.weights) {
             if (w < device_ok_.size() && !device_ok_[w]) host_only = true;
             if (w < prog.weights.size() &&
-                !weight_file_direct(prog.weights[w], prog.ctx.world_size)) stored = false;
+                !weight_file_direct(prog.weights[w], rad_build_tp_inner(&prog.ctx))) stored = false;
         }
         /* See mapped_unit: on the host backend a non-direct unit goes to the weights pool. */
         host_only = mapped_unit(host_only, in_.container && stored, in_.host_backend);
@@ -457,8 +457,8 @@ void Planner::build_units(const Program& prog, Plan* p) {
         mu.offset.push_back(at);
         mu.bytes = at + weight_bytes(wi);
         if (!in_.container ||
-            !(weight_file_direct(wi, prog.ctx.world_size) ||
-              (in_.file_relayout && weight_file_relaid(prog, wi, prog.ctx.world_size) &&
+            !(weight_file_direct(wi, rad_build_tp_inner(&prog.ctx)) ||
+              (in_.file_relayout && weight_file_relaid(prog, wi, rad_build_tp_inner(&prog.ctx)) &&
                weight_bytes(wi) <= RAD_PLACE_FILE_WINDOW_BYTES)))
             mu.file_direct = false;
         /* The drafter's own weights (the "mtp." namespace) run on every draft pass of every

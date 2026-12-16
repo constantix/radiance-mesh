@@ -79,6 +79,7 @@
 #include <memory>
 #include <map>
 #include <mutex>
+#include <barrier>
 #include <thread>
 #include <vector>
 
@@ -31181,6 +31182,225 @@ static void ar_worker(ArThread* t) {
     st_free(out);
 }
 
+
+/* ---- p2p_send / p2p_recv: a pipeline stage's handoff (r4d_p2p.hip).
+ *
+ * Links of two, sender on one card and receiver on another: with four cards two at once, 0 -> 2
+ * and 1 -> 3 (the PP2 x TP2 links); with two, 0 -> 1. Each link pushes rows of [T, 4 * 4096] bf16
+ * (Qwen4-35B / QFN's four-stream residual at 4096 wide, the wider case) at the heights a pipeline
+ * hands off: decode and MTP verify (1..128) and prefill chunks (512, 2048).
+ *
+ *  exactness   eight handoffs a height back to back with no host step between, each its own
+ *              pattern (a stale row from the slot's previous user would differ), three runs; the
+ *              sender may run a handoff ahead of the receiver, so both slots are exercised.
+ *  latency     ping-pong over a second link the other way: one-way = round trip / 2, every step on
+ *              the cards (no host in the loop), each link alone.
+ *  bandwidth   back to back on every link at once: the aggregate bytes over the receivers' time.
+ *
+ * R4D_P2P_ITERS sets the timed launches (default 200; 0 skips timing). */
+static uint16_t p2p_pat(int link, int k, int64_t T, int64_t i) {
+    uint32_t x = (uint32_t)(i * 2654435761u) ^ (uint32_t)(k * 40503u + link * 977u) ^ (uint32_t)(T * 131u);
+    x ^= x >> 15; x *= 0x2C1B3C6Du; x ^= x >> 12;
+    return (uint16_t)(x & 0x7F7Fu);   /* finite bf16 patterns */
+}
+
+struct P2pEnd {
+    const RadKernelInfo* row = nullptr;
+    int dev = 0, rank = 0, link = 0;
+    long long group = 0;
+    std::barrier<>* bar = nullptr;
+    int iters = 0;
+    int rc = RAD_OK;
+    std::string err;
+    int64_t bad_words = 0;
+    /* [height]: microseconds a handoff, back to back; and the ping-pong's one-way latency. */
+    std::vector<double> t_stream, t_oneway;
+};
+
+static const int64_t kP2pN = 4 * 4096;
+static const int64_t kP2pTs[] = { 1, 4, 8, 16, 64, 128, 512, 2048 };
+static const int kP2pK = 8, kP2pRuns = 3;
+
+static void p2p_end_worker(P2pEnd* w, const RadKernelInfo* back_row, long long back_group) {
+    auto fail = [&](int rc, const std::string& what) {
+        if (w->rc == RAD_OK) { w->rc = rc == RAD_OK ? RAD_E_STATE : rc; w->err = what; }
+    };
+    auto arrive = [&] { w->bar->arrive_and_wait(); };
+    const int64_t Tmax = kP2pTs[std::size(kP2pTs) - 1];
+    if (st_set_device(w->dev) != hipSuccess) fail(RAD_E_DEVICE, "set device");
+    hipStream_t st = nullptr;
+    if (w->rc == RAD_OK && hipStreamCreateWithFlags(&st, hipStreamNonBlocking) != hipSuccess)
+        fail(RAD_E_DEVICE, "stream");
+    auto params = [&](long long group, int64_t M) {
+        return std::vector<RadParam>{ PI("world_size", 2), PI("M", M), PI("n", kP2pN),
+                                      PS("dtype", "bf16"), PI("tp_group", group) };
+    };
+    void *inst = nullptr, *back = nullptr;
+    {
+        std::vector<RadParam> p = params(w->group, Tmax);
+        if (w->rc == RAD_OK && w->row->init(p.data(), (int)p.size(), w->rank, 2, &inst) != RAD_OK)
+            fail(RAD_E_STATE, "init");
+    }
+    /* The reverse link for the ping-pong: this end plays the other role on it. */
+    if (back_row) {
+        std::vector<RadParam> p = params(back_group, Tmax);
+        if (w->rc == RAD_OK && back_row->init(p.data(), (int)p.size(), 1 - w->rank, 2, &back) != RAD_OK)
+            fail(RAD_E_STATE, "init (reverse link)");
+    }
+    const size_t bytes = (size_t)(Tmax * kP2pN * 2);
+    std::vector<void*> buf((size_t)kP2pK, nullptr);
+    for (void*& b : buf) {
+        if (w->rc == RAD_OK && hipMalloc(&b, bytes) != hipSuccess) { fail(RAD_E_NOMEM, "hipMalloc"); b = nullptr; }
+    }
+    auto launch = [&](const RadKernelInfo* row, void* in, void* data, int64_t M) {
+        std::vector<RadParam> p = params(0, M);
+        p.pop_back();
+        RadTensor t = T(data, RAD_BF16, { M, kP2pN });
+        RadArgs a; std::memset(&a, 0, sizeof(a));
+        a.t = &t; a.n_t = 1; a.p = p.data(); a.n_p = (int)p.size();
+        a.instance = in; a.rank = row == w->row ? w->rank : 1 - w->rank; a.world_size = 2;
+        return row->launch(&a, st);
+    };
+    for (size_t hi = 0; hi < std::size(kP2pTs); ++hi) {
+        const int64_t T = kP2pTs[hi], nel = T * kP2pN;
+        for (int run = 0; run < kP2pRuns; ++run) {
+            arrive();
+            if (w->rc == RAD_OK) {
+                if (w->rank == 0)
+                    for (int k = 0; k < kP2pK; ++k) {
+                        std::vector<uint16_t> h((size_t)nel);
+                        for (int64_t i = 0; i < nel; ++i) h[(size_t)i] = p2p_pat(w->link, k + run * kP2pK, T, i);
+                        dput_into(buf[(size_t)k], h);
+                    }
+                else
+                    for (int k = 0; k < kP2pK; ++k) (void)hipMemset(buf[(size_t)k], 0xFF, (size_t)nel * 2);
+                (void)hipDeviceSynchronize();
+            }
+            arrive();
+            if (w->rc == RAD_OK) {
+                for (int k = 0; k < kP2pK; ++k)
+                    if (launch(w->row, inst, buf[(size_t)k], T) != RAD_OK) { fail(RAD_E_STATE, "launch"); break; }
+                st_stream_sync(st);
+            }
+            if (w->rc == RAD_OK && w->rank == 1)
+                for (int k = 0; k < kP2pK; ++k) {
+                    const std::vector<uint16_t> h = dget<uint16_t>(buf[(size_t)k], (size_t)nel);
+                    for (int64_t i = 0; i < nel; ++i)
+                        if (h[(size_t)i] != p2p_pat(w->link, k + run * kP2pK, T, i)) ++w->bad_words;
+                }
+        }
+        if (w->iters <= 0) continue;
+        auto timed = [&](auto&& body) -> double {
+            arrive();
+            if (w->rc != RAD_OK) { arrive(); return 0.0; }
+            for (int i = 0; i < 10; ++i) body();
+            st_stream_sync(st);
+            arrive();
+            hipEvent_t e0, e1;
+            st_ev_create(&e0); st_ev_create(&e1);
+            st_ev_record(e0, st);
+            for (int i = 0; i < w->iters; ++i) body();
+            st_ev_record(e1, st);
+            st_ev_sync(e1);
+            float ms = 0.0f;
+            st_ev_elapsed(&ms, e0, e1);
+            st_ev_destroy(e0); st_ev_destroy(e1);
+            return (double)ms * 1000.0 / w->iters;
+        };
+        w->t_stream.push_back(timed([&] { launch(w->row, inst, buf[0], T); }));
+        if (back) {
+            /* The sender's view is the round trip: its push, then the echo back. */
+            const double rt = timed([&] {
+                if (w->rank == 0) { launch(w->row, inst, buf[0], T); launch(back_row, back, buf[1], T); }
+                else              { launch(w->row, inst, buf[0], T); launch(back_row, back, buf[0], T); }
+            });
+            w->t_oneway.push_back(rt / 2.0);
+        }
+    }
+    arrive();
+    if (st) st_stream_sync(st);
+    if (inst) w->row->fini(inst);
+    if (back) back_row->fini(back);
+    for (void* b : buf) if (b) (void)hipFree(b);
+    if (st) (void)hipStreamDestroy(st);
+}
+
+static void p2p_case(const Plugin& pl, const std::vector<int>& devs) {
+    FIND_ROW_OR_RETURN(send, pl, "p2p_send_push");
+    FIND_ROW_OR_RETURN(recv, pl, "p2p_recv_checked");
+    std::vector<std::pair<int, int>> links;
+    /* R4D_P2P_LINKS "a:b,c:d": the links as (sender, receiver) card indices. */
+    if (const char* e = std::getenv("R4D_P2P_LINKS")) {
+        for (const char* q = e; *q;) {
+            const int a = std::atoi(q);
+            while (*q && *q != ':') ++q;
+            if (*q == ':') ++q;
+            const int b = std::atoi(q);
+            while (*q && *q != ',') ++q;
+            if (*q == ',') ++q;
+            if (a >= 0 && b >= 0 && a < (int)devs.size() && b < (int)devs.size())
+                links.push_back({ devs[(size_t)a], devs[(size_t)b] });
+        }
+    } else if (devs.size() >= 4) links = { { devs[0], devs[2] }, { devs[1], devs[3] } };
+    else if (devs.size() >= 2) links = { { devs[0], devs[1] } };
+    if (links.empty()) { skip("p2p_send_push", "fewer than two cards"); return; }
+    for (auto& l : links)
+        if (!ar_peer_path_ok({ l.first, l.second }, 2)) { skip("p2p_send_push", "no peer path between the cards (device.p2p)"); return; }
+    const char* ie = std::getenv("R4D_P2P_ITERS");
+    const int iters = ie ? std::max(0, std::atoi(ie)) : 200;
+    auto run = [&](const std::vector<std::pair<int, int>>& ls, bool pingpong) {
+        const int nl = (int)ls.size();
+        std::barrier<> bar(2 * nl);
+        std::vector<P2pEnd> w((size_t)(2 * nl));
+        for (int l = 0; l < nl; ++l)
+            for (int r = 0; r < 2; ++r) {
+                P2pEnd& e = w[(size_t)(2 * l + r)];
+                e.row = r == 0 ? send : recv;
+                e.dev = r == 0 ? ls[(size_t)l].first : ls[(size_t)l].second;
+                e.rank = r; e.link = l; e.group = 7000 + l + (pingpong ? 10 : 0);
+                e.bar = &bar; e.iters = iters;
+            }
+        std::vector<std::thread> th;
+        for (int i = 0; i < 2 * nl; ++i) {
+            P2pEnd* e = &w[(size_t)i];
+            /* On the reverse link the receiver of the forward one sends. */
+            th.emplace_back(p2p_end_worker, e, pingpong ? (e->rank == 0 ? recv : send) : nullptr,
+                            7100LL + e->link);
+        }
+        for (std::thread& t : th) t.join();
+        return w;
+    };
+    /* Exactness and the aggregate bandwidth: every link at once. */
+    std::vector<P2pEnd> all = run(links, false);
+    for (const P2pEnd& e : all)
+        ok(fmt("p2p link %d %s (card %d): init and launches", e.link, e.rank ? "receiver" : "sender", e.dev).c_str(),
+           e.rc == RAD_OK, e.err);
+    for (const P2pEnd& e : all) if (e.rc != RAD_OK) return;
+    int64_t bad = 0;
+    for (const P2pEnd& e : all) bad += e.bad_words;
+    ok(fmt("p2p: every handoff lands bit for bit (%zu links x %d heights x %d runs x %d back to back)",
+           links.size(), (int)std::size(kP2pTs), kP2pRuns, kP2pK).c_str(), bad == 0,
+       fmt("%lld bf16 words differ", (long long)bad));
+    if (iters <= 0) return;
+    /* Latency: each link alone, ping-pong. */
+    std::vector<std::vector<P2pEnd>> pp;
+    for (auto& l : links) pp.push_back(run({ l }, true));
+    for (auto& v : pp)
+        for (const P2pEnd& e : v)
+            ok(fmt("p2p ping-pong %s (card %d): launches", e.rank ? "receiver" : "sender", e.dev).c_str(),
+               e.rc == RAD_OK, e.err);
+    std::printf("    %-6s %10s %12s %14s %16s\n", "T", "MiB", "one-way us", "stream us/link",
+                "aggregate GB/s");
+    for (size_t hi = 0; hi < std::size(kP2pTs); ++hi) {
+        const double mib = (double)(kP2pTs[hi] * kP2pN * 2) / 1048576.0;
+        double ow = 0.0, ts = 0.0;
+        for (auto& v : pp) if (v[0].rc == RAD_OK && hi < v[0].t_oneway.size()) ow = std::max(ow, v[0].t_oneway[hi]);
+        for (const P2pEnd& e : all) if (e.rank == 1 && hi < e.t_stream.size()) ts = std::max(ts, e.t_stream[hi]);
+        const double agg = ts > 0 ? (double)links.size() * mib * 1048576.0 / (ts * 1e3) : 0.0;
+        std::printf("    %-6lld %10.3f %12.2f %14.2f %16.2f\n", (long long)kP2pTs[hi], mib, ow, ts, agg);
+    }
+}
+
 static void ar_two_rank(const Plugin& pl, const std::vector<int>& devs, const char* name) {
     FIND_ROW_OR_RETURN(row, pl, name);
     if (devs.size() < 2) { skip(name, "fewer than two gfx1201 cards"); return; }
@@ -40687,6 +40907,11 @@ static void device_phase(const Plugin& pl) {
         if (!g_case) std::printf("\ncross-rank, beside compute (overlap 1)\n");
         std::printf("  ar_oneshot_2rank_exact_lane\n");
         ar_two_rank_sweep(pl, devs, "ar_oneshot_2rank_exact_lane");
+    }
+    if (sel("p2p_send_push") || sel("p2p_recv_checked")) {
+        if (!g_case) std::printf("\npipeline handoff (p2p_send / p2p_recv)\n");
+        std::printf("  p2p_send_push + p2p_recv_checked\n");
+        p2p_case(pl, devs);
     }
     for (const char* base : { "ar_mhc_post_3rank", "ar_mhc_post_4rank" }) {
         for (const std::string& n : { std::string(base), std::string(base) + "_host" }) {

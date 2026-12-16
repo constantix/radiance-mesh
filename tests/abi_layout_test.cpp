@@ -231,7 +231,6 @@ TEST(the_draft_head_and_expert_split_fields_are_appended_past_the_old_end) {
     CHECK_EQ(offsetof(RadBuildCtx, expert_split), (size_t)208);
     CHECK_EQ(offsetof(RadBuildCtx, dspark_walk), (size_t)216);
     CHECK_EQ(offsetof(RadBuildCtx, kv_host_tokens), (size_t)224);
-    CHECK_EQ(sizeof(RadBuildCtx), (size_t)240);
 }
 
 /* ABI 43: a checkpoint inside the step. The probe's flag takes the tail padding behind gen_shape;
@@ -332,6 +331,27 @@ TEST(the_trunk_shard_trade_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadBuildCtx, trunk_shard), (size_t)232);
     CHECK_EQ(offsetof(RadBuildCtx, attn_shard), (size_t)236);
     CHECK_EQ(offsetof(RadDeviceProps, mem_bw_bytes_per_s), (size_t)216);
+}
+
+/* The pipeline fields (--pp, --pp-split) sit past the old 240-byte end. */
+TEST(the_pipeline_fields_are_appended_past_the_old_end) {
+    CHECK_EQ(offsetof(RadBuildCtx, pp_size), (size_t)240);
+    CHECK_EQ(offsetof(RadBuildCtx, pp_split0), (size_t)244);
+    CHECK_EQ(offsetof(RadBuildCtx, pp_split1), (size_t)248);
+    CHECK_EQ(sizeof(RadBuildCtx), (size_t)256);
+    /* Rank 0 is in the last stage; stage 0 runs the embedding. */
+    RadBuildCtx c;
+    memset(&c, 0, sizeof(c));
+    c.world_size = 4;
+    CHECK_EQ(rad_build_pp_size(&c), 1);
+    CHECK_EQ(rad_build_tp_inner(&c), 4);
+    CHECK_EQ(rad_build_pp_stage(&c), 0);
+    c.pp_size = 2;
+    CHECK_EQ(rad_build_tp_inner(&c), 2);
+    CHECK_EQ(rad_build_pp_stage_of(&c, 0), 1);
+    CHECK_EQ(rad_build_pp_stage_of(&c, 1), 1);
+    CHECK_EQ(rad_build_pp_stage_of(&c, 2), 0);
+    CHECK_EQ(rad_build_pp_stage_of(&c, 3), 0);
 }
 
 RAD_TEST_MAIN()

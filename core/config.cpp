@@ -654,6 +654,30 @@ const std::vector<ConfigOpt>& config_opts() {
                 [](const Config& c) { return joined_vec(c.kernel_hierarchy, "every library found"); }),
 
         opt_int("--tp", "N", "tensor-parallel ranks", &Config::tp, 1, INT32_MAX),
+        opt_int("--pp", "N",
+                "pipeline stages: the --tp world splits into N stages of --tp/N\n"
+                "tensor-parallel ranks, each running a contiguous range of layers\n"
+                "and handing its residual stream to the next over P2P (rank 0's\n"
+                "stage, the last, holds the output head, sampler and draft head)",
+                &Config::pp, 1, 8),
+        { "--pp-split", "SPLIT",
+          "L0,L1: the layers of pipeline stage 0 and stage 1 (--pp 2); they must add up\n"
+          "to the model's layer count. Default: the plugin's balanced split",
+          [](const char* f, const char* v, Config* c, ParseCtx*) {
+              int a = 0, b = 0;
+              char tail = 0;
+              if (!v || std::sscanf(v, "%d,%d%c", &a, &b, &tail) != 2 || a <= 0 || b <= 0) {
+                  RAD_ERR("%s takes two positive layer counts, L0,L1, not '%s'", f, v ? v : "");
+                  return false;
+              }
+              c->pp_split0 = a;
+              c->pp_split1 = b;
+              return true;
+          },
+          [](const Config& c) {
+              return c.pp_split0 > 0 ? std::to_string(c.pp_split0) + "," + std::to_string(c.pp_split1)
+                                     : std::string("auto");
+          } },
         opt_bin("--tp-wire", "MODE",
                 "cross-rank all-reduce payload: exact (default) or wht6, a\n"
                 "lossy wire: rotated 6-bit at 2 ranks, tiered int8 at 3\n"
@@ -2140,6 +2164,17 @@ int config_parse(int argc, char** argv, Config* c) {
     if (c->draft_verify_traversal && !c->draft_coupling) {
         RAD_ERR("--draft-verify traversal requires --draft-coupling on: the walk needs the draft's "
                 "law Q, which only a coupled draft carries");
+        return RAD_E_INVAL;
+    }
+    /* A pipeline cuts --tp's ranks into --pp stages of equal tensor-parallel width. */
+    if (c->pp > 1 && (c->tp % c->pp != 0)) {
+        RAD_ERR("--pp %d needs --tp a multiple of it (--tp %d): the ranks are cut into %d stages "
+                "of equal tensor-parallel width (--pp 2 --tp 4 is two stages of TP2)",
+                c->pp, c->tp, c->pp);
+        return RAD_E_INVAL;
+    }
+    if (c->pp <= 1 && c->pp_split0 > 0) {
+        RAD_ERR("--pp-split needs --pp 2");
         return RAD_E_INVAL;
     }
     /* --host-pool-mib is what the model pins for its weights in all; Config::host_pool_mib is a

@@ -356,7 +356,36 @@ typedef struct RadBuildCtx {
     int64_t  kv_host_tokens;
     int      trunk_shard;   /* --shard-trunk resolved: shard replicated FFN across ranks */
     int      attn_shard;    /* --shard-attn resolved: shard attention heads across attn_world */
+    /* ---- appended for pipeline parallelism (--pp). Trailing and zero-defaulted: a plugin built
+     * against the older struct never sees a pipeline. */
+    /* --pp: pipeline stages the world splits into, each a tensor-parallel group of
+     * world_size / pp_size ranks (rad_build_tp_inner). 0 or 1: no pipeline. A stage runs a
+     * contiguous range of the model's layers and hands its residual stream to the next stage's
+     * rank of equal TP rank over `p2p_send` / `p2p_recv`. The LAST stage holds ranks
+     * [0, tp_inner): the engine's lead rank samples, so the stage with the output head, the
+     * sampler and any draft head is the one rank 0 is in. Stage s holds ranks
+     * [(pp_size - 1 - s) * tp_inner, (pp_size - s) * tp_inner) (rad_build_pp_stage). */
+    int      pp_size;
+    /* --pp-split: the layers each stage runs, in stage order; 0 leaves the plugin's balanced
+     * default. Only two stages are described (pp_split0 + pp_split1 must be the layer count). */
+    int      pp_split0;
+    int      pp_split1;
 } RadBuildCtx;
+
+/* Pipeline geometry (RadBuildCtx::pp_size). Without a pipeline the world is one stage. */
+static inline int rad_build_pp_size(const RadBuildCtx* c) {
+    return c->pp_size > 1 && c->world_size % c->pp_size == 0 ? c->pp_size : 1;
+}
+/* The tensor-parallel width inside one stage. */
+static inline int rad_build_tp_inner(const RadBuildCtx* c) {
+    return c->world_size / rad_build_pp_size(c);
+}
+/* The pipeline stage `rank` is in: 0 runs the embedding and the first layers, pp_size - 1 the
+ * last layers, the output head and the sampler. Rank 0 is always in the last stage. */
+static inline int rad_build_pp_stage_of(const RadBuildCtx* c, int rank) {
+    return rad_build_pp_size(c) - 1 - rank / rad_build_tp_inner(c);
+}
+static inline int rad_build_pp_stage(const RadBuildCtx* c) { return rad_build_pp_stage_of(c, c->rank); }
 
 /* The most instances (engine ranks) one process holds at once; every slot is below it. */
 #define RAD_MAX_SLOTS 32

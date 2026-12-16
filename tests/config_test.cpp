@@ -492,6 +492,26 @@ TEST(tp_below_one_is_refused) {
     CHECK_EQ(parse({ "--tp", "1" }, &c), RAD_OK);
 }
 
+/* A pipeline's stages are equal tensor-parallel groups, and a split names two stages. */
+TEST(a_pipeline_needs_tp_a_multiple_of_pp_and_a_split_of_two) {
+    CHECK_EQ(Config{}.pp, 1);
+    auto refused = [](std::initializer_list<const char*> a) {
+        Config c;
+        return parse(a, &c) == RAD_E_INVAL;
+    };
+    CHECK(refused({ "--pp", "2", "--tp", "3" }));
+    CHECK(refused({ "--pp", "2" }));
+    CHECK(refused({ "--pp-split", "25,23", "--tp", "4" }));
+    CHECK(refused({ "--pp", "2", "--tp", "4", "--pp-split", "25" }));
+    CHECK(refused({ "--pp", "2", "--tp", "4", "--pp-split", "0,48" }));
+    Config d;
+    CHECK_EQ(parse({ "--pp", "2", "--tp", "4", "--pp-split", "25,23" }, &d), RAD_OK);
+    CHECK_EQ(d.pp, 2);
+    CHECK_EQ(d.tp_inner(), 2);
+    CHECK_EQ(d.pp_split0, 25);
+    CHECK_EQ(d.pp_split1, 23);
+}
+
 /* A span is a whole number of intervals, one or more; 1 is the default and plans as before. */
 TEST(a_prefill_span_below_one_interval_is_refused) {
     Config c;
@@ -677,7 +697,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--model", { "/m/y.rad" } }, { "--download-dir", { "/d" } },
         { "--model-revision", { "v1.2" } },
         { "--radiance-home", { "/h1:/h2" } }, { "--kernels", { "libref" } },
-        { "--tp", { "2" } }, { "--tp-wire", { "wht6" } }, { "--tp-wire-min-kb", { "64" } },
+        { "--tp", { "2" } }, { "--pp", { "2", "--tp", "4" } }, { "--pp-split", { "25,23", "--pp", "2", "--tp", "4" } }, { "--tp-wire", { "wht6" } }, { "--tp-wire-min-kb", { "64" } },
         { "--shard-trunk", { "on" } }, { "--shard-attn", { "on" } },
         { "--tp-attn-split", { "rows" } }, { "--weight-prefetch", { "off" } },
         { "--p2p", { "off" } }, { "--max-num-batched-tokens", { "512" } },
