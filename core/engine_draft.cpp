@@ -82,8 +82,10 @@ int Engine::step_state_init() {
         const Program& prog = ranks_[0]->program;
         /* By name in each rank's own program: handles index the program that declared them
          * (advance_all), and the draws are staged on every rank. */
-        couple_draws_rank_.assign(ranks_.size(), 0);
-        for (size_t r = 0; r < ranks_.size(); ++r) {
+        /* The sampling ranks only: under --pp the first stage holds no MTP head. */
+        const size_t n_samp = sampling_ranks().size();
+        couple_draws_rank_.assign(n_samp, 0);
+        for (size_t r = 0; r < n_samp; ++r) {
             const Program& pr = ranks_[r]->program;
             for (size_t i = 0; i < pr.buffers.size(); ++i) {
                 const std::string& name = pr.buffers[i].name;
@@ -109,7 +111,7 @@ int Engine::step_state_init() {
                     "plane the coupling reads", (long long)n_slot, (int)RAD_MTP_COUPLE_STATE_WORDS);
             return RAD_E_STATE;
         }
-        for (size_t r = 0; r < ranks_.size(); ++r) {
+        for (size_t r = 0; r < n_samp; ++r) {
             const RadBufDecl& dd = ranks_[r]->program.buffers[couple_draws_rank_[r]].decl;
             if (dd.rank < 1 || dd.shape[0] < n_slot) {
                 RAD_ERR("--draft-coupling: rank %zu 'mtp_couple_draws' has %lld rows, need >= %lld",
@@ -127,9 +129,9 @@ int Engine::step_state_init() {
             (int64_t)drafter_.depth * couple_rows_ * (int64_t)sizeof(RadMtpCoupleState),
             RAD_MEM_HOST_PINNED));
         if (!couple_draw_stage_ || !couple_readback_) return RAD_E_NOMEM;
-        couple_copy_ev_.assign(ranks_.size(), nullptr);
-        couple_copy_armed_.assign(ranks_.size(), 0);
-        for (size_t r = 0; r < ranks_.size(); ++r) {
+        couple_copy_ev_.assign(n_samp, nullptr);
+        couple_copy_armed_.assign(n_samp, 0);
+        for (size_t r = 0; r < n_samp; ++r) {
             RAD_TRY(rad_dev_set(ranks_[r]->device));
             RAD_TRY(rad_event_create_as(&couple_copy_ev_[r], RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
         }
@@ -305,9 +307,60 @@ bool Engine::serial_drafting() const {
 
 /* One advance on every rank against the scheduler's latest build, over its first `rows` rows
  * when given, else all. */
+/* The bytes a declared buffer holds, from its declaration. */
+static int64_t decl_bytes(const Program& p, rad_buf h) {
+    if (!h || (size_t)h >= p.buffers.size()) return 0;
+    const RadBufDecl& d = p.buffers[h].decl;
+    int64_t n = 1;
+    for (uint32_t k = 0; k < d.rank; ++k) n *= d.shape[k];
+    const int64_t b = rad_dtype_bytes(d.dtype, n);
+    return b > 0 ? b : 0;
+}
+
+int Engine::pp_source_ids(int rank, const void* src, int64_t bytes, const int32_t** out) {
+    *out = static_cast<const int32_t*>(src);
+    const int from = pp_source(rank);
+    if (from == rank || !src || bytes <= 0) return RAD_OK;
+    Rank& rk = *ranks_[(size_t)rank];
+    Rank& fr = *ranks_[(size_t)from];
+    if (rk.pp_ids_bytes < bytes) {
+        RAD_TRY(rad_dev_set(rk.device));
+        if (!rk.pp_read) RAD_TRY(rad_event_create(&rk.pp_read));
+        /* Nothing still reads the old copy: freed behind this rank's stream. */
+        RAD_TRY(rad_stream_sync(rk.ctx.stream()));
+        if (rk.pp_ids) rad_dev_free(rk.pp_ids, RAD_MEM_DEVICE);
+        rk.pp_ids = rad_dev_alloc(bytes, RAD_MEM_DEVICE);
+        rk.pp_ids_bytes = rk.pp_ids ? bytes : 0;
+        if (!rk.pp_ids) {
+            RAD_ERR("rank %d: no %lld bytes for its stage's ids: %s", rank, (long long)bytes,
+                    rad_dev_last_error());
+            return RAD_E_NOMEM;
+        }
+    }
+    if (!fr.pp_ev) {
+        RAD_TRY(rad_dev_set(fr.device));
+        RAD_TRY(rad_event_create(&fr.pp_ev));
+    }
+    RAD_TRY(rad_dev_set(ranks_[0]->device));   /* the scheduler thread's card */
+    /* On the writer's stream, so the copy reads the ids through the card that wrote them and
+     * releases them to the peer at system scope; the event then orders this rank behind it. */
+    RAD_TRY(rad_event_wait(fr.ctx.stream(), rk.pp_read));   /* the last advance read it */
+    RAD_TRY(rad_memcpy_async(rk.pp_ids, src, bytes, fr.ctx.stream()));
+    RAD_TRY(rad_event_record(fr.pp_ev, fr.ctx.stream()));
+    RAD_TRY(rad_event_wait(rk.ctx.stream(), fr.pp_ev));
+    *out = static_cast<const int32_t*>(rk.pp_ids);
+    return RAD_OK;
+}
+
 int Engine::advance_all(int mode, int round, bool from_proposal, int rows) {
     for (size_t i = 0; i < ranks_.size(); ++i) {
         Rank& rk = *ranks_[i];
+        /* --pp: a first-stage rank samples and drafts nothing; it advances from its last-stage
+         * source's ids (Engine::pp_source_ids). */
+        Rank& sr = *ranks_[(size_t)pp_source((int)i)];
+        /* The modes that read no ids need no copy (advance_impl.h): a first-stage rank's trunk
+         * step then waits on nothing of the last stage's. */
+        const bool reads = mode != ADV_TRUNK && mode != ADV_BLOCK && mode != ADV_CTXTREE;
         AdvanceArgs a = sched_.advance_args((int)i);
         if (rows >= 0 && rows < a.n_seq) a.n_seq = rows;
         a.mode  = mode;
@@ -321,11 +374,13 @@ int Engine::advance_all(int mode, int round, bool from_proposal, int rows) {
              * source rows exist on its attention ranks only), so rank 0's handle can name another
              * buffer here, and an attention-zero rank would verify garbage proposals at positions
              * of its own while the other ranks verify the head's. */
-            const RadDrafterDecl& dd = rk.program.drafter;
-            a.src = static_cast<const int32_t*>(dd.proposal ? rk.ctx.buf_ptr(dd.proposal)
-                                                            : rk.ctx.buf_ptr(rk.tok_buf));
+            const RadDrafterDecl& dd = sr.program.drafter;
+            const rad_buf from = dd.proposal ? dd.proposal : sr.tok_buf;
+            RAD_TRY(pp_source_ids((int)i, sr.ctx.buf_ptr(from),
+                                  reads ? decl_bytes(sr.program, from) : 0, &a.src));
             a.src_pitch = (dd.proposal && dd.proposal_pitch > 0) ? dd.proposal_pitch : 1;
-            /* A tree drafter's parents, at the proposal's pitch (rad_drafter_tree). */
+            /* A tree drafter's parents, at the proposal's pitch (rad_drafter_tree). Not under
+             * --pp, which refuses a tree drafter. */
             if (tree_ && mode == ADV_BTAKE) {
                 const rad_buf par = rk.program.drafter_parents;
                 a.par = static_cast<const int32_t*>(par ? rk.ctx.buf_ptr(par) : nullptr);
@@ -335,7 +390,8 @@ int Engine::advance_all(int mode, int round, bool from_proposal, int rows) {
                 }
             }
         } else {
-            a.src = static_cast<const int32_t*>(rk.ctx.buf_ptr(rk.tok_buf));
+            RAD_TRY(pp_source_ids((int)i, sr.ctx.buf_ptr(sr.tok_buf),
+                                  reads ? decl_bytes(sr.program, sr.tok_buf) : 0, &a.src));
         }
         if (!a.src || !a.st) {
             RAD_ERR("drafter '%s': rank %zu has no %s to advance from", drafter_.name, i,
@@ -343,6 +399,7 @@ int Engine::advance_all(int mode, int round, bool from_proposal, int rows) {
             return RAD_E_STATE;
         }
         RAD_TRY(step_advance(a, rk.ctx.stream()));
+        if (rk.pp_read) RAD_TRY(rad_event_record(rk.pp_read, rk.ctx.stream()));
     }
     return RAD_OK;
 }
@@ -779,7 +836,7 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
          * (core/sample/accept.h), so sampling a draft would spend the request's RNG stream and
          * lower acceptance. A head with its own proposal buffer samples nothing (a zero-row
          * chain). */
-        for (auto& rk : ranks_) {
+        for (auto& rk : sampling_ranks()) {
             int s = rk->sampler.build_greedy(drafter_.proposal ? 0 : drafted);
             if (s < 0) {
                 RAD_ERR("drafter '%s': build_greedy: %s", drafter_.name, rad_strerror(s));
@@ -997,7 +1054,7 @@ int Engine::bind_couple(uint64_t seq, int i, int done, bool drafted, int32_t car
                  "proposal and the ordinary verify (logged once)",
                  (unsigned long long)seq, n_malformed);
     }
-    for (auto& rk : ranks_) {
+    for (auto& rk : sampling_ranks()) {
         const int st = rk->sampler.set_mtp_couple(seq, couple_bound_, drafted ? n_bound : 0);
         if (st < 0 && st != RAD_E_NOTFOUND) return st;
     }
@@ -1057,7 +1114,7 @@ int Engine::stage_couple_draws(const Row* rows, int n) {
         RAD_ERR("MTP coupled: %s", why.c_str());
         return stg;
     }
-    for (auto& rk : ranks_) {
+    for (auto& rk : sampling_ranks()) {
         const size_t ri = (size_t)rk->index;
         void* dst = rk->ctx.buf_ptr(couple_draws_rank_[ri]);
         if (!dst) return RAD_E_STATE;
@@ -1095,7 +1152,7 @@ int Engine::stage_couple_draws(const Row* rows, int n) {
 /* One drafter pass through the barrier. Neither pass samples (no logits in the context pass; the
  * query pass has its own selector), so the sampler chain is zero rows. */
 int Engine::block_pass(const RadBatch* db, const char* what, int step) {
-    for (auto& rk : ranks_) {
+    for (auto& rk : sampling_ranks()) {
         int s = rk->sampler.build_greedy(0);
         if (s < 0) {
             RAD_ERR("drafter '%s': build_greedy: %s", drafter_.name, rad_strerror(s));

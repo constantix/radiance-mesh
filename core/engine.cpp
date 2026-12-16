@@ -1240,6 +1240,11 @@ Engine::~Engine() {
 
 int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool sizing) {
     Rank& r = *ranks_[(size_t)rank];
+    /* Under a pipeline only the last stage (rank 0's) has logits; the others sample nothing. */
+    if (!samples(rank)) return RAD_OK;
+    /* The sampler's place in its stage's tensor-parallel group. */
+    const int tpw = cfg_.tp_inner();
+    const int tpr = rank % tpw;
     /* A sizing declare uses a throwaway sampler: the chain must be in the Program so the buffer
      * list matches, but the rank's sampler keeps the real declare's handles. */
     Sampler scratch;
@@ -1261,16 +1266,16 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool 
         /* rad_arch.h vocab_per_rank: the even share when tp divides the vocabulary, otherwise
          * ceil(n / tp) rounded up to a 128-row block so a block-scaled head can be cut there; the
          * last rank is short. */
-        const int64_t ceil_per = (sc.n_vocab + cfg_.tp - 1) / cfg_.tp;
-        const int64_t per = (sc.n_vocab % cfg_.tp == 0) ? sc.n_vocab / cfg_.tp
-                                                        : (ceil_per + 127) / 128 * 128;
-        sc.vocab_off = per * rank;
+        const int64_t ceil_per = (sc.n_vocab + tpw - 1) / tpw;
+        const int64_t per = (sc.n_vocab % tpw == 0) ? sc.n_vocab / tpw
+                                                    : (ceil_per + 127) / 128 * 128;
+        sc.vocab_off = per * tpr;
         const int64_t want = std::min<int64_t>(per, sc.n_vocab - sc.vocab_off);
         if (sc.vocab_off >= sc.n_vocab || want != sc.n_vocab_local) {
             RAD_ERR("rank %d declared %lld logits columns of a %lld-token vocabulary at --tp %d; "
                     "the contiguous equal split this sampler assumes wants %lld. The plugin and "
                     "core/engine.cpp disagree about which rows this rank owns.",
-                    rank, (long long)sc.n_vocab_local, (long long)sc.n_vocab, cfg_.tp,
+                    rank, (long long)sc.n_vocab_local, (long long)sc.n_vocab, tpw,
                     (long long)want);
             return RAD_E_INVAL;
         }
@@ -1281,8 +1286,8 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool 
      * buffers in every declare of the program (plan_level compares them), and a step can sample
      * no more rows than the real bound lets it carry tokens. */
     sc.max_tok       = cfg_.max_tok;
-    sc.rank          = rank;
-    sc.world_size    = cfg_.tp;
+    sc.rank          = tpr;
+    sc.world_size    = tpw;
     sc.draft_coupling = cfg_.draft_coupling;
     sc.draft_verify_block = cfg_.draft_verify_block;
     sc.draft_verify_traversal = cfg_.draft_verify_traversal;
@@ -1581,7 +1586,7 @@ void Engine::rank_loop(int index) {
             if (s < 0) {
                 RAD_ERR("rank %d step %d: %s", index, b->step, r.ctx.step_error());
                 step_status_.store(s, std::memory_order_release);
-            } else if (b->n_out > 0 && what != kIssueModel) {
+            } else if (b->n_out > 0 && what != kIssueModel && samples(index)) {
                 /* Wait for the scheduler's sampler staging, which runs while the device executes
                  * the forward pass enqueued above, so the wait is hidden behind device work. */
                 int bst = RAD_OK;
@@ -1931,7 +1936,7 @@ int Engine::step_loop() {
             for (Request* rq : so.reqs) {
                 if (!rq) continue;
                 bool failed = false;
-                for (auto& rk : ranks_) {
+                for (auto& rk : sampling_ranks()) {
                     if (rk->sampler.has_request(rq->id)) continue;
                     std::string err;
                     if (rk->sampler.begin_request(rq->id, rq->sp, &err) < 0) {
@@ -1942,14 +1947,14 @@ int Engine::step_loop() {
                     }
                 }
                 if (failed) {
-                    for (auto& rk : ranks_) rk->sampler.end_request(rq->id);
+                    for (auto& rk : sampling_ranks()) rk->sampler.end_request(rq->id);
                     cancel.push_back(rq->id);
                     continue;
                 }
                 rq->speculation_fixed = ranks_[0]->sampler.speculation_fixed(rq->id);
             }
             if (t_on) phase_mark(PH_BEGIN);
-            for (auto& rk : ranks_) {
+            for (auto& rk : sampling_ranks()) {
                 const int s = rk->sampler.build_step(so.reqs, b->step);
                 if (s < 0) { RAD_ERR("sampler build_step: %s", rad_strerror(s)); return s; }
                 /* A request the sampler could not serve is cancelled; the step goes on. */
@@ -2792,7 +2797,7 @@ int Engine::stage_scored_rows(const StepPlan& plan, const StepOut& so,
         return RAD_OK;
     }
     int64_t failed_rows = 0;
-    for (auto& rk : ranks_) {
+    for (auto& rk : sampling_ranks()) {
         const int64_t width = rk->sampler.config().n_vocab_local;
         /* In floats: n logits rows, or the bf16 hidden and table rows of a scored step. */
         int64_t rows = n;
@@ -3227,7 +3232,7 @@ int Engine::collect_scored_rows() {
         ts.logits.assign(ts.tokens.size(), 0.0f);
         for (size_t j = 0; j < ts.tokens.size(); ++j) {
             const int64_t t = ts.tokens[j];
-            for (auto& rk : ranks_) {
+            for (auto& rk : sampling_ranks()) {
                 const SamplerConfig& sc = rk->sampler.config();
                 if (t < sc.vocab_off || t >= sc.vocab_off + sc.n_vocab_local) continue;
                 ts.logits[j] = rk->score_host[(int64_t)k * sc.n_vocab_local + (t - sc.vocab_off)];
@@ -3347,7 +3352,7 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
             /* Advance the grammar over every emitted token, accepted drafts included, up to the
              * truncated `acc`, so it sees exactly what the client sees. */
             if (e.req)
-                for (auto& rk : ranks_)
+                for (auto& rk : sampling_ranks())
                     for (int32_t j = 0; j <= acc; ++j) {
                         const int as = rk->sampler.accept_token(e.req->id, out[j]);
                         /* A parse that outgrew the grammar's bounds fails the request at its next
@@ -3373,7 +3378,7 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
         /* Advance the grammar on every rank: each builds the mask for its own vocabulary shard from
          * its own automaton. */
         if (e.req)
-            for (auto& rk : ranks_) rk->sampler.accept_token(e.req->id, so.token[i]);
+            for (auto& rk : sampling_ranks()) rk->sampler.accept_token(e.req->id, so.token[i]);
     }
 
     /* Update may_speculate here, because a lazy grammar becomes constraining inside accept_token
@@ -4005,7 +4010,7 @@ void Engine::drain_completed() {
     /* Taken, not read: HTTP cancels append to the list, and nothing else consumes it, so each id
      * is seen exactly once. */
     sched_.take_completed(&done_);
-    for (uint64_t id : done_) for (auto& rk : ranks_) rk->sampler.end_request(id);
+    for (uint64_t id : done_) for (auto& rk : sampling_ranks()) rk->sampler.end_request(id);
 }
 
 /* Zero freshly assigned recurrent slots before the step that reads them. The manager records the
@@ -4132,7 +4137,13 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         const auto& a = ranks_[0]->kv.plans();
         const auto& c = ranks_[i]->kv.plans();
         if (a.size() != c.size()) {
-            RAD_ERR("rank %zu carved %zu KV groups and rank 0 carved %zu", i, c.size(), a.size());
+            auto names = [](const std::vector<KVGroupPlan>& v) {
+                std::string s;
+                for (const KVGroupPlan& p : v) s += (s.empty() ? "" : ", ") + p.name;
+                return s;
+            };
+            RAD_ERR("rank %zu carved %zu KV groups (%s) and rank 0 carved %zu (%s)", i, c.size(),
+                    names(c).c_str(), a.size(), names(a).c_str());
             return RAD_E_STATE;
         }
         for (size_t g = 0; g < a.size(); ++g) {
@@ -4329,7 +4340,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     }
     RAD_TRY(ckpt_stage_open());
 
-    for (auto& r : ranks_) r->sampler.attach_vocab(vocab_view_.get());
+    for (auto& r : sampling_ranks()) r->sampler.attach_vocab(vocab_view_.get());
 
     if (const int xs = xstats_open(); xs < 0) return xs;
 
