@@ -2672,7 +2672,7 @@ int Engine::restore_checkpoints_rank(int lead, Scheduler& sched, std::vector<int
             Rank& rk = *ranks_[ri];
             RAD_TRY(rad_dev_set(rk.device));
             const int s = rk.kv.checkpoint_restore(ckpt_slots->data(), (int)ckpt_slots->size(),
-                                                   e.ckpt_restore, rk.ctx.stream(), ckpt_win, nullptr);
+                                                   e.ckpt_restore, rk.ctx.stream(), ckpt_win);
             if (s < 0) {
                 RAD_ERR("rank %d could not restore sequence %llu from checkpoint slot %d: %s",
                         rk.index, (unsigned long long)e.seq, (int)e.ckpt_restore, rad_strerror(s));
@@ -2712,13 +2712,13 @@ int Engine::save_checkpoints_rank(int lead, Scheduler& sched, std::vector<int32_
             int s = RAD_OK;
             if (!inside) {
                 s = rk.kv.checkpoint_save(ckpt_slots->data(), (int)ckpt_slots->size(),
-                                          e.ckpt_slot, rk.ctx.stream(), ckpt_win, nullptr);
+                                          e.ckpt_slot, rk.ctx.stream(), ckpt_win);
             } else {
                 s = rk.kv.checkpoint_stage_rest(
                     ckpt_slots->data(), (int)ckpt_slots->size(), rk.ctx.stream(),
                     [&](size_t g, int64_t li) { return rk.ctx.ckpt_snapped(g, li); });
                 if (s >= 0)
-                    s = rk.kv.checkpoint_stage_out(e.ckpt_slot, rk.ctx.stream(), nullptr);
+                    s = rk.kv.checkpoint_stage_out(e.ckpt_slot, rk.ctx.stream());
             }
             if (s < 0) {
                 RAD_ERR("rank %d could not snapshot sequence %llu into slot %d: %s",
