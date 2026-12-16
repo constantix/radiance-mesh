@@ -1639,6 +1639,8 @@ void Engine::rank_loop(int index) {
         if (ranks_stopping_.load(std::memory_order_acquire)) break;
 
         const RadBatch* b = step_batch_.load(std::memory_order_acquire);
+        const int only = issue_stage_.load(std::memory_order_acquire);
+        if (only >= 0 && pp_stage(index) != only) b = nullptr;
         if (b) {
             /* This rank's view of the step, pointing at this card's staging. Its upload was issued
              * on this rank's stream, so no cross-rank fence is needed. */
@@ -1767,6 +1769,39 @@ int Engine::prepare_release(const RadBatch* b) {
 
 int Engine::issue_ahead(const RadBatch** out) {
     *out = nullptr;
+    /* A lane the first stage already runs (pp_lane_early): the last stage's half, on the build
+     * the slab holds. Before the checks below: whatever else holds issuing back, a half-issued
+     * step is finished. */
+    if (const RadBatch* eb = pp_early_) {
+        pp_early_ = nullptr;
+        const RadBatch* nb = eb;
+        if (sched_.builds() != pp_early_builds_) {
+            nb = sched_.rebuild_next();
+            if (!nb) {
+                RAD_ERR("step %d, issued ahead: the last stage's build failed", eb->step);
+                return RAD_E_STATE;
+            }
+        }
+        adv_stage_ = cfg_.pp - 1;
+        const int as = advance_all(ADV_TRUNK, 0, false);
+        adv_stage_ = -1;
+        RAD_TRY(as);
+        RAD_TRY(prepare_release(nb));
+        issue_what_.store(kIssueModel, std::memory_order_release);
+        issue_stage_.store(cfg_.pp - 1, std::memory_order_release);
+        step_batch_.store(nb, std::memory_order_release);
+        barrier_->arrive_and_wait();
+        barrier_->arrive_and_wait();
+        issue_stage_.store(-1, std::memory_order_release);
+        const int st = step_status_.load(std::memory_order_acquire);
+        if (st < 0) {
+            RAD_ERR("step %d, issued ahead, failed: %s -- the engine cannot continue", nb->step,
+                    rad_strerror(st));
+            return st;
+        }
+        *out = nb;
+        return RAD_OK;
+    }
     if (!pipelining_) return RAD_OK;
     /* A flex release or a quiet window waits for a step boundary with nothing in flight. */
     if (flex_pending_.load(std::memory_order_acquire) || quiet_pending_.load(std::memory_order_acquire))
@@ -1784,7 +1819,9 @@ int Engine::issue_ahead(const RadBatch** out) {
     const RadBatch* nb = sched_.step_next();
     if (!nb) return RAD_OK;
     /* Its rows' tokens, positions and slots, advanced on the card behind this step's acceptance
-     * and drafts. */
+     * and drafts; on a --pp first stage from the mirror of this step's end (a continuation) or of
+     * the step before (a lane), Engine::pp_mirror_slots. */
+    pp_trunk_mirror_ = sched_.next_lane() ? pp_mi_ ^ 1 : pp_mi_;
     RAD_TRY(advance_all(ADV_TRUNK, 0, false));
     RAD_TRY(prepare_release(nb));
     issue_what_.store(kIssueModel, std::memory_order_release);
@@ -1798,6 +1835,38 @@ int Engine::issue_ahead(const RadBatch** out) {
         return st;
     }
     *out = nb;
+    return RAD_OK;
+}
+
+int Engine::pp_lane_early() {
+    pp_early_ = nullptr;
+    if (!pipelining_ || !pp_early_ok_ || cfg_.pp <= 1) return RAD_OK;
+    if (flex_pending_.load(std::memory_order_acquire) || quiet_pending_.load(std::memory_order_acquire))
+        return RAD_OK;
+    const RadBatch* nb = sched_.step_next_lane();
+    if (!nb) return RAD_OK;
+    /* The lane's slots as the step before this one left them: this step's mirror is taken after
+     * its drafter (pp_mirror_slots), so pp_mi_ still names the step before's. */
+    pp_trunk_mirror_ = pp_mi_;
+    adv_stage_ = 0;
+    const int as = advance_all(ADV_TRUNK, 0, false);
+    adv_stage_ = -1;
+    RAD_TRY(as);
+    RAD_TRY(prepare_release(nb));
+    issue_what_.store(kIssueModel, std::memory_order_release);
+    issue_stage_.store(0, std::memory_order_release);
+    step_batch_.store(nb, std::memory_order_release);
+    barrier_->arrive_and_wait();
+    barrier_->arrive_and_wait();
+    issue_stage_.store(-1, std::memory_order_release);
+    const int st = step_status_.load(std::memory_order_acquire);
+    if (st < 0) {
+        RAD_ERR("step %d, issued ahead to the first stage, failed: %s -- the engine cannot "
+                "continue", nb->step, rad_strerror(st));
+        return st;
+    }
+    pp_early_ = nb;
+    pp_early_builds_ = sched_.builds();
     return RAD_OK;
 }
 
@@ -1846,6 +1915,16 @@ int Engine::step_loop() {
     pipelining_ = !cfg_.kld() && !cfg_.calib() && !embedding_ &&
                   (serial_drafting() || block_drafting() || cfg_.n_spec <= 0);
     early_ids_ = !cfg_.kld() && !embedding_;
+    /* --pp 2: decode lanes (Scheduler::set_lanes) need steps issued ahead. RADIANCE_PP_LANES=0
+     * turns them off, for comparison. */
+    {
+        const char* v = std::getenv("RADIANCE_PP_LANES");
+        const bool lanes = cfg_.pp > 1 && pipelining_ && !(v && *v == '0');
+        sched_.set_lanes(lanes);
+        if (cfg_.pp > 1)
+            RAD_INFO("pp: decode lanes %s", lanes ? "on" : pipelining_ ? "off (RADIANCE_PP_LANES=0)"
+                                                                      : "off (no step is issued ahead)");
+    }
     /* A tree's acceptance moves K and V on the card behind the step issued ahead. The KL mode
      * drafts nothing and an embedding model declares no drafter, so no server reaches this today;
      * it keeps a tree from running unverified should another path turn pipelining off. */
@@ -2222,6 +2301,7 @@ int Engine::step_loop() {
         /* Queue the drafter's passes behind the step before waiting: the card computes acceptance
          * itself and every pass reads it there (sched/advance.h), so one wait covers the whole
          * step. */
+        pp_early_ok_ = !tp_shared;
         st = block_drafting() ? issue_block_drafter(b->step, so)
                               : issue_serial_drafter(b->step, so);
         if (st < 0) return fail_loop(st);
@@ -2247,6 +2327,12 @@ int Engine::step_loop() {
         if (st < 0) return fail_loop(st);
         if (step_tps_ev) {
             st = rad_event_record(step_tps_ev, ranks_[0]->ctx.stream());
+            if (st < 0) return fail_loop(st);
+        }
+        /* --pp: the first stage's copy of the slots this step leaves, which a later step issued
+         * ahead reads (Engine::pp_mirror_slots). Every step, so the mirrors never lag. */
+        if (cfg_.pp > 1) {
+            st = pp_mirror_slots();
             if (st < 0) return fail_loop(st);
         }
         /* Then the next step's forward pass, before this step is read back. Its rows continue from

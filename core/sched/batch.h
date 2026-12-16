@@ -165,6 +165,8 @@ public:
                                int phase = RAD_PHASE_DECODE);
 
     /* The last build's batch for one rank: build()'s result with that rank's slab pointers. */
+    /* Step builds made so far: a build since names the slab's latest contents. */
+    uint64_t builds() const { return n_built_; }
     const RadBatch* batch_for(int rank) const;
     /* Program::plugin_words as declared: the most words one request may carry. Admission checks
      * it -- the build stage refuses an over-cap sequence, and a refused build restages forever,
@@ -392,6 +394,7 @@ private:
     int64_t pay_words_ = 0;   /* payload build_groups wrote, in int32 words */
     void forget_tables();
     int64_t last_n_seq_ = 0;
+    uint64_t n_built_ = 0;     /* step builds so far (builds()) */
     bool    last_tree_  = false;   /* the last build staged spec_parent (advance_args' parent_off) */
 
     int64_t               derived_bytes_ = 0;
