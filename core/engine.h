@@ -1516,6 +1516,10 @@ private:
     /* Whether `rank` runs the sampler (and any drafter): every rank without a pipeline; under
      * --pp the last stage's, which is rank 0's, ranks [0, tp / pp) (RadBuildCtx::pp_size). */
     bool samples(int rank) const { return cfg_.pp <= 1 || rank < cfg_.tp_inner(); }
+    /* Whether a step that was not issued ahead drains the cards to hand the TP step gate back
+     * when nothing contends for it. Not under --pp: the drain would hold the first stage's next
+     * prompt chunk behind the last stage's current one, which is the overlap a pipeline is for. */
+    bool pp_release_ok() const { return cfg_.pp <= 1; }
     /* Under --pp, the last-stage rank a first-stage rank takes its sampled tokens from: the one of
      * equal TP rank. Itself without a pipeline or on the last stage. */
     int  pp_source(int rank) const { return samples(rank) ? rank : rank % cfg_.tp_inner(); }
