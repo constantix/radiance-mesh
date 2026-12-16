@@ -85,10 +85,14 @@ Prompt chunks overlap across stages: stage 0 runs chunk k+1 while stage 1 runs c
 ## Decode lanes
 
 A decode step depends on the token the step before sampled, so a step that continues the open
-step's rows cannot enter stage 0 before stage 1 has finished the open step. With two or more
-decoding sequences the step issued ahead therefore carries a different set: two disjoint
-**lanes** alternate, and stage 0 runs one while stage 1 (with the sampler and the drafter) runs
-the other.
+step's rows cannot enter stage 0 before stage 1 has finished the open step. With enough decoding
+sequences the step issued ahead therefore carries a different set: two disjoint **lanes**
+alternate, and stage 0 runs one while stage 1 (with the sampler and the drafter) runs the other.
+
+Lanes start at two decoding sequences, or at four behind a drafter: two one-sequence lanes run
+the drafter's passes twice as often for the same tokens, which costs more than the overlap gains
+(Qwen4-35B MTP at two streams: 452 tok/s in lanes, 538 without). Below the threshold every
+sequence goes in every step.
 
 - **Which rows** (`Scheduler::lane_pick_locked`). The step issued ahead carries the decoding
   sequences the open step does not. Their last step has committed, so their StepSlots, their
@@ -121,7 +125,8 @@ the other.
   its blocks once the step carrying it has committed (`in_step` covers both steps), as for any
   step issued ahead. Preemption runs only in `step()`, with nothing in flight.
 
-`RADIANCE_PP_LANES=0` turns lanes off (the server logs `pp: decode lanes on|off`).
+`RADIANCE_PP_LANES=N` starts lanes at N decoding sequences instead, and `0` turns them off. The
+server logs which (`pp: decode lanes from N decoding sequence(s)` or `pp: decode lanes off`).
 
 ## Not supported under `--pp`
 
