@@ -1487,9 +1487,9 @@ private:
     /* Under --pp, the last-stage rank a first-stage rank takes its sampled tokens from: the one of
      * equal TP rank. Itself without a pipeline or on the last stage. */
     int  pp_source(int rank) const { return samples(rank) ? rank : rank % cfg_.tp_inner(); }
-    /* `rank`'s ids to advance from at `src` (`bytes` of them), on a first-stage rank a copy of its
-     * source's, ordered behind the source's stream (see Rank::pp_ids). */
-    int  pp_source_ids(int rank, const void* src, int64_t bytes, const int32_t** out);
+    /* A first-stage rank's slot state (sched/advance.h StepSlot) from its last-stage source's,
+     * copied on the source's stream and ordered by cross-card events (Rank::pp_ev, pp_read). */
+    int  pp_copy_slots(int rank);
 };
 
 }  /* namespace rad */
