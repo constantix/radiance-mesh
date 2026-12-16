@@ -29,7 +29,7 @@ The default split is even without a drafter. With the MTP head drafting it gives
 layers more (22,18 of 40, 26,22 of 48): the last stage also runs every draft round, and under
 decode lanes it was the busy stage (see "Decode lanes"). `--pp-split L0,L1` sets the layer counts
 instead; they must add up to the model's layer count, and the n-gram embedding's layer must be
-in stage 0. The startup log names the split and why (`pipeline stage 0 of 2: layers [0, 22) ...`).
+in stage 0.
 
 ## Communicators
 
