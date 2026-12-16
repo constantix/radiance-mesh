@@ -101,13 +101,6 @@ struct Resolved {
     int              comm_world = 0;
     int              comm_sub = -1;
 
-    /* The communicator a collective instance runs over (comm_of): its rank and world inside it,
-     * and which sub-communicator of the engine it is (-1: the engine's whole world). Set by the
-     * builder before init; the issue path hands the same rank and world to every launch. */
-    int              comm_rank = -1;
-    int              comm_world = 0;
-    int              comm_sub = -1;
-
     explicit operator bool() const { return row != nullptr; }
 };
 
@@ -404,12 +397,18 @@ struct LoraAlias {
     int64_t     from_lo = 0, from_hi = 0, to_lo = 0;
 };
 
-/* The communicator an op's collective runs over (RadBuildCtx::pp_size). Without a pipeline, the
- * engine's whole world (sub -1). Under one, every op but the stage handoff runs inside its rank's
- * stage (rank = TP rank, sub = the stage), so the two stages' collectives of one geometry never
- * meet. `p2p_send` and `p2p_recv` run over the link between stage s and stage s + 1 at one TP
- * rank, a communicator of two: the sender is its rank 0, the receiver its rank 1, and
- * sub = 256 + link * 64 + TP rank names the link. `sub` keys the rendezvous. */
+/* The communicator an op's collective runs over (RadBuildCtx::pp_size, ::dp_size). Without a
+ * mesh, the engine's whole world (sub -1). `sub` keys the rendezvous, so two sub-groups'
+ * collectives of one geometry never meet. The two meshes are exclusive.
+ *
+ * Under a pipeline every op but the stage handoff runs inside its rank's stage (rank = TP rank,
+ * sub = the stage). `p2p_send` and `p2p_recv` run over the link between stage s and stage s + 1 at
+ * one TP rank, a communicator of two: the sender is its rank 0, the receiver its rank 1, and
+ * sub = 256 + link * 64 + TP rank names the link.
+ *
+ * Under DP attention the world is a dp x tp mesh: ep_a2a_* ops run across the DP groups between
+ * ranks of equal TP rank (rank = DP group, sub = 128 + TP rank); every other op runs inside its
+ * rank's DP group (rank = TP rank, sub = the group). */
 struct Comm {
     int rank = 0;
     int world = 1;
@@ -417,6 +416,20 @@ struct Comm {
 };
 inline Comm comm_of(const RadBuildCtx& c, const char* op) {
     Comm m{ c.rank, c.world_size, -1 };
+    if (c.dp_attn) {
+        const int tp = rad_build_tp_inner(&c);
+        const int dp = c.world_size / tp;
+        if (op && std::strncmp(op, "ep_a2a_", 7) == 0) {
+            m.rank = c.rank / tp;
+            m.world = dp;
+            m.sub = 128 + c.rank % tp;
+        } else {
+            m.rank = c.rank % tp;
+            m.world = tp;
+            m.sub = c.rank / tp;
+        }
+        return m;
+    }
     const int pp = rad_build_pp_size(&c);
     if (pp <= 1) return m;
     const int tp = rad_build_tp_inner(&c);
@@ -439,33 +452,6 @@ inline Comm comm_of(const RadBuildCtx& c, const char* op) {
 }
 
 /* Everything declare produced. The core owns it; the plugin only ever sees handles into it. */
-/* The communicator an op's collective runs over (RadBuildCtx::dp_size). Without DP attention, the
- * engine's whole world (sub -1). Under it the world is a dp x tp mesh: ep_a2a_* ops run across the
- * DP groups between ranks of equal TP rank (rank = DP group, sub = 128 + TP rank); every other op
- * runs inside its rank's DP group (rank = TP rank, sub = the group). `sub` keys the rendezvous, so
- * two groups' collectives of one geometry never meet. */
-struct Comm {
-    int rank = 0;
-    int world = 1;
-    int sub = -1;
-};
-inline Comm comm_of(const RadBuildCtx& c, const char* op) {
-    Comm m{ c.rank, c.world_size, -1 };
-    if (!c.dp_attn) return m;
-    const int tp = rad_build_tp_inner(&c);
-    const int dp = c.world_size / tp;
-    if (op && std::strncmp(op, "ep_a2a_", 7) == 0) {
-        m.rank = c.rank / tp;
-        m.world = dp;
-        m.sub = 128 + c.rank % tp;
-    } else {
-        m.rank = c.rank % tp;
-        m.world = tp;
-        m.sub = c.rank / tp;
-    }
-    return m;
-}
-
 class Program {
 public:
     std::vector<WeightInfo>  weights;    /* index 0 is a sentinel: handles are 1-based */
