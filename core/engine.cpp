@@ -2581,12 +2581,12 @@ int Engine::save_checkpoints_rank(int lead, Scheduler& sched, std::vector<int32_
 /* Every rank's view of the step's token counts (Ctx::set_dp_step): the world's, which sizes the
  * all-to-all, and, under --tbo, the two microbatches'. A group's ranks split their (identical)
  * rows identically; alternate groups round the odd row up and down so the world halves balance. */
-void Engine::dp_publish_step() {
+void Engine::dp_publish_step(const std::vector<int64_t>* rows) {
     const size_t tpi = (size_t)dp_tp();
     int64_t wt = 0, wa = 0, wb = 0;
     std::vector<int64_t> la(ranks_.size(), 0), lb(ranks_.size(), 0);
     for (size_t ri = 0; ri < ranks_.size(); ri += tpi) {
-        const int64_t lt = ranks_[ri]->dp->b->n_tok;
+        const int64_t lt = rows ? (*rows)[ri] : ranks_[ri]->dp->b->n_tok;
         const size_t g = ri / tpi;
         la[ri] = cfg_.tbo ? ((g & 1) ? (lt / 2) : ((lt + 1) / 2)) : lt;
         lb[ri] = lt - la[ri];
@@ -2608,7 +2608,10 @@ int Engine::issue_serial_drafter_dp(int step) {
         dp.serial_rows_n = 0;
         dp.serial_done = 0;
         if (!dp.active) continue;
-        int rounds = 0;
+        /* serial_begin narrows the head's depth (as issue_serial_drafter seeds it); zero would
+         * refuse every round and leave drafting to prompt lookup. */
+        int rounds = drafter_.depth;
+        if (depth_cfg_.on && rounds > depth_cfg_.max) rounds = depth_cfg_.max;
         dp.serial_rows_n = dp.sched.serial_begin(&rounds, dp.serial_rows.data(),
                                                  (int)dp.serial_rows.size());
         dp.serial_rounds = rounds;
@@ -2616,6 +2619,10 @@ int Engine::issue_serial_drafter_dp(int step) {
     }
     if (max_rounds <= 0) return RAD_OK;
 
+    /* The rows each group's head takes into its feed-forward, which under DP attention is an
+     * all-to-all across the groups: the history pass goes on with its drafting rows alone, a
+     * later round with every row of its batch, an idle group with none. */
+    std::vector<int64_t> head_rows(ranks_.size(), 0);
     for (int rd = 0; rd <= max_rounds; rd += rd == 0 ? 2 : 1) {
         if (rd > 0) {
             bool any_rows = false;
@@ -2654,8 +2661,9 @@ int Engine::issue_serial_drafter_dp(int step) {
                 if (rd > 0) dp.serial_done = rd;
                 else if (drafted > 0) dp.serial_done = 1;
             }
+            head_rows[lead] = !real_db ? 0 : rd == 0 ? (int64_t)db->n_draft_out : db->n_tok;
         }
-        dp_publish_step();
+        dp_publish_step(&head_rows);
 
         issue_what_.store(kIssueAll, std::memory_order_release);
         step_batch_.store(ranks_[0]->dp->b, std::memory_order_release);
