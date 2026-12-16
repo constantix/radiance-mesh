@@ -33339,7 +33339,12 @@ static void ep_a2a_case(const Plugin& pl, const std::vector<int>& devs, int worl
     };
     add({ 1, 0 }); add({ 0, 1 }); add({ 1, 1 }); add({ 4, 0 }); add({ 4, 4 }); add({ 8, 3 });
     add({ 16, 16 }); add({ 32, 0 }); add({ 33, 31 }); add({ 64, 64 }); add({ 200, 300 });
-    const int64_t slot_tok = 640;
+    int64_t slot_tok = 0;   /* the world rows of the largest case: every rank's buffers hold them */
+    for (const EpA2aCase& c : cases) {
+        int64_t mx = 0;
+        for (int64_t t : c.Ts) mx = std::max(mx, t);
+        slot_tok = std::max(slot_tok, mx * world);
+    }
 
     std::barrier<> bar(world);
     std::vector<EpA2aRank> w((size_t)world);
