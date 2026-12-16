@@ -128,6 +128,21 @@ sequence goes in every step.
 `RADIANCE_PP_LANES=N` starts lanes at N decoding sequences instead, and `0` turns them off. The
 server logs which (`pp: decode lanes from N decoding sequence(s)` or `pp: decode lanes off`).
 
+Measured on 4× R9700 (2048 tokens a stream, aggregate tok/s, lanes off → on, TP4 for scale):
+
+| C=32 | lanes off | lanes | TP4 |
+|---|---|---|---|
+| Qwen4-35B, spec 0 | 1534 | 2277 | 1994 |
+| Qwen4-35B, MTP adaptive | 2082 | 2699 | 2302 |
+| QFN, spec 0 | 999 | 1357 | 1331 |
+| QFN, MTP adaptive | 1246 | 1594 | 1465 |
+
+With lanes, both stages run at once 69–71% of the time at eight streams (rocprofv3), against 0%
+without. Behind a drafter the last stage is the busier one (it also runs the draft rounds), so
+decode-heavy MTP serving gains a few percent at 16+ streams from a split shifted toward stage 0
+(`--pp-split 22,18` on Qwen4-35B, `26,22` on QFN). That costs about 7% of 32K prefill, so the
+default stays even.
+
 ## Not supported under `--pp`
 
 Media input (pass `--mm-max-patches 0`), DFlash2 / block drafters, tree drafters, and `--pp`
