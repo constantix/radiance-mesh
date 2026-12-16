@@ -10,7 +10,7 @@ models:
     model: /models/qwen4-35b-a3b-iq6r-long-mtp.rad
     tp: 4
     pp: 2
-    pp-split: 20,20     # optional; the default is an even split
+    pp-split: 22,18     # optional; the default is even, or two layers more on stage 0 behind MTP
 ```
 
 ## Stages and ranks
@@ -22,11 +22,14 @@ lead, owns the output head, the sampler and the drafter as it does without a pip
 
 | stage | ranks | layers (40-layer Qwen4-35B) | also |
 |---|---|---|---|
-| 0 | 2, 3 | 0..19 | token embedding, n-gram embedding (PLE) |
-| 1 | 0, 1 | 20..39 | output head, sampler, MTP head (and its own token embedding) |
+| 0 | 2, 3 | 0..19 (0..21 behind MTP) | token embedding, n-gram embedding (PLE) |
+| 1 | 0, 1 | 20..39 (22..39 behind MTP) | output head, sampler, MTP head (and its own token embedding) |
 
-`--pp-split L0,L1` sets the layer counts; they must add up to the model's layer count, and the
-n-gram embedding's layer must be in stage 0.
+The default split is even without a drafter. With the MTP head drafting it gives stage 0 two
+layers more (22,18 of 40, 26,22 of 48): the last stage also runs every draft round, and under
+decode lanes it was the busy stage (see "Decode lanes"). `--pp-split L0,L1` sets the layer counts
+instead; they must add up to the model's layer count, and the n-gram embedding's layer must be
+in stage 0. The startup log names the split and why (`pipeline stage 0 of 2: layers [0, 22) ...`).
 
 ## Communicators
 
@@ -139,9 +142,10 @@ Measured on 4× R9700 (2048 tokens a stream, aggregate tok/s, lanes off → on, 
 
 With lanes, both stages run at once 69–71% of the time at eight streams (rocprofv3), against 0%
 without. Behind a drafter the last stage is the busier one (it also runs the draft rounds), so
-decode-heavy MTP serving gains a few percent at 16+ streams from a split shifted toward stage 0
-(`--pp-split 22,18` on Qwen4-35B, `26,22` on QFN). That costs about 7% of 32K prefill, so the
-default stays even.
+MTP decode gains a few percent at 16+ streams from a split shifted toward stage 0, which is
+therefore the default behind the MTP head (22,18 on Qwen4-35B, 26,22 on QFN). That costs about
+7% of 32K prefill; a prefill-heavy deployment can pass `--pp-split 20,20` (`24,24`) to keep the
+even split.
 
 ## Not supported under `--pp`
 
