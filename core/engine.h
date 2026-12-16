@@ -975,7 +975,9 @@ private:
     int  advance_rank(int ri, Scheduler& sched, int mode, int round, bool from_proposal,
                       int rows = -1);
     int  issue_serial_drafter_dp(int step);
-    void dp_publish_step();
+    /* Hand every rank its step's DP token counts: each group's rows (`rows[lead]`, by leader
+     * index, or its batch's n_tok without) and the world's, with the TBO microbatch split. */
+    void dp_publish_step(const std::vector<int64_t>* rows = nullptr);
     /* Under --dp-attn: the ranks of one DP group (Config::tp_inner), and a rank's group leader,
      * which holds the group's Rank::DpState. */
     int    dp_tp() const;
