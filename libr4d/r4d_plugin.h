@@ -566,6 +566,10 @@ int  r4d_rad_ar_ln_host_init(const RadParam*, int, int rank, int world, void** o
 int  r4d_rad_ar_hc_wide_host_init(const RadParam*, int, int rank, int world, void** out);
 int  r4d_rad_ar_oneshot_2rank_exact(const RadArgs*, RadStream);
 int  r4d_rad_ar_gather_2rank       (const RadArgs*, RadStream);
+int  r4d_rad_p2p_init(const RadParam*, int, int rank, int world, void** out);
+void r4d_rad_p2p_fini(void*);
+int  r4d_rad_p2p_send(const RadArgs*, RadStream);
+int  r4d_rad_p2p_recv(const RadArgs*, RadStream);
 /* The gather at a wide group's handshake (r4d_ar_gather_Nrank.hip launches it). */
 int  r4d_rad_ar_gather_4rank       (const RadArgs*, RadStream);
 int  r4d_rad_ar_gather_8rank       (const RadArgs*, RadStream);
@@ -1059,6 +1063,8 @@ int r4d_shape_all_reduce           (const RadParam*, int, int operand, RadOpdDes
 int r4d_shape_all_gather           (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ep_a2a_dispatch      (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ep_a2a_combine       (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_p2p_send             (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_p2p_recv             (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_ln_had_quant_i8   (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_rmsnorm_quant_fp8 (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_rmsnorm      (const RadParam*, int, int operand, RadOpdDesc*);

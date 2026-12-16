@@ -26,6 +26,7 @@
 #include <condition_variable>
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <memory>
 #include <vector>
@@ -65,6 +66,11 @@ struct Group {
     EpCombSlot ep_comb[REF_MAX_RANKS];
 };
 
+/* One group per world size (1..REF_MAX_RANKS) so a multi-model fleet process can keep models
+ * with different TP sizes (e.g. TP4 and TP2) resident at once without rejecting host collectives.
+ * A communicator key (`tp_group` at init, which the engine gives a pipeline stage's sub-group its
+ * own value of) names a group of its own, so ranks of two sub-groups never meet. An instance is
+ * its group; a launch without one (a direct caller) takes the world's default. */
 static Group& group(int world) {
     static Group gs[REF_MAX_RANKS + 1];
     return gs[world];
@@ -548,5 +554,82 @@ int ref_ep_a2a_combine(const RadArgs* a, RadStream) {
     }
 
     if (!barrier(g)) return RAD_E_DEVICE;
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ p2p_send / p2p_recv
+ *
+ * A pipeline stage's handoff on the host backend. The two ends are a communicator of two keyed by
+ * `tp_group` (the engine gives each stage link its own): the sender (rank 0) copies its rows into
+ * one of two landing slots and the receiver (rank 1) copies them out, in launch order. Two slots,
+ * as libr4d keeps on the card, so a sender may run one handoff ahead of its receiver; a third
+ * waits for the receiver to free the oldest. Bytes only: the rows arrive bit for bit. */
+namespace {
+struct P2pLink {
+    std::mutex              m;
+    std::condition_variable cv;
+    std::deque<std::vector<char>> full;   /* landed, not yet received, oldest first */
+};
+P2pLink& p2p_link(long long key) {
+    static std::mutex mu;
+    static std::map<long long, std::unique_ptr<P2pLink>> links;
+    std::lock_guard<std::mutex> lk(mu);
+    std::unique_ptr<P2pLink>& p = links[key];
+    if (!p) p = std::make_unique<P2pLink>();
+    return *p;
+}
+int64_t p2p_bytes(const RadArgs* a, const RadTensor* t) {
+    const int64_t M = p_int(a, "M", t->rank > 0 ? t->shape[0] : 0);
+    const int64_t n = p_int(a, "n", t->rank > 1 ? t->shape[1] : 0);
+    const int64_t esz = rad_dtype_bytes(t->dtype, 1);
+    if (M < 0 || n <= 0 || esz <= 0 || M * n > numel(t)) return -1;
+    return M * n * esz;
+}
+}  // namespace
+
+int ref_p2p_init(const RadParam* p, int n_p, int rank, int world_size, void** out) {
+    long long key = 0;
+    for (int i = 0; i < n_p; ++i)
+        if (p[i].key && std::strcmp(p[i].key, "tp_group") == 0 && p[i].kind == RAD_P_INT)
+            key = p[i].ival;
+    if (world_size != 2 || rank < 0 || rank > 1) return RAD_E_INVAL;
+    if (out) *out = &p2p_link(key);
+    return RAD_OK;
+}
+void ref_p2p_fini(void*) {}
+
+int ref_p2p_send(const RadArgs* a, RadStream) {
+    if (!have(a, 1) || !a->instance) return RAD_E_INVAL;
+    const RadTensor* x = &a->t[0];
+    if (!rad_tensor_is_contiguous(x)) return RAD_E_STRIDE;
+    const int64_t bytes = p2p_bytes(a, x);
+    if (bytes < 0) return RAD_E_SHAPE;
+    P2pLink& l = *static_cast<P2pLink*>(a->instance);
+    std::unique_lock<std::mutex> lk(l.m);
+    if (!l.cv.wait_for(lk, std::chrono::milliseconds(g_timeout_ms.load()),
+                       [&] { return l.full.size() < 2; }))
+        return RAD_E_DEVICE;
+    l.full.emplace_back((const char*)x->data, (const char*)x->data + bytes);
+    l.cv.notify_all();
+    return RAD_OK;
+}
+
+int ref_p2p_recv(const RadArgs* a, RadStream) {
+    if (!have(a, 1) || !a->instance) return RAD_E_INVAL;
+    const RadTensor* y = &a->t[0];
+    if (!rad_tensor_is_contiguous(y)) return RAD_E_STRIDE;
+    const int64_t bytes = p2p_bytes(a, y);
+    if (bytes < 0) return RAD_E_SHAPE;
+    P2pLink& l = *static_cast<P2pLink*>(a->instance);
+    std::unique_lock<std::mutex> lk(l.m);
+    if (!l.cv.wait_for(lk, std::chrono::milliseconds(g_timeout_ms.load()),
+                       [&] { return !l.full.empty(); }))
+        return RAD_E_DEVICE;
+    std::vector<char> v = std::move(l.full.front());
+    l.full.pop_front();
+    l.cv.notify_all();
+    lk.unlock();
+    if ((int64_t)v.size() != bytes) return RAD_E_SHAPE;   /* the two ends disagree on the rows */
+    std::memcpy(y->data, v.data(), (size_t)bytes);
     return RAD_OK;
 }

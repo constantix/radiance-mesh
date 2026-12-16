@@ -412,6 +412,10 @@ REF_OP_DECL(ref_ep_a2a_dispatch);
 REF_OP_DECL(ref_ep_a2a_combine);
 int64_t ref_all_reduce_scratch(const RadArgs*);
 int     ref_collective_init(const RadParam*, int, int, int, void**);
+int     ref_p2p_init(const RadParam*, int, int, int, void**);
+void    ref_p2p_fini(void*);
+REF_OP_DECL(ref_p2p_send);
+REF_OP_DECL(ref_p2p_recv);
 void    ref_collective_fini(void*);
 
 /* ---- sampling */
