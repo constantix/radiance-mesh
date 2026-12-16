@@ -333,16 +333,15 @@ TEST(the_trunk_shard_trade_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadBuildCtx, dp_attn), (size_t)240);
     CHECK_EQ(offsetof(RadBuildCtx, tbo), (size_t)244);
     CHECK_EQ(offsetof(RadBuildCtx, dp_size), (size_t)248);
-    CHECK_EQ(sizeof(RadBuildCtx), (size_t)256);
     CHECK_EQ(offsetof(RadDeviceProps, mem_bw_bytes_per_s), (size_t)216);
 }
 
-/* The pipeline fields (--pp, --pp-split) sit past the old 240-byte end. */
-TEST(the_pipeline_fields_are_appended_past_the_old_end) {
-    CHECK_EQ(offsetof(RadBuildCtx, pp_size), (size_t)240);
-    CHECK_EQ(offsetof(RadBuildCtx, pp_split0), (size_t)244);
-    CHECK_EQ(offsetof(RadBuildCtx, pp_split1), (size_t)248);
-    CHECK_EQ(sizeof(RadBuildCtx), (size_t)256);
+/* The pipeline fields (--pp, --pp-split) sit past the DP attention fields (dp_attn, tbo, dp_size). */
+TEST(the_pipeline_fields_are_appended_past_the_dp_fields) {
+    CHECK_EQ(offsetof(RadBuildCtx, pp_size), (size_t)252);
+    CHECK_EQ(offsetof(RadBuildCtx, pp_split0), (size_t)256);
+    CHECK_EQ(offsetof(RadBuildCtx, pp_split1), (size_t)260);
+    CHECK_EQ(sizeof(RadBuildCtx), (size_t)264);
     /* Rank 0 is in the last stage; stage 0 runs the embedding. */
     RadBuildCtx c;
     memset(&c, 0, sizeof(c));

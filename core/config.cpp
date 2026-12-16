@@ -2196,6 +2196,13 @@ int config_parse(int argc, char** argv, Config* c) {
         RAD_ERR("--pp-split needs --pp 2");
         return RAD_E_INVAL;
     }
+    /* Two meshes cut the --tp ranks differently (stages of layers, groups of sequences), so a
+     * deployment takes one. */
+    if (c->pp > 1 && c->dp_attn) {
+        RAD_ERR("--pp %d and --dp-attn/--dp-size are exclusive: a pipeline cuts the --tp ranks into "
+                "stages of layers, DP attention into groups of sequences", c->pp);
+        return RAD_E_INVAL;
+    }
     /* --host-pool-mib is what the model pins for its weights in all; Config::host_pool_mib is a
      * rank's share of it, whichever of the two options came first. */
     if (ctx.pool_all) c->host_pool_mib /= std::max(c->tp, 1);
