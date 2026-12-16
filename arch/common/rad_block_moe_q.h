@@ -2035,12 +2035,15 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     };
     /* When the engine is deterministic, ask the IQR kernel for the one-token accumulation at
      * every decode length (moe_iqr_launch's dot_wide). Absent, the fast forms stay, and a schema
-     * dump (which is not an engine) declares the op it always has. */
+     * dump (which is not an engine) declares the op it always has. An `optional` probe returns
+     * RAD_NULL_HANDLE, leaving no miss, when no device kernel takes the encoding or backend. */
     auto decl_q = [&](const char* op, const RadParam* p, int n,
-                      const std::vector<rad_weight>& tab) {
+                      const std::vector<rad_weight>& tab, bool optional = false) {
         std::vector<RadParam> ps(p, p + n);
         if (rad_deterministic_on()) ps.push_back(RAD_INT("dot_wide", 1));
-        return rad_decl_op(b, op, ps.data(), (int)ps.size(), tab.data(), (int)tab.size());
+        return optional
+            ? rad_decl_op_optional(b, op, ps.data(), (int)ps.size(), tab.data(), (int)tab.size())
+            : rad_decl_op(b, op, ps.data(), (int)ps.size(), tab.data(), (int)tab.size());
     };
     /* One GEMM a projection a cohort, over that cohort's window of the routing counts: `n_expert` is
      * the window's length and the issue passes its slice of `w.eoff` (as the protected experts' pair
@@ -2154,7 +2157,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                     RAD_STR("a_order", "token"), RAD_STR("dtype", dtype),
                                     RAD_INT("N_odd", gu * wq[1]), RAD_INT("K_odd", g.n_embd),
                                     RAD_INT("parts", gu), RAD_INT("a_group", gin_g) };
-            rad_op hg = decl_q("moe_gemm_q_gated", pg, (int)(sizeof pg / sizeof *pg), tab);
+            rad_op hg = decl_q("moe_gemm_q_gated", pg, (int)(sizeof pg / sizeof *pg), tab, true);
             if (hg) op_gu_gated = rw(b, hg, {gin_q, gin_s, w.sorted, w.eoff},
                                      {down_eff.cq(), down_eff.cs()});
         }
