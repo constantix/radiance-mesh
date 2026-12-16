@@ -1762,11 +1762,6 @@ int Engine::declare() {
                         cfg_.tp);
                 return RAD_E_INVAL;
             }
-            if (!cfg_.checkpoint_dir.empty()) {
-                RAD_ERR("--dp-attn does not support --checkpoint-dir yet; omit --checkpoint-dir "
-                        "to keep checkpoints in host RAM");
-                return RAD_E_INVAL;
-            }
             trunk_shard_ = 0;
             attn_shard_ = 0;
             decide("--dp-attn", "on",
