@@ -2133,8 +2133,12 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     /* Fused routed gate_up + SiLU + FWHT-128 + int8 quantisation (moe_gemm_q_gated) when a single
      * two-class i8a8h cohort has no bias, no clamps, no protected experts, and 128-aligned width.
      * Eliminates the intermediate bf16 plane write/read and the gated_had_quant_i8g launch; unfused
-     * op_gu + gq_exp stay declared for fallback (CPU tail, ckpt_cut split, or non-supporting lib). */
-    if (cohorts.size() == 1 && cohorts[0].len >= 2 && ncls == 2 && !c.cyclic6 && prot.empty() && gu == 2 &&
+     * op_gu + gq_exp stay declared for fallback (CPU tail, ckpt_cut split, or non-supporting lib).
+     * The kernel reads plain rotated int8 only (fmt 10: codes + a bf16 scale a group): the IQR
+     * trellis form (fmt 11) also says "i8a8h" but no layout hook of the fused op reads it, and
+     * rad_op_declared() only knows that a library registers the op, so the encoding is tested here. */
+    if (cohorts.size() == 1 && cohorts[0].len >= 2 && cohorts[0].s[0].f == 10 && ncls == 2 &&
+        !c.cyclic6 && prot.empty() && gu == 2 &&
         !src.experts_gate_up_bias && !down_codebook_fp8 && a8 && rot && dn_g == RAD_SCALE_GROUP &&
         (wq[0] % RAD_SCALE_GROUP) == 0 && (wq[1] % RAD_SCALE_GROUP) == 0 &&
         !std::strcmp(gact, "silu") && c.swiglu_limit == 0.0 && c.swiglu_step == 0 &&
