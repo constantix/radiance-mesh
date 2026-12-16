@@ -1554,6 +1554,14 @@ private:
      * behind the drafter, building it again if the drafter's builds replaced the slab.
      * `pp_early_ok_` is the step loop's leave to issue ahead (no other engine shares the cards). */
     int  pp_lane_early();
+    /* --pp lanes with three steps in flight (RADIANCE_PP_DEPTH, Scheduler::step_next2; 2 when
+     * lanes are off): issue_ahead_pp3, and the step issued ahead whose last-stage half waits for
+     * the next step's end (its build count, to tell whether the slab still holds it). */
+    int  pp_depth_ = 2;
+    int  issue_ahead_pp3(const RadBatch** out);
+    int  pp_release(const RadBatch* nb, int stage, int mirror);
+    const RadBatch* pp_pend_ = nullptr;
+    uint64_t        pp_pend_builds_ = 0;
     const RadBatch* pp_early_ = nullptr;
     uint64_t        pp_early_builds_ = 0;
     bool            pp_early_ok_ = false;

@@ -1767,8 +1767,97 @@ int Engine::prepare_release(const RadBatch* b) {
     return ckpt_stage_arm(b);
 }
 
+/* --pp: one stage's half of a step issued ahead: its trunk advance on that stage's ranks (the
+ * first stage's reading mirror `mirror`), then the release to them alone. `nb` must be the
+ * scheduler's latest build: the advance and the ranks read it. */
+int Engine::pp_release(const RadBatch* nb, int stage, int mirror) {
+    pp_trunk_mirror_ = mirror;
+    adv_stage_ = stage;
+    const int as = advance_all(ADV_TRUNK, 0, false);
+    adv_stage_ = -1;
+    RAD_TRY(as);
+    RAD_TRY(prepare_release(nb));
+    issue_what_.store(kIssueModel, std::memory_order_release);
+    issue_stage_.store(stage, std::memory_order_release);
+    step_batch_.store(nb, std::memory_order_release);
+    barrier_->arrive_and_wait();
+    barrier_->arrive_and_wait();
+    issue_stage_.store(-1, std::memory_order_release);
+    const int st = step_status_.load(std::memory_order_acquire);
+    if (st < 0) {
+        RAD_ERR("step %d, issued ahead to stage %d, failed: %s -- the engine cannot continue",
+                nb->step, stage, rad_strerror(st));
+        return st;
+    }
+    return RAD_OK;
+}
+
+/* --pp depth 3 (Scheduler::step_next2). Every step issued ahead goes to the first stage when it
+ * is built and to the last stage once that stage's stream has the open step's sampler, acceptance
+ * and draft rounds ahead of it: queued earlier, the last stage would run it before them.
+ *
+ * At the open step N's end (behind its drafter and the mirror of its slots):
+ *   1. N + 1, the other lane, already runs on the first stage (issued at N - 1, `pp_pend_`), or
+ *      went there early this step (pp_lane_early), or is built now (step_next) and goes there.
+ *   2. N + 2 continues N's lane: built now, its first-stage trunk reads the mirror of N's end, so
+ *      the first stage waits on the card for the last stage's N, not for the host's commit. Its
+ *      last-stage half waits for step N + 1 (`pp_pend_`).
+ *   3. N + 1 to the last stage, built again when step 2 replaced the slab (every build uploads to
+ *      every rank in order), which leaves the slab holding N + 1 for its sampler and acceptance.
+ *
+ * Only the last stage's half is issued while another engine contends for the cards or a flex or
+ * quiet window waits, so the steps in flight drain. */
+int Engine::issue_ahead_pp3(const RadBatch** out) {
+    const bool may_build = pipelining_ && pp_early_ok_ &&
+                           !flex_pending_.load(std::memory_order_acquire) &&
+                           !quiet_pending_.load(std::memory_order_acquire);
+    if (may_build) {
+        for (int i = 0; i < serial_rows_ && serial_done_ > 0; ++i)
+            sched_.expect_draft(serial_row_[(size_t)i].seq, depth_row_nodes(i));
+    }
+    const RadBatch* s1 = nullptr;
+    uint64_t s1_builds = 0;
+    if (pp_pend_) {
+        s1 = pp_pend_;
+        s1_builds = pp_pend_builds_;
+        pp_pend_ = nullptr;
+    } else if (pp_early_) {
+        s1 = pp_early_;
+        s1_builds = pp_early_builds_;
+        pp_early_ = nullptr;
+    } else if (may_build) {
+        if (const RadBatch* nb = sched_.step_next()) {
+            /* A lane reads the mirror of the step before (its rows are not N's); a continuation
+             * the one of N's end. */
+            RAD_TRY(pp_release(nb, 0, sched_.next_lane() ? pp_mi_ ^ 1 : pp_mi_));
+            s1 = nb;
+            s1_builds = sched_.builds();
+        }
+    }
+    if (s1 && may_build) {
+        if (const RadBatch* nb = sched_.step_next2()) {
+            RAD_TRY(pp_release(nb, 0, pp_mi_));
+            pp_pend_ = nb;
+            pp_pend_builds_ = sched_.builds();
+        }
+    }
+    if (!s1) return RAD_OK;
+    const RadBatch* nb = s1;
+    if (sched_.builds() != s1_builds) {
+        nb = sched_.rebuild_next();
+        if (!nb) {
+            RAD_ERR("step %d, issued ahead: the last stage's build failed", s1->step);
+            return RAD_E_STATE;
+        }
+    }
+    RAD_TRY(pp_release(nb, cfg_.pp - 1, pp_trunk_mirror_));
+    *out = nb;
+    return RAD_OK;
+}
+
 int Engine::issue_ahead(const RadBatch** out) {
     *out = nullptr;
+    if (pp_depth_ >= 3) return issue_ahead_pp3(out);
     /* A lane the first stage already runs (pp_lane_early): the last stage's half, on the build
      * the slab holds. Before the checks below: whatever else holds issuing back, a half-issued
      * step is finished. */
@@ -1925,8 +2014,16 @@ int Engine::step_loop() {
         if (v && *v) min_seqs = (int)std::strtol(v, nullptr, 10);
         if (!pipelining_) min_seqs = 0;
         sched_.set_lanes(min_seqs);
+        /* Depth 3 (Scheduler::step_next2): the open lane's next step is issued before its commit,
+         * so the first stage runs from one lane into the next without the host. RADIANCE_PP_DEPTH=2
+         * issues only the other lane ahead, as before. */
+        const char* dv = std::getenv("RADIANCE_PP_DEPTH");
+        pp_depth_ = (dv && *dv) ? ((int)std::strtol(dv, nullptr, 10) >= 3 ? 3 : 2) : 3;
+        if (min_seqs <= 0) pp_depth_ = 2;
+        sched_.set_pp_depth(pp_depth_);
         if (min_seqs > 0)
-            RAD_INFO("pp: decode lanes from %d decoding sequence(s)", std::max(min_seqs, 2));
+            RAD_INFO("pp: decode lanes from %d decoding sequence(s), %d steps in flight",
+                     std::max(min_seqs, 2), pp_depth_);
         else
             RAD_INFO("pp: decode lanes off (%s)", pipelining_ ? "RADIANCE_PP_LANES=0"
                                                               : "no step is issued ahead");
@@ -2346,7 +2443,7 @@ int Engine::step_loop() {
          * commit. The card runs straight on while the host waits, commits and stages.
          * Skipped while another TP>=2 engine shares our cards so the GPUs drain before releasing
          * tp_lock. */
-        if (!tp_shared) {
+        if (!tp_shared || pp_pend_) {
             st = issue_ahead(&ahead);
             if (st < 0) return fail_loop(st);
         }
