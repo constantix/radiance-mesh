@@ -150,4 +150,5 @@ even split.
 ## Not supported under `--pp`
 
 Media input (pass `--mm-max-patches 0`), DFlash2 / block drafters, tree drafters, and `--pp`
-other than 2 (qwen4exp only).
+other than 2 (qwen4exp only). `--pp` and DP attention (`--dp-attn`, `--dp-size`) are
+exclusive meshes: the config refuses the pair.
