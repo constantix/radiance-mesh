@@ -10575,7 +10575,7 @@ static std::vector<uint64_t> lane_ids(Fixture& f, int n, int max_tokens = 64) {
 TEST(lanes_alternate_two_disjoint_halves) {
     Fixture f(/*blocks=*/200, /*states=*/64);
     CHECK_OK(f.start());
-    f.sch.set_lanes(true);
+    f.sch.set_lanes(2);
     const std::vector<uint64_t> ids = lane_ids(f, 4);
     f.step_commit();                                   /* the prompts, each sampling a token */
     REQUIRE(f.sch.step() != nullptr);                  /* all four decode */
@@ -10612,7 +10612,7 @@ TEST(lanes_alternate_two_disjoint_halves) {
 TEST(lanes_continue_a_lone_sequence) {
     Fixture f(/*blocks=*/200, /*states=*/64);
     CHECK_OK(f.start());
-    f.sch.set_lanes(true);
+    f.sch.set_lanes(2);
     lane_ids(f, 1);
     f.step_commit();
     REQUIRE(f.sch.step() != nullptr);
@@ -10631,7 +10631,7 @@ TEST(lanes_continue_a_lone_sequence) {
 TEST(lanes_rebalance_after_a_finish_and_an_arrival) {
     Fixture f(/*blocks=*/400, /*states=*/64);
     CHECK_OK(f.start());
-    f.sch.set_lanes(true);
+    f.sch.set_lanes(2);
     std::vector<uint64_t> ids = lane_ids(f, 5, /*max_tokens=*/64);
     f.sch.find(ids[0])->max_tokens = 4;                /* finishes early */
     f.step_commit();
@@ -10685,7 +10685,7 @@ TEST(lanes_rebalance_after_a_finish_and_an_arrival) {
 TEST(lanes_wait_for_a_prompt_mid_chunk) {
     Fixture f(/*blocks=*/400, /*states=*/64, /*max_tok=*/128);
     CHECK_OK(f.start());
-    f.sch.set_lanes(true);
+    f.sch.set_lanes(2);
     lane_ids(f, 2);
     f.step_commit();
     auto r = f.request(600, 16);                       /* several chunks at 128 tokens a step */
@@ -10696,13 +10696,57 @@ TEST(lanes_wait_for_a_prompt_mid_chunk) {
     f.commit_plain();
 }
 
+/* Below the threshold (set_lanes' minimum) every sequence goes in every step; lanes still apart
+ * when a finish drops the count below it merge in a step built after the commit. */
+TEST(lanes_start_at_their_threshold_and_merge_below_it) {
+    Fixture f(/*blocks=*/200, /*states=*/64);
+    CHECK_OK(f.start());
+    f.sch.set_lanes(4);
+    std::vector<uint64_t> ids = lane_ids(f, 3);
+    f.step_commit();
+    REQUIRE(f.sch.step() != nullptr);
+    REQUIRE(f.sch.step_next() != nullptr);
+    CHECK(!f.sch.next_lane());
+    f.commit_plain();
+    f.sch.promote_next();
+    CHECK_EQ(plan_seqs(f.sch).size(), (size_t)3);      /* three: below four, no lanes */
+    f.commit_plain();
+    /* A fourth: lanes. */
+    auto r = f.request(40, /*max_tokens=*/5);
+    r->speculation_fixed = true;
+    ids.push_back(f.add(std::move(r)));
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    REQUIRE(f.sch.step() != nullptr);
+    REQUIRE(f.sch.step_next() != nullptr);
+    f.commit_plain();
+    f.sch.promote_next();
+    REQUIRE(f.sch.step_next() != nullptr);
+    CHECK(f.sch.next_lane());
+    /* The fourth finishes; whichever lane it was in, the next step ahead that would leave a
+     * sequence outside is refused, and the step after the commit carries all three. */
+    bool merged = false;
+    for (int k = 0; k < 8 && !merged; ++k) {
+        f.commit_plain();
+        f.sch.promote_next();
+        if (!f.sch.step_next()) {
+            f.commit_plain();
+            REQUIRE(f.sch.step() != nullptr);
+            CHECK_EQ(plan_seqs(f.sch).size(), (size_t)3);
+            merged = true;
+        }
+    }
+    CHECK(merged);
+    CHECK_EQ((int)f.sch.find(ids[3])->state, (int)ReqState::Finished);
+}
+
 /* A cancel under two steps in flight: a sequence the step ahead (the other lane) carries keeps its
  * blocks until that step commits; one only the open step carries returns them at its commit,
  * since the step ahead does not write them. */
 TEST(lanes_keep_a_cancelled_sequence_until_the_step_carrying_it_commits) {
     Fixture f(/*blocks=*/200, /*states=*/64);
     CHECK_OK(f.start());
-    f.sch.set_lanes(true);
+    f.sch.set_lanes(2);
     const std::vector<uint64_t> ids = lane_ids(f, 4);
     f.step_commit();
     REQUIRE(f.sch.step() != nullptr);
@@ -10734,7 +10778,7 @@ TEST(lanes_keep_a_cancelled_sequence_until_the_step_carrying_it_commits) {
 TEST(lanes_verify_the_published_proposal) {
     Fixture f(/*blocks=*/200, /*states=*/64);
     f.start_spec(4);
-    f.sch.set_lanes(true);
+    f.sch.set_lanes(2);
     const std::vector<uint64_t> ids = lane_ids(f, 2);
     f.step_commit();
     REQUIRE(f.sch.step() != nullptr);                  /* both decode */

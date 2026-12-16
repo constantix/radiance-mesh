@@ -1915,15 +1915,21 @@ int Engine::step_loop() {
     pipelining_ = !cfg_.kld() && !cfg_.calib() && !embedding_ &&
                   (serial_drafting() || block_drafting() || cfg_.n_spec <= 0);
     early_ids_ = !cfg_.kld() && !embedding_;
-    /* --pp 2: decode lanes (Scheduler::set_lanes) need steps issued ahead. RADIANCE_PP_LANES=0
-     * turns them off, for comparison. */
-    {
+    /* --pp 2: decode lanes (Scheduler::set_lanes) need steps issued ahead. They start at two
+     * decoding sequences, or four behind a drafter, whose passes two one-sequence lanes would
+     * run twice as often (Scheduler::lane_pick_locked). RADIANCE_PP_LANES=N starts them at N
+     * sequences instead, 0 turns them off. */
+    if (cfg_.pp > 1) {
         const char* v = std::getenv("RADIANCE_PP_LANES");
-        const bool lanes = cfg_.pp > 1 && pipelining_ && !(v && *v == '0');
-        sched_.set_lanes(lanes);
-        if (cfg_.pp > 1)
-            RAD_INFO("pp: decode lanes %s", lanes ? "on" : pipelining_ ? "off (RADIANCE_PP_LANES=0)"
-                                                                      : "off (no step is issued ahead)");
+        int min_seqs = (serial_drafting() || block_drafting()) ? 4 : 2;
+        if (v && *v) min_seqs = (int)std::strtol(v, nullptr, 10);
+        if (!pipelining_) min_seqs = 0;
+        sched_.set_lanes(min_seqs);
+        if (min_seqs > 0)
+            RAD_INFO("pp: decode lanes from %d decoding sequence(s)", std::max(min_seqs, 2));
+        else
+            RAD_INFO("pp: decode lanes off (%s)", pipelining_ ? "RADIANCE_PP_LANES=0"
+                                                              : "no step is issued ahead");
     }
     /* A tree's acceptance moves K and V on the card behind the step issued ahead. The KL mode
      * drafts nothing and an embedding model declares no drafter, so no server reaches this today;
