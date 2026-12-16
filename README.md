@@ -1,3 +1,122 @@
+# radiance-mesh
+
+Multi-GPU parallelism work for the [Radiance](https://codeberg.org/StillDeadcode/radiance) inference engine, by
+Constantin ([`constantix`](https://github.com/constantix)): **pipeline parallelism (PP × TP)** and
+**data-parallel attention × tensor/expert-parallel MoE (DP × TP/EP)** for the `qwen4exp` architecture
+(Qwen4-35B-A3B, Qwen3.8-Flash-Next), measured on 4× AMD Radeon AI PRO R9700 (`gfx1201`).
+
+> **Credit and attribution.** This repository is a standalone copy of upstream
+> [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) (Apache-2.0, see [`LICENSE`](LICENSE) and
+> [`NOTICE`](NOTICE)) at release **2.10.0**, with its full git history, plus the commits listed below. The engine,
+> kernels, architectures and everything not named here are the work of StillDeadcode and the upstream contributors;
+> every upstream commit keeps its original author. This is **not** a GitHub fork and nothing here has been merged
+> upstream (yet): `main` is upstream 2.10.0 + the two mesh features. Use upstream for anything you want supported.
+
+| branch | contents |
+|---|---|
+| `main` | upstream 2.10.0 + PP × TP + DP × TP/EP, integrated (the two meshes are exclusive: `--pp` with `--dp-attn`/`--dp-size` is refused) |
+| `feat/pp2-tp2` | upstream 2.10.0 + PP × TP only |
+| `feat/dp-ep-mesh` | upstream 2.10.0 + DP × TP/EP only |
+
+`main` builds for `gfx1201` and passes `ctest -L fast` (including `abi_layout_test`, `config_test`, `sched_test`,
+`ep_a2a_test`, `ref_test`, `arch_test`, `avx_check`).
+
+## 2-stage pipeline × TP2 (`--tp 4 --pp 2`)
+
+The four cards split into two pipeline stages of two tensor-parallel ranks each. Stage 1 (ranks 0–1) holds the
+output head, the sampler and the MTP draft head, so rank 0 stays the engine's lead; stage 0 (ranks 2–3) holds the
+embedding and the first layers. The stages hand their residual stream over `p2p_send` / `p2p_recv` (push kernels in
+`libr4d`, a host twin in `libref`; each stage and each handoff link is its own sub-communicator).
+
+- **K = 2 ping-pong decode lanes** keep both stages busy during decode: with lanes on, `rocprofv3` shows both
+  stages busy together 69–71 % of the time at C = 8, against 0 % with lanes off. Lanes start at 2 decoding
+  sequences, or 4 behind a drafter; `RADIANCE_PP_LANES=N` sets the threshold and `0` turns lanes off.
+- **Stage-1 MTP**: the MTP head runs on the last stage. Behind an MTP drafter the default split gives stage 0 two
+  layers more (**22,18** on Qwen4-35B, **26,22** on Qwen3.8-Flash-Next); `--pp-split L0,L1` overrides it.
+- **Handoff** (`r4d_selftest --case p2p_send_push`, idle cards, `[T, 16384]` bf16, push-checked and bit-exact):
+  one-way **9.7 µs at T = 1**, **56.85 GB/s** aggregate over the two links at 64 MiB.
+
+Measured on 4× R9700 behind a PEX88096 switch (peer to peer, 210 W caps), bf16 KV, `--tp-wire exact`, with the
+even 20,20 / 24,24 split (aggregate decode tok/s over C concurrent streams; TTFT of 32K-token prompts):
+
+| | TP4 | PP2 × TP2 |
+|---|---|---|
+| Qwen4-35B, C = 32 decode, spec 0 | 1994 | **2277** (+14 %) |
+| Qwen4-35B, C = 32 decode, MTP | 2302 | **2699** (+17 %) |
+| Qwen4-35B, C = 16 decode, MTP | 1841 | **2094** (+14 %) |
+| Flash-Next, C = 32 decode, spec 0 | 1331 | **1357** (+2 %) |
+| Flash-Next, C = 32 decode, MTP | 1465 | **1594** (+9 %) |
+| Flash-Next, C = 16 decode, MTP | 1055 | **1190** (+13 %) |
+| 32K prefill, C = 1, Qwen4-35B | 3.32 s | **1.63 s** (2.0×) |
+| 32K prefill, C = 1, Flash-Next | 5.07 s | **2.71 s** (1.9×) |
+| full-length (262144-token) bf16 KV sessions, `--max-num-seqs 64` | 8.4 (2.20 M tokens) | **16.9** (4.43 M tokens, 2×) |
+
+- With the MTP default split (22,18 / 26,22) decode at C = 16–32 is **+14–25 %** over TP4 (Qwen4-35B +17 % / +25 %,
+  Flash-Next +17 % / +11 %, from the first lanes build); that split costs 32K prefill about 7 %.
+- At C = 8 PP2 × TP2 is level with TP4 on Flash-Next and 7–8 % behind on Qwen4-35B. C = 1 decode equals TP2's
+  (312 tok/s Qwen4 MTP) and is below TP4's (484): a single stream gets no pipeline overlap.
+- **0-ULP greedy parity** with TP2 at C = 1; draft acceptance matches TP2 and TP4.
+- **0 errors** in the C = 64 cancel-stress runs (20 % of requests cancelled mid-stream; mixed 1K–32K prompts and a
+  decode-heavy run, 512 requests in all across C = 32 and C = 64).
+
+Under `--pp` the server refuses media (`--mm-max-patches 0`), DFlash2 and tree drafters; see
+[`docs/PP.md`](docs/PP.md) for the design (stages, communicators, the handoff, the engine changes, decode lanes) and
+the full list of limits.
+
+```sh
+# Qwen4-35B-A3B IQ6R + native MTP on four cards: two pipeline stages of TP2, 32 sequences, bf16 KV
+radiance --model qwen4-35b-a3b-iq6r-long-mtp.rad --tp 4 --pp 2 --tp-wire exact \
+         --kv-cache-dtype bf16 --mm-max-patches 0 --max-num-seqs 32 --max-model-len 295000 \
+         --num-speculative-tokens 4 --draft-window fixed --draft-depth adaptive --draft-depth-load on \
+         --draft-coupling on          # add --pp-split 22,18 to state the split; this is the MTP default
+```
+
+## DP attention × TP/EP mesh (`--dp-attn`, `--dp-size`, `--tbo`)
+
+`--dp-size N` cuts the `--tp` world into N data-parallel attention groups (`--dp-attn` alone is one rank per
+group). Attention, the delta net, shared experts and the vocabulary run tensor-parallel *inside* a group on that
+group's own sequences, one scheduler per group; the routed experts are expert-parallel *across* the groups
+(`--tp 4 --dp-size 2` is DP2 × TP2 with EP2) over a push-checked all-to-all, `ep_a2a_dispatch` / `ep_a2a_combine`
+(`libr4d` kernels, a host twin in `libref` and `libavx`). `--tbo` hides the all-to-all behind MoE compute with two
+micro-batches. The MTP head's MoE takes the all-to-all too, and under DP the serial drafter seeds and publishes its
+own depth per group.
+
+- **All-to-all**: dispatch + combine of one block (the one-block path at M ≤ 128, 3–4× faster than the first
+  kernels in the selftest) takes **21.6 µs**; the kernels check every push before reading (the earlier version
+  raced on a late-landing P2P write).
+- **Concurrent 32K prefill: +61 %** over TP4.
+- **KV scaling: 1.6–1.8×** the tokens TP4 holds (each group's cache is its own, `--dp-size 2`).
+- DP2 beats DP4 everywhere. It trades single-stream latency: C = 1 decode is about 2× slower than TP4, and the
+  all-to-all is *not* the decode bottleneck (group lockstep and the host rendezvous are). With MTP it wins C = 16
+  decode; under DP serial drafting `--draft-depth adaptive` does not throttle.
+
+```sh
+# DP2 x TP2, expert-parallel across the two groups, two-microbatch overlap
+radiance --model qwen4-35b-a3b-iq6r-long-mtp.rad --tp 4 --dp-size 2 --tbo \
+         --max-num-seqs 32 --num-speculative-tokens 4
+```
+
+The all-to-all selftest: `r4d_selftest --case ep_a2a_dispatch_2rank` (and `_4rank`); the host twin is covered by
+`ep_a2a_test`.
+
+## Building
+
+```sh
+source /etc/profile.d/rocm-core-10.1.sh        # ROCm 10.1
+cmake -S . -B build -G Ninja -DRAD_GPU_TARGETS=gfx1201
+cmake --build build -j
+ctest --test-dir build -L fast                 # the fast tier needs no card
+```
+
+All benchmark numbers above were taken by the author on the branches this repository was rebuilt from, on top of
+upstream 2.9.0 (the PP numbers with `perf/code000-rdna4-qwen4`'s HyperConn kernels, which are not part of this
+repository); they were not re-measured after the move to 2.10.0, so treat them as the design's measured behaviour,
+not a guarantee of this tree.
+
+The upstream README follows unchanged.
+
+---
+
 # radiance
 
 An inference server for AMD GPUs written in C++20 and HIP. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video and 3D generation behind one process and one port.
