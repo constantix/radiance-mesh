@@ -1172,8 +1172,9 @@ int Planner::pin_embedding(const Program& prog, const Config& cfg, Plan* p) cons
                  cfg.embedding_placement_given ? "" : ", the default");
     }
     /* Engine::plan resolves Ram only where weight_footprint found a table by the same test, so
-     * finding none means the plan and the budget saw different programs. */
-    if (!found) {
+     * finding none means the plan and the budget saw different programs. Under --pp a stage that
+     * embeds nothing (the last, without an MTP head) holds no table, which is not that. */
+    if (!found && rad_build_pp_size(&prog.ctx) <= 1) {
         RAD_ERR("placement: --embedding-placement ram found no model-level weight that only a "
                 "token gather (embed_lookup, embed_tq, embed_exl3i, embed_lookup_ggml) reads");
         p->notes.push_back("--embedding-placement ram: no token embedding table to place");
