@@ -86,3 +86,27 @@ ping-pong lanes, which would overlap two disjoint halves of the batch, are not i
 
 Media input (pass `--mm-max-patches 0`), DFlash2 / block drafters, tree drafters, and `--pp`
 other than 2 (qwen4exp only).
+
+## Next: ping-pong lanes for decode
+
+Decode at two or more streams runs the stages in series today, so aggregate decode tracks TP2
+and stays below TP4. The design below keeps every existing piece:
+
+- **Scheduler.** `Scheduler::step_next_locked` builds the step issued ahead from every entry of
+  the current plan (a continuation). Under `--pp`, it would instead build it from the decoding
+  sequences that are *not* in the current plan. Their last step was committed one iteration
+  earlier, so their `StepSlot`s, drafts (`set_draft`) and `n_computed` are final, and the entries
+  are dev rows exactly as now. When the current plan holds every sequence (after a full step),
+  the step continues the first half of the plan. Alternation then follows by itself, new
+  requests rebalance on the next full step, and no lane ids are stored. Decode-ready needs a
+  per-`SchedReq` flag set at commit for entries that produced a token, and cleared by a prefill
+  entry or preemption.
+- **Stage 0's slots.** `Engine::pp_copy_slots` copies the peer's slots right before the trunk
+  advance, behind the last stage's current step, which is exactly the wait lanes must avoid. With
+  lanes, each step's end (after its last advance on the last stage) would copy the slots into one
+  of two mirrors on stage 0, `pp_slots[step & 1]`, with an event each. Stage 0's `ADV_TRUNK` for
+  step M then reads the mirror of the newest step that held its sequences: M-1 for a
+  continuation, M-2 under lanes. It sets `AdvanceArgs::st` to that mirror, which `ADV_TRUNK`
+  only reads. The next copy into a mirror waits on that mirror's read event.
+- **Host.** Unchanged. The loop already issues step N+1 before collecting step N, and stages
+  N+1's sampler after N commits.
