@@ -4007,7 +4007,11 @@ bool Scheduler::ends_every_request() const {
  * continues the open step's first half, which starts the alternation.
  *
  * Only a step built after the commit can serve a running sequence that has no token to continue
- * from (a prompt mid-chunk) or an open step that ends mid-prompt, so those return false. */
+ * from (a prompt mid-chunk) or an open step that ends mid-prompt, so those return false.
+ *
+ * Below `lane_min_` decoding sequences there are no lanes: with a drafter, two lanes of one
+ * sequence each run the drafter's passes twice as often for the same tokens, which costs more
+ * than the overlap gains (Qwen4-35B MTP at two streams: 452 tok/s in lanes, 538 without). */
 bool Scheduler::lane_pick_locked(std::vector<int32_t>* slots, bool* lane) const {
     slots->clear();
     *lane = false;
@@ -4020,6 +4024,13 @@ bool Scheduler::lane_pick_locked(std::vector<int32_t>* slots, bool* lane) const 
         if (!s.req || s.req->state != ReqState::Running || s.entry >= 0) continue;
         if (!s.lane_ready) return false;
         ++R;
+    }
+    /* Below the lanes' threshold every sequence goes in every step: the open step's rows
+     * continue, and lanes still apart merge in a step built after the commit. */
+    if (P + R < lane_min_) {
+        if (R > 0) return false;
+        for (const StepEntry& e : plan_.e) slots->push_back(e.slot);
+        return !slots->empty();
     }
     const size_t T = (P + R + 1) / 2;
     if (R > 0) {

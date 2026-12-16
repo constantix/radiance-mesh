@@ -511,11 +511,15 @@ public:
     void            expect_draft(uint64_t id, int n);
     const RadBatch* step_next();
     const RadBatch* step_next_locked(bool lane_only = false);
-    /* --pp 2 decode lanes. Off, the step issued ahead continues every row of the open one, whose
-     * last stage it must wait for. On, it carries the decoding sequences the open step does not
-     * (lane_pick_locked), which the first stage can run while the last runs the open step, and
-     * next_lane() says which kind step_next built. */
-    void            set_lanes(bool on) { std::lock_guard<std::mutex> lk(mu_); lanes_ = on; }
+    /* --pp 2 decode lanes. Off (0), the step issued ahead continues every row of the open one,
+     * whose last stage it must wait for. On, from `min_seqs` decoding sequences, it carries the
+     * decoding sequences the open step does not (lane_pick_locked), which the first stage can run
+     * while the last runs the open step, and next_lane() says which kind step_next built. */
+    void            set_lanes(int min_seqs) {
+        std::lock_guard<std::mutex> lk(mu_);
+        lanes_ = min_seqs > 0;
+        lane_min_ = min_seqs > 2 ? min_seqs : 2;
+    }
     bool            next_lane() const { std::lock_guard<std::mutex> lk(mu_); return next_lane_; }
     /* The step issued ahead when it is a lane, built before the open step's drafter runs so the
      * first stage can start it at once (Engine::pp_lane_early); null, changing nothing, when
@@ -966,6 +970,7 @@ private:
     std::vector<int32_t> running_;
     /* --pp lanes (set_lanes, step_next_locked). */
     bool                 lanes_ = false;
+    size_t               lane_min_ = 2;
     bool                 next_lane_ = false;
     std::vector<int32_t> lane_slots_;
     std::vector<int32_t> waiting_;
