@@ -3477,6 +3477,13 @@ inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, const Beside& beside) 
 }
 
 inline void MoeQ::step_rows(RadCtx* c_, int64_t T, const Beside* beside, bool ext_scatter) const {
+    /* Under DP attention the experts are reached through the all-to-all for any rows, a draft
+     * head's included: every rank joins it while any group has rows (rad_dp_world_tok). */
+    if (c.dp_a2a) {
+        const int64_t world_T = rad_dp_world_tok(c_);
+        if (world_T > 0) step_a2a_serial(c_, T, world_T);
+        return;
+    }
     for (int64_t r0 = 0; r0 < T; r0 += c.rows) {
         const int64_t n = (T - r0 < c.rows) ? (T - r0) : c.rows;
         pass(c_, T, r0, n, true, beside, ext_scatter);

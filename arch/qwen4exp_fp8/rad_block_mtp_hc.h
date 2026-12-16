@@ -484,6 +484,9 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
     if (r < 0 && batch->n_draft_out <= 0 && !tap_history) {
         qsa.store(c, attn.w.h, batch);
         attn.store_kv(c, batch);
+        /* Under DP attention the feed-forward is an all-to-all across the groups, which another
+         * group's drafting rows may need: this group joins it with none. */
+        if (mlp.c.dp_a2a) mlp.step_rows(c, 0);
         return;
     }
 
