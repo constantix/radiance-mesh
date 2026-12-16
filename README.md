@@ -28,36 +28,45 @@ output head, the sampler and the MTP draft head, so rank 0 stays the engine's le
 embedding and the first layers. The stages hand their residual stream over `p2p_send` / `p2p_recv` (push kernels in
 `libr4d`, a host twin in `libref`; each stage and each handoff link is its own sub-communicator).
 
-- **K = 2 ping-pong decode lanes** keep both stages busy during decode: with lanes on, `rocprofv3` shows both
-  stages busy together 69–71 % of the time at C = 8, against 0 % with lanes off. Lanes start at 2 decoding
+- **K = 2 ping-pong decode lanes** keep both stages busy during decode. Lanes start at 2 decoding
   sequences, or 4 behind a drafter; `RADIANCE_PP_LANES=N` sets the threshold and `0` turns lanes off.
+- **Three steps in flight** (default; `RADIANCE_PP_DEPTH=2` for two): the open lane's next step goes to
+  stage 0 before the host commits the open step. At C = 8 without a drafter, `rocprofv3` shows both stages
+  busy together 83 % of the time (72 % at depth 2), stage 0 86 % and stage 1, now the bound, 95 %.
 - **Stage-1 MTP**: the MTP head runs on the last stage. Behind an MTP drafter the default split gives stage 0 two
   layers more (**22,18** on Qwen4-35B, **26,22** on Qwen3.8-Flash-Next); `--pp-split L0,L1` overrides it.
-- **Handoff** (`r4d_selftest --case p2p_send_push`, idle cards, `[T, 16384]` bf16, push-checked and bit-exact):
-  one-way **9.7 µs at T = 1**, **56.85 GB/s** aggregate over the two links at 64 MiB.
+- **Handoff** (`r4d_selftest --case p2p_send_push`, `[T, 16384]` bf16, push-checked and bit-exact): one-way
+  9.7–17 µs at T = 1 and 53–57 GB/s aggregate over the two links at 64 MiB, depending on the cards' power state.
 
-Measured on 4× R9700 behind a PEX88096 switch (peer to peer, 210 W caps), bf16 KV, `--tp-wire exact`, with the
-even 20,20 / 24,24 split (aggregate decode tok/s over C concurrent streams; TTFT of 32K-token prompts):
+Measured on Radiance 2.10.1, 4× R9700 behind a PEX88096 switch (peer to peer), bf16 KV, `--tp-wire exact`,
+default splits, depth 3 (aggregate decode tok/s over C concurrent streams of 2048 tokens; TTFT of 32K-token
+prompts):
 
 | | TP4 | PP2 × TP2 |
 |---|---|---|
-| Qwen4-35B, C = 32 decode, spec 0 | 1994 | **2277** (+14 %) |
-| Qwen4-35B, C = 32 decode, MTP | 2302 | **2699** (+17 %) |
-| Qwen4-35B, C = 16 decode, MTP | 1841 | **2094** (+14 %) |
-| Flash-Next, C = 32 decode, spec 0 | 1331 | **1357** (+2 %) |
-| Flash-Next, C = 32 decode, MTP | 1465 | **1594** (+9 %) |
-| Flash-Next, C = 16 decode, MTP | 1055 | **1190** (+13 %) |
-| 32K prefill, C = 1, Qwen4-35B | 3.32 s | **1.63 s** (2.0×) |
-| 32K prefill, C = 1, Flash-Next | 5.07 s | **2.71 s** (1.9×) |
+| Qwen4-35B, C = 32 decode, spec 0 | 1421 | **2266** (+59 %) |
+| Qwen4-35B, C = 32 decode, MTP | 2248 | **2961** (+32 %) |
+| Qwen4-35B, C = 16 decode, MTP | 1779 | **2298** (+29 %) |
+| Qwen4-35B, C = 8 decode, MTP | 1374 | **1680** (+22 %) |
+| Flash-Next, C = 32 decode, spec 0 | 1362 | **1468** (+8 %) |
+| Flash-Next, C = 32 decode, MTP | 1477 | **1752** (+19 %) |
+| Flash-Next, C = 16 decode, MTP | 1121 | **1241** (+11 %) |
+| 32K prefill, C = 1, Qwen4-35B (spec 0 / MTP split) | 2.41 s | **1.29 s / 1.40 s** (1.9×) |
+| 32K prefill, C = 1, Flash-Next (spec 0 / MTP split) | 4.08 s | **2.45 s / 2.61 s** (1.7×) |
 | full-length (262144-token) bf16 KV sessions, `--max-num-seqs 64` | 8.4 (2.20 M tokens) | **16.9** (4.43 M tokens, 2×) |
 
-- With the MTP default split (22,18 / 26,22) decode at C = 16–32 is **+14–25 %** over TP4 (Qwen4-35B +17 % / +25 %,
-  Flash-Next +17 % / +11 %, from the first lanes build); that split costs 32K prefill about 7 %.
-- At C = 8 PP2 × TP2 is level with TP4 on Flash-Next and 7–8 % behind on Qwen4-35B. C = 1 decode equals TP2's
-  (312 tok/s Qwen4 MTP) and is below TP4's (484): a single stream gets no pipeline overlap.
-- **0-ULP greedy parity** with TP2 at C = 1; draft acceptance matches TP2 and TP4.
-- **0 errors** in the C = 64 cancel-stress runs (20 % of requests cancelled mid-stream; mixed 1K–32K prompts and a
-  decode-heavy run, 512 requests in all across C = 32 and C = 64).
+- Without a drafter PP2 × TP2 trails TP4 at C = 8–16 by 5–7 % (Qwen4-35B 966 against 1044 at C = 8) and leads
+  from C = 32. Behind MTP it leads from C = 8 on Qwen4-35B and Flash-Next. TP4's spec-0 C = 32 Qwen4-35B figure
+  (below its C = 16) repeated across two runs.
+- C = 1 spec-0 decode equals TP2's (186 tok/s Qwen4-35B). Behind MTP a single stream runs at 322 tok/s against
+  TP2's 362, with the same steps and acceptance ([`docs/PP.md`](docs/PP.md), "Known issues"). Both are below
+  TP4 (226 / 514): a single stream gets no pipeline overlap.
+- **0-ULP greedy parity** with TP2 at C = 1 on short and 4K-token prompts (8/8 behind MTP). A prompt of about
+  20K tokens is not yet bit-reproducible under `--pp` ([`docs/PP.md`](docs/PP.md), "Known issues"). Draft
+  acceptance is the same at depth 2 and 3.
+- **0 errors** in the C = 32 and C = 64 cancel-stress runs (20 % of requests cancelled mid-stream; mixed 1K–32K
+  prompts and decode-heavy, spec 0 and MTP, 768 requests in all); every request ends exactly at its
+  `max_tokens` or EOS, and the cards return to 57 MB.
 
 Under `--pp` the server refuses media (`--mm-max-patches 0`), DFlash2 and tree drafters; see
 [`docs/PP.md`](docs/PP.md) for the design (stages, communicators, the handoff, the engine changes, decode lanes) and
