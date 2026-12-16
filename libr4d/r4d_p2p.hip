@@ -292,6 +292,9 @@ static int p2p_launch(const RadArgs* a, RadStream s, bool send) {
     if (!std::strcmp(a->p[i].key, "M")) M = (long)a->p[i].ival;
     if (!std::strcmp(a->p[i].key, "n")) n = (long)a->p[i].ival;
   }
+  /* The rows this launch moves are the view's (brows(b, T)), not the param's: a ranged param
+   * arrives collapsed to its bucket's bound, which would move the whole slot every decode step. */
+  if (t->rank >= 1 && t->shape[0] > 0 && t->shape[0] < M) M = (long)t->shape[0];
   const long esz = rad_dtype_bytes(t->dtype, 1);
   if (M <= 0 || n <= 0 || esz <= 0) return RAD_E_SHAPE;
   const long bytes = M * n * esz;

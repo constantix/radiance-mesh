@@ -360,7 +360,14 @@ int Engine::advance_all(int mode, int round, bool from_proposal, int rows) {
         Rank& sr = *ranks_[(size_t)pp_source((int)i)];
         /* The modes that read no ids need no copy (advance_impl.h): a first-stage rank's trunk
          * step then waits on nothing of the last stage's. */
-        const bool reads = mode != ADV_TRUNK && mode != ADV_BLOCK && mode != ADV_CTXTREE;
+        bool reads = mode != ADV_TRUNK && mode != ADV_BLOCK && mode != ADV_CTXTREE;
+        /* An acceptance reads the rows that sampled; a step of prompt chunks alone has none, and
+         * a copy would hold the first stage's next chunk behind this one's last stage. */
+        if (reads && mode == ADV_ACCEPT && pp_source((int)i) != (int)i) {
+            bool any = false;
+            for (const StepEntry& e : sched_.plan().e) any = any || e.produces_token;
+            reads = any;
+        }
         AdvanceArgs a = sched_.advance_args((int)i);
         if (rows >= 0 && rows < a.n_seq) a.n_seq = rows;
         a.mode  = mode;
