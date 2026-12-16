@@ -984,6 +984,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const bool mtp_drafts = rad_ctx_draft_head(ctx) &&
             meta_int2(meta, "qwen4exp.mtp_num_hidden_layers", "mtp_num_hidden_layers", 0) > 0;
         int64_t l0 = g.n_layer / 2 + (mtp_drafts ? 2 : 0);
+        l0 = std::min<int64_t>(l0, (int64_t)g.n_layer - 1);   /* a short model keeps a layer for stage 1 */
         if (ctx->pp_split0 > 0) {
             if ((int64_t)ctx->pp_split0 + ctx->pp_split1 != g.n_layer) {
                 fprintf(stderr, "radiance: qwen4exp: --pp-split %d,%d does not cover the model's "
