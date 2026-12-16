@@ -129,6 +129,11 @@ struct SchedReq {
      * drafts the drafter issued for it, which that step verifies. */
     int32_t  entry_next = -1;
     int32_t  draft_next = 0;
+    /* --pp depth 3 (Scheduler::step_next2): its index in the step issued two ahead, or -1. That
+     * step continues the open step's rows while the step one ahead (the other lane) runs, so a
+     * sequence is in at most one of the two steps issued ahead; `draft_next` is the drafts the one
+     * that continues it verifies. */
+    int32_t  entry_next2 = -1;
     /* --pp lanes (Scheduler::set_lanes): its last step produced a token and committed, so the
      * card's StepSlot holds where it continues and the step issued ahead may carry it as a device
      * row without the host building it. Set at commit, cleared by a mid-prompt chunk, a finish or
@@ -521,6 +526,19 @@ public:
         lane_min_ = min_seqs > 2 ? min_seqs : 2;
     }
     bool            next_lane() const { std::lock_guard<std::mutex> lk(mu_); return next_lane_; }
+    /* --pp lanes, depth 3: with the other lane issued ahead (step_next), a third step in flight
+     * that continues the open step's rows, built before the open step commits, so the first stage
+     * has the next lane's step queued while the host commits (see step_next2). 2 (the default)
+     * builds none. */
+    void            set_pp_depth(int depth) { std::lock_guard<std::mutex> lk(mu_); pp_depth_ = depth; }
+    /* The step two ahead of the open one: the open step's decoding rows (as device rows, like a
+     * continuation) the step one ahead does not carry, and committed decoding sequences in no step
+     * in flight, together at most half the decoding sequences (rounded up), leftovers first. Null,
+     * changing nothing, unless a lane is one ahead and every running sequence could join a lane.
+     * promote_next makes it the step one ahead. */
+    const RadBatch* step_next2();
+    bool            next_open() const { std::lock_guard<std::mutex> lk(mu_); return next_open_; }
+    bool            next2_open() const { std::lock_guard<std::mutex> lk(mu_); return next2_open_; }
     /* The step issued ahead when it is a lane, built before the open step's drafter runs so the
      * first stage can start it at once (Engine::pp_lane_early); null, changing nothing, when
      * step_next would build anything else. */
@@ -1040,10 +1058,29 @@ private:
     StepPlan plan_;
     StepPlan plan_next_;
     bool     next_open_ = false;
-    /* Is a step the card may still be running holding this request? */
-    bool in_step(const SchedReq& s) const {
-        return (step_open_ && s.entry >= 0) || (next_open_ && s.entry_next >= 0);
+    /* --pp depth 3: the step two ahead (step_next2), and the step numbers the two steps ahead were
+     * built with, which a build again (rebuild_next) keeps. */
+    StepPlan plan_next2_;
+    bool     next2_open_ = false;
+    int      pp_depth_ = 2;
+    int      next_step_no_ = 0, next2_step_no_ = 0;
+    /* Does a step issued ahead of the open one carry this request? */
+    bool carried(const SchedReq& s) const {
+        return (next_open_ && s.entry_next >= 0) || (next2_open_ && s.entry_next2 >= 0);
     }
+    /* Is a step the card may still be running holding this request? */
+    bool in_step(const SchedReq& s) const { return (step_open_ && s.entry >= 0) || carried(s); }
+    /* The rows of a step issued ahead (step_next_locked, step_next2_locked) over `slots`, a row of
+     * the open step continuing it and any other a committed decoding sequence, into `p`; built
+     * and recorded in each request's `slot_field`. Null when a row needs a step built after the
+     * commit. */
+    const RadBatch* build_ahead_locked(StepPlan& p, const std::vector<int32_t>& slots,
+                                       int32_t SchedReq::*slot_field);
+    const RadBatch* step_next2_locked();
+    bool            next2_pick_locked(std::vector<int32_t>* slots) const;
+    /* Whether the step issued now would likely end the request at open-step entry `e`
+     * (ends_every_request's test, one row). */
+    bool ends_request(const StepEntry& e) const;
 
     /* The serial drafter's rows, valid between serial_begin() and serial_end(). */
     struct SerialSeq {
