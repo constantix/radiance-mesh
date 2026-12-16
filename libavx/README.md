@@ -88,6 +88,7 @@ Every `RAD_E_UNSUPPORTED` a libavx kernel returns, beside libref's answer to the
 | `gemm_nt_q` | parts at `w2a8` / `w4a8_asym`; a zero-point grid's bias form; `a_sum` at any other grid; `b_ref` beside a weight other than e2m1 | the same |
 | `attn_prefix_self` | head_dim over 1024; the int8 score form with descales | the same |
 | `all_reduce`, `all_gather` | world size over 1 | serves up to 8 ranks; deliberate, below |
+| `p2p_send`, `p2p_recv` | every geometry (a handoff is world size 2) | serves them; deliberate, as the collectives, and exempt from the coverage check |
 | `embed_lookup_q` | a file without direct I/O; a bf16 gather in a process without io_uring | reads the table as memory; deliberate, see the gather above |
 
 Everything but the last two rows refuses exactly where libref does, so the selector never

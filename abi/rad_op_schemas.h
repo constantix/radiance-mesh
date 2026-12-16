@@ -1,7 +1,7 @@
 /* rad_op_schemas.h -- canonical op schema table shared by the core kernel libraries.
  *
  * Every kernel plugin loaded together must declare every shared op with identical parameters and
- * operands (core/plugin/loader.cpp, schema_same). Keeping the 446 op schemas once here in abi/
+ * operands (core/plugin/loader.cpp, schema_same). Keeping the 448 op schemas once here in abi/
  * (installed into radiance::abi for out-of-tree builds) eliminates 5x duplication across libref,
  * libavx, libr4d, libhalo and libr3d and makes cross-library schema drift impossible.
  *
@@ -342,6 +342,7 @@ static const RadParamSpec kRadSp_298[] = { RAD_SP_I("M"), RAD_SP_I("n_fft"), RAD
 static const RadParamSpec kRadSp_299[] = { RAD_SP_I("M"), RAD_SP_I("frame"), RAD_SP_I("shift"), RAD_SP_I("bins"), RAD_SP_I("n_mel"), RAD_SP_IO("cmn"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_300[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("stream"), RAD_SP_F("min_std"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_302[] = { RAD_SP_I("M"), RAD_SP_I("n_fft") };
+static const RadParamSpec kRadSp_p2p[] = { RAD_SP_I("world_size"), RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_301[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("n_head"), RAD_SP_I("rot"), RAD_SP_S("mode"), RAD_SP_S("dtype"), RAD_SP_FO("scale"), RAD_SP_I("max_seqlen") };
 static const RadParamSpec kRadSp_303[] = { RAD_SP_I("M"), RAD_SP_I("heads"), RAD_SP_I("head_dim"), RAD_SP_I("grid_h"), RAD_SP_I("grid_w"), RAD_SP_I("radius"), RAD_SP_I("topk") };
 static const RadParamSpec kRadSp_304[] = { RAD_SP_I("M"), RAD_SP_I("heads"), RAD_SP_I("head_dim"), RAD_SP_I("block"), RAD_SP_S("dtype") };
@@ -695,6 +696,8 @@ static const RadParamSpec kRadSp_sparse6[] = { RAD_SP_I("M"), RAD_SP_I("N"), RAD
 static const RadOperandSpec kRadSo_sparse6[] = { RAD_SO_IN("a"), RAD_SO_INO("a_scale"), RAD_SO_WTAB("w"), RAD_SO_WTAB("w_scale"), RAD_SO_IN("sorted_tok"), RAD_SO_IN("expert_offset"), RAD_SO_OUT("y"), RAD_SO_INO("split") };
 static const RadOperandSpec kRadSo_a2a_dispatch[] = { RAD_SO_INO("x"), RAD_SO_INO("scale"), RAD_SO_INO("ids"), RAD_SO_INO("ew"), RAD_SO_OUT("recv_x"), RAD_SO_OUTO("recv_scale"), RAD_SO_OUT("sorted"), RAD_SO_OUT("eoff"), RAD_SO_OUT("ecnt"), RAD_SO_OUT("recv_ew"), RAD_SO_OUT("meta") };
 static const RadOperandSpec kRadSo_a2a_combine[] = { RAD_SO_IN("edn"), RAD_SO_IN("recv_ew"), RAD_SO_IN("meta"), RAD_SO_INO("shared"), RAD_SO_INO("sgate"), RAD_SO_OUTO("y") };
+static const RadOperandSpec kRadSo_p2p_send[] = { RAD_SO_IN("x") };
+static const RadOperandSpec kRadSo_p2p_recv[] = { RAD_SO_OUT("y") };
 
 static const RadOpSchema kRadOpSchemas[] = {
     { "act_mul", RAD_SCH_ARR(kRadSp_0), RAD_SCH_ARR(kRadSo_0), "y = act(a) * b, `act` \\\"silu\\\", \\\"gelu\\\" (exact erf), \\\"gelu_tanh\\\", \\\"sigmoid\\\", \\\"quick_gelu\\\" or \\\"relu\\\" (relu(x)^2 with one tensor in both operands). The activation is rounded to y's dtype before the product, which is the unfused pair. `a` and `b` may be column slices of one fused row." },
@@ -983,6 +986,8 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "norm_add_norm", RAD_SCH_ARR(kRadSp_113), RAD_SCH_ARR(kRadSo_175), "t = rmsnorm(a) * w_a; x = x + t; y = rmsnorm(x) * w_y, over [M, n] rows; every value the unfused rmsnorm, add, rmsnorm chain stores is rounded to the activation dtype at the same point. A post-norm, the residual add and the next pre-norm (Gemma's sandwich)." },
     { "norm_add_norm_route", RAD_SCH_ARR(kRadSp_157), RAD_SCH_ARR(kRadSo_176), "norm_add_norm, then from the same rmsnorm of the x it writes r = rmsnorm(x) * w_r * mult and the E4M3 codes q of rmsnorm(x) * w_e with an f32 scale qs per (row, `group` columns): rmsnorm_quant_fp8's codes, taken over the bf16-rounded norm. A MoE layer's router input and its experts' fp8 input, written by the attention join that already holds the norm." },
     { "norm_add_norm_route_i8g", RAD_SCH_ARR(kRadSp_157), RAD_SCH_ARR(kRadSo_176), "norm_add_norm_route with the experts' input as rotated int8: q is rmsnorm_had_quant_i8g's codes of rmsnorm(x) * w_e (the bf16-rounded norm, each `group` of 128 columns rotated by an unnormalised Hadamard, int8 at a scale qs of amax / 127). A MoE layer's router input and its rotated int8 experts' input." },
+    { "p2p_recv", RAD_SCH_ARR(kRadSp_p2p), RAD_SCH_ARR(kRadSo_p2p_recv), "A pipeline stage's handoff, the receiving end: y [M, n] is the matching p2p_send's x [M, n], byte for byte, once that rank's push has landed. The two ends form a communicator of two (world_size 2): the sender is rank 0, the receiver rank 1. Launches pair in order, one send to one receive; the receiver keeps two landing slots, so the sender may run one handoff ahead of it." },
+    { "p2p_send", RAD_SCH_ARR(kRadSp_p2p), RAD_SCH_ARR(kRadSo_p2p_send), "A pipeline stage's handoff, the sending end: x [M, n] is pushed to the next stage's rank of equal tensor-parallel rank, whose p2p_recv delivers it byte for byte. Writes nothing on this rank. world_size is 2 (the sender is rank 0 of the link)." },
     { "pair_argmax", RAD_SCH_ARR(kRadSp_31), RAD_SCH_ARR(kRadSo_177), "idx[m] = the id of the largest value among pairs[m, 0..n), each pair an int32 id in the first f32 slot and its value in the second (row_topk's `pairs`, all-gathered): ties to the lower id, a negative id skipped, -1 and -inf where nothing is valid. row_topk_merge at R = 1, written one element a row at the output's own pitch." },
     { "patch_fold", RAD_SCH_ARR(kRadSp_158), RAD_SCH_ARR(kRadSo_44), "patch_unfold's inverse: voxel rows [(F pt) (Hp ph) (Wp pw), C] folded to patch rows [F Hp Wp, C pt ph pw] (geom = (F, Hp, Wp)) and normalised, f32(f32(x * mul[c]) + add[c]) with `mul` and `add` lists of C f32 values." },
     { "patch_unfold", RAD_SCH_ARR(kRadSp_158), RAD_SCH_ARR(kRadSo_44), "patch rows [F Hp Wp, C pt ph pw] (geom = (F, Hp, Wp)) unfolded to voxel rows [(F pt) (Hp ph) (Wp pw), C] and denormalised, f32(f32(x * mul[c]) + add[c]) with `mul` and `add` lists of C f32 values." },

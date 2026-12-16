@@ -101,6 +101,13 @@ struct Resolved {
     int              comm_world = 0;
     int              comm_sub = -1;
 
+    /* The communicator a collective instance runs over (comm_of): its rank and world inside it,
+     * and which sub-communicator of the engine it is (-1: the engine's whole world). Set by the
+     * builder before init; the issue path hands the same rank and world to every launch. */
+    int              comm_rank = -1;
+    int              comm_world = 0;
+    int              comm_sub = -1;
+
     explicit operator bool() const { return row != nullptr; }
 };
 
@@ -396,6 +403,40 @@ struct LoraAlias {
     std::string from, to;                 /* module paths, '#' a decimal index */
     int64_t     from_lo = 0, from_hi = 0, to_lo = 0;
 };
+
+/* The communicator an op's collective runs over (RadBuildCtx::pp_size). Without a pipeline, the
+ * engine's whole world (sub -1). Under one, every op but the stage handoff runs inside its rank's
+ * stage (rank = TP rank, sub = the stage), so the two stages' collectives of one geometry never
+ * meet. `p2p_send` and `p2p_recv` run over the link between stage s and stage s + 1 at one TP
+ * rank, a communicator of two: the sender is its rank 0, the receiver its rank 1, and
+ * sub = 256 + link * 64 + TP rank names the link. `sub` keys the rendezvous. */
+struct Comm {
+    int rank = 0;
+    int world = 1;
+    int sub = -1;
+};
+inline Comm comm_of(const RadBuildCtx& c, const char* op) {
+    Comm m{ c.rank, c.world_size, -1 };
+    const int pp = rad_build_pp_size(&c);
+    if (pp <= 1) return m;
+    const int tp = rad_build_tp_inner(&c);
+    const int stage = rad_build_pp_stage(&c);
+    const int tpr = c.rank % tp;
+    if (op && std::strcmp(op, "p2p_send") == 0) {
+        m.rank = 0;
+        m.world = 2;
+        m.sub = 256 + stage * 64 + tpr;
+    } else if (op && std::strcmp(op, "p2p_recv") == 0) {
+        m.rank = 1;
+        m.world = 2;
+        m.sub = 256 + (stage - 1) * 64 + tpr;
+    } else {
+        m.rank = tpr;
+        m.world = tp;
+        m.sub = stage;
+    }
+    return m;
+}
 
 /* Everything declare produced. The core owns it; the plugin only ever sees handles into it. */
 /* The communicator an op's collective runs over (RadBuildCtx::dp_size). Without DP attention, the
@@ -1081,6 +1122,12 @@ struct Config {
     std::vector<std::string> kernel_hierarchy;   /* ordered; first wins */
 
     int   tp = 1;
+    /* --pp: pipeline stages the --tp world splits into, each a tensor-parallel group of
+     * tp / pp ranks (RadBuildCtx::pp_size); 1 is no pipeline. --pp-split: the layers of stage 0
+     * and stage 1 (0, 0: the plugin's balanced default). */
+    int   pp = 1;
+    int   pp_split0 = 0;
+    int   pp_split1 = 0;
     bool  dp_attn = false;            /* --dp-attn: data-parallel attention + A2A expert-parallel MoE */
     bool  tbo = false;                /* --tbo: two-microbatch overlap across MoE A2A */
     /* --dp-size: DP attention groups under dp_attn (0: one a rank). The --tp world is a
@@ -1088,7 +1135,13 @@ struct Config {
      * its sequences tensor-parallel; routed experts are expert-parallel across the groups. */
     int   dp_size = 0;
     int   dp_groups() const { return !dp_attn ? 1 : (dp_size > 0 ? dp_size : tp); }
-    int   tp_inner() const { const int d = dp_groups(); return d > 0 && tp % d == 0 ? tp / d : 1; }
+    /* The tensor-parallel width inside one DP group or pipeline stage (--pp and --dp-attn are
+     * exclusive meshes; config validation refuses both). */
+    int   tp_inner() const {
+        if (!dp_attn) return pp > 1 && tp % pp == 0 ? tp / pp : tp;
+        const int d = dp_groups();
+        return d > 0 && tp % d == 0 ? tp / d : 1;
+    }
     /* The tensor-parallel wire, a deployment choice. 1 is the exact bf16 all-reduce. 0 accepts a
      * lossy wire: at two ranks libr4d sends a Walsh-Hadamard-rotated 6-bit payload (6 bits per
      * element plus a bf16 scale per 64) instead of 16 bits per element, 2.4x fewer bytes over

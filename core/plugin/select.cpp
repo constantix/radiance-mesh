@@ -530,8 +530,9 @@ int Registry::init_instance(Resolved& r, int rank, int world_size) {
      * an init may keep pointers into what it was handed. */
     const Geometry* g = &r.geom;
     std::shared_ptr<const ResolvedPluginOptions> opts = resolved_options_();
-    /* A sub-communicator (Resolved::comm_sub, a DP-attention mesh's TP group or EP column) gets
-     * its own group key past every engine's slot base, so its ranks rendezvous only together. */
+    /* A sub-communicator (Resolved::comm_sub: a DP-attention mesh's TP group or EP column, a
+     * pipeline stage's TP group or a stage handoff link) gets its own group key past every
+     * engine's slot base, so its ranks rendezvous only together. */
     const long long group = r.comm_sub >= 0
         ? (long long)(r.comm_sub + 1) * 1000000LL + (tp_group_ >= 0 ? tp_group_ : 0)
         : tp_group_;

@@ -1573,6 +1573,18 @@ extern "C" int RAD_SHAPES_FN(shape_all_gather)(const RadParam* p, int n_p, int o
     RAD_SHAPE_PICK(l);
 }
 
+/* A pipeline handoff's ends (r4d_p2p.hip): the rows at the band's bound. */
+extern "C" int RAD_SHAPES_FN(shape_p2p_send)(const RadParam* p, int n_p, int operand,
+                                    RadOpdDesc* out) {
+    const RadOpdDesc l[] = { opd(dt_act(p, n_p, "dtype"), pi(p, n_p, "M"), pi(p, n_p, "n")) };
+    RAD_SHAPE_PICK(l);
+}
+extern "C" int RAD_SHAPES_FN(shape_p2p_recv)(const RadParam* p, int n_p, int operand,
+                                    RadOpdDesc* out) {
+    const RadOpdDesc l[] = { opd(dt_act(p, n_p, "dtype"), pi(p, n_p, "M"), pi(p, n_p, "n")) };
+    RAD_SHAPE_PICK(l);
+}
+
 /* The two fused all-reduce + norm folds. Their operands match the standalone norms they replace,
  * in order, with `x` also the message. */
 
