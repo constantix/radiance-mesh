@@ -579,7 +579,9 @@ P2pLink& p2p_link(long long key) {
     return *p;
 }
 int64_t p2p_bytes(const RadArgs* a, const RadTensor* t) {
-    const int64_t M = p_int(a, "M", t->rank > 0 ? t->shape[0] : 0);
+    /* The view's rows: a ranged param arrives as its bucket's bound (r4d_p2p.hip). */
+    int64_t M = p_int(a, "M", t->rank > 0 ? t->shape[0] : 0);
+    if (t->rank > 0 && t->shape[0] > 0 && t->shape[0] < M) M = t->shape[0];
     const int64_t n = p_int(a, "n", t->rank > 1 ? t->shape[1] : 0);
     const int64_t esz = rad_dtype_bytes(t->dtype, 1);
     if (M < 0 || n <= 0 || esz <= 0 || M * n > numel(t)) return -1;
