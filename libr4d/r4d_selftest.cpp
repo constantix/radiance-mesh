@@ -80,6 +80,7 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#include <barrier>
 #include <vector>
 
 #ifdef RAD_HAVE_HIP
@@ -33031,6 +33032,394 @@ static void ar_two_rank_gate(const Plugin& pl, const std::vector<int>& devs, con
     }
 }
 
+/* ------------------------------------------------------------------ the expert all-to-all */
+/* ep_a2a_dispatch then ep_a2a_combine across `world` ranks (the DP-attention MoE: each rank owns
+ * `nexp` experts and holds `Ts[rank]` tokens of its own, zero for an idle group), with the experts
+ * computed on the host in between from what the dispatch delivered: edn = bf16(x * scale *
+ * (1 + gid / 64)). Every case runs both forms of the pair -- the three-kernel dispatch with the
+ * wide combine (`small` 0) and the one-block small-M forms (`small` 1) -- back to back on the same
+ * instances, so the forms share the instance's handshake counters as the engine's mixed batch
+ * sizes do. The two must agree bit for bit, and both with a host model of the routed sum.
+ *
+ * R4D_EP_A2A_BENCH=N also times N back-to-back pairs per form and size (both ranks at once, each
+ * rank's own events; the slower rank is reported), and the same-size TP all-reduce beside it.
+ * R4D_EP_A2A_DEVS=i,j,... picks the cards by index among the visible gfx1201s. */
+struct EpA2aCase { std::vector<int64_t> Ts; };
+
+struct EpA2aIn {
+    std::vector<int8_t> x; std::vector<float> scale; std::vector<int32_t> ids; std::vector<float> ew;
+    std::vector<uint16_t> sh, sg;
+};
+
+static EpA2aIn ep_a2a_inputs(int rank, int ci, int64_t T, int64_t ne, int64_t ngrp, int64_t K,
+                             int64_t n_all) {
+    EpA2aIn in;
+    std::mt19937 rng((uint32_t)(1000003u * (uint32_t)ci + 7919u * (uint32_t)rank + 17u));
+    in.x.resize((size_t)(T * ne));
+    for (int8_t& v : in.x) v = (int8_t)((int)(rng() % 255u) - 127);
+    in.scale.resize((size_t)(T * ngrp));
+    for (float& v : in.scale) v = 0.001f * (float)(1 + rng() % 20u);
+    in.ids.resize((size_t)(T * K));
+    in.ew.resize((size_t)(T * K));
+    for (int64_t t = 0; t < T; ++t) {
+        std::vector<int32_t> pick;
+        while ((int64_t)pick.size() < K) {
+            const int32_t g = (int32_t)(rng() % (uint32_t)n_all);
+            if (std::find(pick.begin(), pick.end(), g) == pick.end()) pick.push_back(g);
+        }
+        for (int64_t k = 0; k < K; ++k) {
+            in.ids[(size_t)(t * K + k)] = pick[(size_t)k];
+            in.ew[(size_t)(t * K + k)] = 0.05f + 0.01f * (float)(rng() % 50u);
+        }
+    }
+    in.sh.resize((size_t)(T * ne));
+    for (uint16_t& v : in.sh) v = h_to_bf16(0.01f * (float)((int)(rng() % 201u) - 100));
+    in.sg.resize((size_t)T);
+    for (uint16_t& v : in.sg) v = h_to_bf16(0.1f * (float)((int)(rng() % 41u) - 20));
+    return in;
+}
+
+static float ep_a2a_expert(float xv, int32_t gid) { return xv * (1.0f + (float)gid / 64.0f); }
+
+struct EpA2aRank {
+    const RadKernelInfo* disp = nullptr;
+    const RadKernelInfo* comb = nullptr;
+    const RadKernelInfo* ar = nullptr;
+    int rank = 0, world = 2, dev = 0;
+    int64_t ne = 0, nexp = 0, K = 0, grp = 0, slot_tok = 0;
+    const std::vector<EpA2aCase>* cases = nullptr;
+    std::barrier<>* bar = nullptr;
+    int iters = 0;
+    int rc = RAD_OK;
+    std::string err;
+    std::vector<std::vector<uint16_t>> y[2];     /* [form][case] */
+    std::vector<double> t_pair[2], t_disp[2], t_comb[2], t_ar;
+    std::vector<std::vector<long long>> tl;      /* [case]: the one-block dispatch's timeline */
+};
+
+static void ep_a2a_worker(EpA2aRank* w) {
+    auto fail = [&](int rc, const std::string& what) {
+        if (w->rc == RAD_OK) { w->rc = rc == RAD_OK ? RAD_E_STATE : rc; w->err = what; }
+    };
+    /* Every rank must pass every barrier, so a failure keeps arriving and only stops launching. */
+    auto arrive = [&] { w->bar->arrive_and_wait(); };
+    const int ncase = (int)w->cases->size();
+    if (st_set_device(w->dev) != hipSuccess) fail(RAD_E_DEVICE, "set device");
+    hipStream_t st = nullptr;
+    if (w->rc == RAD_OK && hipStreamCreateWithFlags(&st, hipStreamNonBlocking) != hipSuccess)
+        fail(RAD_E_DEVICE, "stream");
+    const int64_t ngrp = w->ne / w->grp, ne = w->ne, K = w->K, S = w->slot_tok;
+    std::vector<RadParam> pd = { PI("world_size", w->world), PI("M", S), PI("n_embd", ne),
+        PI("n_expert", w->nexp), PI("top_k", K), PI("group", w->grp), PS("dtype", "i8"),
+        PI("slot_tok", S), PI("overlap", 0), PI("lane", 0) };
+    std::vector<RadParam> pc = { PI("world_size", w->world), PI("M", S), PI("n_embd", ne),
+        PI("top_k", K), PS("dtype", "bf16"), PS("act", "sigmoid"), PI("slot_tok", S),
+        PI("overlap", 0), PI("lane", 1) };
+    void *di = nullptr, *cinst = nullptr, *ai = nullptr;
+    int rc = w->rc == RAD_OK ? w->disp->init(pd.data(), (int)pd.size(), w->rank, w->world, &di)
+                             : RAD_E_STATE;
+    if (rc != RAD_OK) fail(rc, "dispatch init");
+    rc = w->rc == RAD_OK ? w->comb->init(pc.data(), (int)pc.size(), w->rank, w->world, &cinst)
+                         : RAD_E_STATE;
+    if (rc != RAD_OK) fail(rc, "combine init");
+    std::vector<RadParam> pa = { PI("world_size", w->world), PI("numel", S * ne),
+        PS("dtype", "bf16"), PI("exact", 1) };
+    ask_ar_windows(pa);
+    if (w->ar && w->iters > 0 && w->rc == RAD_OK &&
+        w->ar->init(pa.data(), (int)pa.size(), w->rank, w->world, &ai) != RAD_OK)
+        fail(RAD_E_STATE, "all-reduce init");
+
+    /* Buffers at the instance's capacity; a case uses their leading rows. */
+    auto dmal = [&](size_t b) {
+        void* p = nullptr;
+        if (hipMalloc(&p, b ? b : 16) != hipSuccess) { fail(RAD_E_NOMEM, "hipMalloc"); return (void*)nullptr; }
+        (void)hipMemset(p, 0, b ? b : 16);
+        return p;
+    };
+    void* x = dmal((size_t)(S * ne));
+    void* sc = dmal((size_t)(S * ngrp * 4));
+    void* ids = dmal((size_t)(S * K * 4));
+    void* ew = dmal((size_t)(S * K * 4));
+    void* rx = dmal((size_t)(S * ne));
+    void* rs = dmal((size_t)(S * ngrp * 4));
+    void* sorted = dmal((size_t)(S * K * 4));
+    void* eoff = dmal((size_t)(w->nexp + 1) * 4);
+    void* ecnt = dmal((size_t)w->nexp * 4);
+    void* rew = dmal((size_t)(S * K * 4));
+    const int64_t nmeta = 32 + S * (w->world + K + 1);
+    void* meta = dmal((size_t)nmeta * 4);
+    void* edn = dmal((size_t)(S * K * ne * 2));
+    void* sh = dmal((size_t)(S * ne * 2));
+    void* sg = dmal((size_t)S * 2);
+    void* y = dmal((size_t)(S * ne * 2));
+
+    void* tlbuf = w->iters > 0 ? dmal(64) : nullptr;
+    bool want_tl = false;
+    auto disp = [&](int64_t Tl, int64_t Mw, int form) -> int {
+        std::vector<RadParam> p = pd;
+        p[1] = PI("M", Mw);
+        p.push_back(PI("small", form));
+        if (want_tl) p.push_back(PI("tl", (long long)(uintptr_t)tlbuf));
+        RadTensor t[11] = { T(x, RAD_I8, { Tl, ne }), T(sc, RAD_F32, { Tl, ngrp }),
+            T(ids, RAD_I32, { Tl, K }), T(ew, RAD_F32, { Tl, K }), T(rx, RAD_I8, { Mw, ne }),
+            T(rs, RAD_F32, { Mw, ngrp }), T(sorted, RAD_I32, { Mw * K }),
+            T(eoff, RAD_I32, { w->nexp + 1 }), T(ecnt, RAD_I32, { w->nexp }),
+            T(rew, RAD_F32, { Mw * K }), T(meta, RAD_I32, { 32 + Mw * (w->world + K + 1) }) };
+        RadArgs a; std::memset(&a, 0, sizeof(a));
+        a.t = t; a.n_t = 11; a.p = p.data(); a.n_p = (int)p.size();
+        a.instance = di; a.rank = w->rank; a.world_size = w->world;
+        return w->disp->launch(&a, st);
+    };
+    auto comb = [&](int64_t Tl, int64_t Mw, int form) -> int {
+        std::vector<RadParam> p = pc;
+        p[1] = PI("M", Mw);
+        p.push_back(PI("small", form));
+        RadTensor t[6] = { T(edn, RAD_BF16, { Mw * K, ne }), T(rew, RAD_F32, { Mw * K }),
+            T(meta, RAD_I32, { 32 + Mw * (w->world + K + 1) }), T(sh, RAD_BF16, { Tl, ne }),
+            T(sg, RAD_BF16, { Tl, 1 }), T(y, RAD_BF16, { Tl, ne }) };
+        RadArgs a; std::memset(&a, 0, sizeof(a));
+        a.t = t; a.n_t = 6; a.p = p.data(); a.n_p = (int)p.size();
+        a.instance = cinst; a.rank = w->rank; a.world_size = w->world;
+        return w->comb->launch(&a, st);
+    };
+    auto ok_rc = [](int r) { return r == RAD_OK || r == RAD_LINK_ENDED; };
+
+    for (int f = 0; f < 2; ++f) {
+        w->y[f].assign((size_t)ncase, {});
+        w->t_pair[f].assign((size_t)ncase, 0.0); w->t_disp[f].assign((size_t)ncase, 0.0);
+        w->t_comb[f].assign((size_t)ncase, 0.0);
+    }
+    w->t_ar.assign((size_t)ncase, 0.0);
+    w->tl.assign((size_t)ncase, std::vector<long long>(6, 0));
+    for (int ci = 0; ci < ncase; ++ci) {
+        const std::vector<int64_t>& Ts = (*w->cases)[(size_t)ci].Ts;
+        const int64_t Tl = Ts[(size_t)w->rank];
+        int64_t Mw = 0;
+        for (int64_t v : Ts) Mw += v;
+        const EpA2aIn in = ep_a2a_inputs(w->rank, ci, Tl, ne, ngrp, K, w->world * w->nexp);
+        if (w->rc == RAD_OK && Tl > 0) {
+            dput_into(x, in.x); dput_into(sc, in.scale); dput_into(ids, in.ids);
+            dput_into(ew, in.ew); dput_into(sh, in.sh); dput_into(sg, in.sg);
+        }
+        for (int f = 0; f < 2; ++f) {
+            arrive();
+            if (w->rc == RAD_OK) {
+                (void)hipMemsetAsync(y, 0xFF, (size_t)(S * ne * 2), st);
+                if (!ok_rc(disp(Tl, Mw, f))) fail(RAD_E_STATE, "dispatch launch");
+                st_stream_sync(st);
+            }
+            /* The experts, from the rows the dispatch delivered. */
+            if (w->rc == RAD_OK) {
+                const std::vector<int8_t> hx = dget<int8_t>(rx, (size_t)(Mw * ne));
+                const std::vector<float> hs = dget<float>(rs, (size_t)(Mw * ngrp));
+                const std::vector<int32_t> hsrt = dget<int32_t>(sorted, (size_t)(Mw * K));
+                const std::vector<int32_t> heo = dget<int32_t>(eoff, (size_t)(w->nexp + 1));
+                std::vector<uint16_t> he((size_t)(Mw * K * ne), 0);
+                for (int64_t e = 0; e < w->nexp; ++e)
+                    for (int32_t q = heo[(size_t)e]; q < heo[(size_t)e + 1]; ++q) {
+                        const int64_t u = hsrt[(size_t)q] / K;
+                        const int32_t gid = (int32_t)(w->rank * w->nexp + e);
+                        for (int64_t c = 0; c < ne; ++c)
+                            he[(size_t)(q * ne + c)] = h_to_bf16(ep_a2a_expert(
+                                (float)hx[(size_t)(u * ne + c)] * hs[(size_t)(u * ngrp + c / w->grp)], gid));
+                    }
+                dput_into(edn, he);
+            }
+            arrive();
+            if (w->rc == RAD_OK) {
+                if (!ok_rc(comb(Tl, Mw, f))) fail(RAD_E_STATE, "combine launch");
+                st_stream_sync(st);
+                w->y[f][(size_t)ci] = dget<uint16_t>(y, (size_t)(Tl * ne));
+            }
+        }
+        if (w->iters <= 0) continue;
+        /* Timing: warm, then `iters` back to back with no host step between. */
+        auto timed = [&](auto&& body) -> double {
+            arrive();
+            if (w->rc != RAD_OK) { arrive(); return 0.0; }
+            for (int i = 0; i < 20; ++i) body();
+            st_stream_sync(st);
+            arrive();
+            hipEvent_t e0, e1;
+            st_ev_create(&e0); st_ev_create(&e1);
+            st_ev_record(e0, st);
+            for (int i = 0; i < w->iters; ++i) body();
+            st_ev_record(e1, st);
+            st_ev_sync(e1);
+            float ms = 0.0f;
+            st_ev_elapsed(&ms, e0, e1);
+            st_ev_destroy(e0); st_ev_destroy(e1);
+            return (double)ms * 1000.0 / w->iters;
+        };
+        for (int f = 0; f < 2; ++f) {
+            w->t_pair[f][(size_t)ci] = timed([&] { disp(Tl, Mw, f); comb(Tl, Mw, f); });
+            w->t_disp[f][(size_t)ci] = timed([&] { disp(Tl, Mw, f); });
+            w->t_comb[f][(size_t)ci] = timed([&] { comb(Tl, Mw, f); });
+        }
+        want_tl = true;
+        (void)timed([&] { disp(Tl, Mw, 1); });
+        want_tl = false;
+        w->tl[(size_t)ci] = dget<long long>(tlbuf, 6);
+        if (ai) {
+            int64_t tmax = 0;
+            for (int64_t v : Ts) tmax = std::max(tmax, v);
+            const int64_t n = ne * std::max<int64_t>(tmax, 1);
+            std::vector<RadParam> p = pa;
+            p[1] = PI("numel", n);
+            w->t_ar[(size_t)ci] = timed([&] {
+                RadTensor t[2] = { T(y, RAD_BF16, { n }), T(y, RAD_BF16, { n }) };
+                RadArgs a; std::memset(&a, 0, sizeof(a));
+                a.t = t; a.n_t = 2; a.p = p.data(); a.n_p = (int)p.size();
+                a.instance = ai; a.rank = w->rank; a.world_size = w->world;
+                w->ar->launch(&a, st);
+            });
+        }
+    }
+    arrive();
+    if (st) st_stream_sync(st);
+    if (di) w->disp->fini(di);
+    if (cinst) w->comb->fini(cinst);
+    if (ai && w->ar->fini) w->ar->fini(ai);
+    if (tlbuf) (void)hipFree(tlbuf);
+    for (void* p : { x, sc, ids, ew, rx, rs, sorted, eoff, ecnt, rew, meta, edn, sh, sg, y })
+        if (p) (void)hipFree(p);
+    if (st) (void)hipStreamDestroy(st);
+}
+
+/* The host model of one rank's output row: the routed sum over every expert the token chose (each
+ * expert's row rounded to bf16 as the GEMM stores it) plus the gated shared arm. */
+static float ep_a2a_ref(const EpA2aIn& in, int64_t t, int64_t c, int64_t ne, int64_t ngrp,
+                        int64_t grp, int64_t K) {
+    const float xv = (float)in.x[(size_t)(t * ne + c)] * in.scale[(size_t)(t * ngrp + c / grp)];
+    float routed = 0.0f;
+    for (int64_t k = 0; k < K; ++k)
+        routed += in.ew[(size_t)(t * K + k)] *
+                  h_bf16(h_to_bf16(ep_a2a_expert(xv, in.ids[(size_t)(t * K + k)])));
+    const float g = 1.0f / (1.0f + std::exp(-h_bf16(in.sg[(size_t)t])));
+    return routed + h_bf16(in.sh[(size_t)(t * ne + c)]) * g;
+}
+
+static void ep_a2a_case(const Plugin& pl, const std::vector<int>& devs, int world,
+                        int64_t ne, int64_t nexp, int64_t K, const char* label) {
+    char dn[64], cn[64];
+    std::snprintf(dn, sizeof dn, "ep_a2a_dispatch_%drank", world);
+    std::snprintf(cn, sizeof cn, "ep_a2a_combine_%drank", world);
+    FIND_ROW_OR_RETURN(drow, pl, dn);
+    FIND_ROW_OR_RETURN(crow, pl, cn);
+    std::vector<int> use;
+    if (const char* e = std::getenv("R4D_EP_A2A_DEVS")) {
+        for (const char* q = e; *q;) {
+            const int i = std::atoi(q);
+            if (i >= 0 && i < (int)devs.size()) use.push_back(devs[(size_t)i]);
+            while (*q && *q != ',') ++q;
+            if (*q == ',') ++q;
+        }
+    } else {
+        use = devs;
+    }
+    if ((int)use.size() < world) { skip(dn, "fewer cards than ranks"); return; }
+    use.resize((size_t)world);
+    if (!ar_peer_path_ok(use, world)) { skip(dn, "no peer path between the cards (device.p2p)"); return; }
+    const char* bench = std::getenv("R4D_EP_A2A_BENCH");
+    const int iters = bench ? std::max(0, std::atoi(bench)) : 0;
+    const RadKernelInfo* arow = nullptr;
+    if (iters > 0) {
+        char an[64];
+        std::snprintf(an, sizeof an, "ar_oneshot_%drank_exact", world);
+        arow = find(pl, an);
+    }
+
+    /* Rows per rank: decode (one group busy, the other idle; then both), MTP verify heights, a
+     * prefill chunk on one side, and sizes past the one-block forms' bound. */
+    std::vector<EpA2aCase> cases;
+    auto add = [&](std::vector<int64_t> two) {
+        std::vector<int64_t> v((size_t)world, 0);
+        for (int r = 0; r < world; ++r) v[(size_t)r] = two[(size_t)(r % 2)] + (r >= 2 ? 1 : 0) * (two[(size_t)(r % 2)] > 0 ? 1 : 0);
+        cases.push_back({ v });
+    };
+    add({ 1, 0 }); add({ 0, 1 }); add({ 1, 1 }); add({ 4, 0 }); add({ 4, 4 }); add({ 8, 3 });
+    add({ 16, 16 }); add({ 32, 0 }); add({ 33, 31 }); add({ 64, 64 }); add({ 200, 300 });
+    const int64_t slot_tok = 640;
+
+    std::barrier<> bar(world);
+    std::vector<EpA2aRank> w((size_t)world);
+    for (int r = 0; r < world; ++r) {
+        EpA2aRank& x = w[(size_t)r];
+        x.disp = drow; x.comb = crow; x.ar = arow;
+        x.rank = r; x.world = world; x.dev = use[(size_t)r];
+        x.ne = ne; x.nexp = nexp; x.K = K; x.grp = 128; x.slot_tok = slot_tok;
+        x.cases = &cases; x.bar = &bar; x.iters = iters;
+    }
+    std::vector<std::thread> th;
+    for (int r = 0; r < world; ++r) th.emplace_back(ep_a2a_worker, &w[(size_t)r]);
+    for (std::thread& t : th) t.join();
+    for (const EpA2aRank& x : w)
+        ok(fmt("%s rank %d: init and launches", label, x.rank).c_str(), x.rc == RAD_OK, x.err);
+    for (const EpA2aRank& x : w) if (x.rc != RAD_OK) return;
+
+    const int64_t ngrp = ne / 128;
+    int64_t diff_bits = 0, bad_ref = 0, rows = 0;
+    double worst = 0.0;
+    for (int ci = 0; ci < (int)cases.size(); ++ci) {
+        for (int r = 0; r < world; ++r) {
+            const int64_t T = cases[(size_t)ci].Ts[(size_t)r];
+            const EpA2aIn in = ep_a2a_inputs(r, ci, T, ne, ngrp, K, world * nexp);
+            const std::vector<uint16_t>& y0 = w[(size_t)r].y[0][(size_t)ci];
+            const std::vector<uint16_t>& y1 = w[(size_t)r].y[1][(size_t)ci];
+            rows += T;
+            int64_t cd = 0, cb = 0, cb1 = 0, row0 = -1;
+            for (int64_t i = 0; i < T * ne; ++i) {
+                if (y0[(size_t)i] != y1[(size_t)i]) { ++cd; if (row0 < 0) row0 = i / ne; }
+                const float ref = ep_a2a_ref(in, i / ne, i % ne, ne, ngrp, 128, K);
+                const double d = std::fabs((double)h_bf16(y0[(size_t)i]) - ref) / (1.0 + std::fabs(ref));
+                const double d1 = std::fabs((double)h_bf16(y1[(size_t)i]) - ref) / (1.0 + std::fabs(ref));
+                worst = std::max(worst, std::max(d, d1));
+                if (!(d <= 0.03)) ++cb;
+                if (!(d1 <= 0.03)) ++cb1;
+            }
+            diff_bits += cd; bad_ref += cb + cb1;
+            if (cd || cb || cb1)
+                std::printf("    case %d rank %d (%lld rows): %lld differ from row %lld; off the model: wide %lld, one-block %lld\n",
+                            ci, r, (long long)T, (long long)cd, (long long)row0, (long long)cb, (long long)cb1);
+        }
+    }
+    ok(fmt("%s: the one-block forms match the wide forms bit for bit (%lld rows over %zu cases)",
+           label, (long long)rows, cases.size()).c_str(), diff_bits == 0,
+       fmt("%lld bf16 values differ", (long long)diff_bits));
+    ok(fmt("%s: the routed sum + gated shared arm matches the host model", label).c_str(),
+       bad_ref == 0, fmt("%lld values off, worst relative %.4f", (long long)bad_ref, worst));
+
+    if (iters <= 0) return;
+    std::printf("    %-12s %10s %10s %10s %10s %10s %10s %10s\n", "rows/rank", "pair old", "pair new",
+                "disp old", "disp new", "comb old", "comb new", "AR");
+    for (int ci = 0; ci < (int)cases.size(); ++ci) {
+        auto mx = [&](const std::vector<double> EpA2aRank::*v, int f) {
+            double m = 0.0;
+            for (const EpA2aRank& x : w) m = std::max(m, f < 0 ? (x.*v)[(size_t)ci] : 0.0);
+            return m;
+        };
+        auto mf = [&](std::vector<double> (EpA2aRank::*v)[2], int f) {
+            double m = 0.0;
+            for (const EpA2aRank& x : w) m = std::max(m, (x.*v)[f][(size_t)ci]);
+            return m;
+        };
+        std::string rs;
+        for (int64_t v : cases[(size_t)ci].Ts) rs += (rs.empty() ? "" : "/") + std::to_string(v);
+        std::printf("    %-12s %8.1fus %8.1fus %8.1fus %8.1fus %8.1fus %8.1fus %8.1fus\n", rs.c_str(),
+                    mf(&EpA2aRank::t_pair, 0), mf(&EpA2aRank::t_pair, 1),
+                    mf(&EpA2aRank::t_disp, 0), mf(&EpA2aRank::t_disp, 1),
+                    mf(&EpA2aRank::t_comb, 0), mf(&EpA2aRank::t_comb, 1),
+                    mx(&EpA2aRank::t_ar, -1));
+        for (const EpA2aRank& x : w) {
+            const std::vector<long long>& t = x.tl[(size_t)ci];
+            if (t[5] <= t[0]) continue;
+            std::printf("      rank %d one-block dispatch (us): route %.1f push %.1f handshake %.1f receive %.1f sort %.1f\n",
+                        x.rank, (t[1] - t[0]) / 100.0, (t[2] - t[1]) / 100.0, (t[3] - t[2]) / 100.0,
+                        (t[4] - t[3]) / 100.0, (t[5] - t[4]) / 100.0);
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ the two-rank all-gather */
 /* The payload is what the vocab-parallel sampler gathers: (u32 global token id, f32 logit) pairs.
  * A token id's bit pattern read as f32 is a denormal, so an all-gather emulated by an all-reduce
@@ -43362,6 +43751,19 @@ static void device_phase(const Plugin& pl) {
         if (!g_case) std::printf("\ncross-rank, beside compute (overlap 1)\n");
         std::printf("  ar_oneshot_2rank_exact_lane\n");
         ar_two_rank_sweep(pl, devs, "ar_oneshot_2rank_exact_lane");
+    }
+    /* The expert all-to-all at the DP-attention MoE's shapes: Qwen4-35B (128 experts a rank of
+     * 256, top 8) and QFN (256 of 512, top 10) over two ranks, and Qwen4 over four. */
+    for (const int world : { 2, 4 }) {
+        char dn[64], cn[64];
+        std::snprintf(dn, sizeof dn, "ep_a2a_dispatch_%drank", world);
+        std::snprintf(cn, sizeof cn, "ep_a2a_combine_%drank", world);
+        const bool on = sel(dn) || sel(cn);
+        if (!on) continue;
+        if (!g_case) std::printf("\nexpert all-to-all, %d ranks\n", world);
+        std::printf("  %s + %s\n", dn, cn);
+        ep_a2a_case(pl, devs, world, 2048, 256 / world, 8, world == 2 ? "ep2 qwen4" : "ep4 qwen4");
+        if (world == 2) ep_a2a_case(pl, devs, world, 2560, 256, 10, "ep2 qfn");
     }
     for (const char* base : { "ar_mhc_post_3rank", "ar_mhc_post_4rank" }) {
         for (const std::string& n : { std::string(base), std::string(base) + "_host" }) {
