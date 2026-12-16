@@ -967,13 +967,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
         }
     }
-    /* ---- the stage's layers. The default split gives the first stage one layer more than half
-     * (21 of 40, 25 of 48): the last stage also runs the output connection, the lm_head, the
-     * sampler and the MTP head. --pp-split overrides it. */
+    /* ---- the stage's layers. The default split is even (20,20 of 40, 24,24 of 48): the last
+     * stage's head and sampler are offset by the first stage's embedding and n-gram embedding.
+     * On Qwen4-35B (4x R9700, 32K prefill) 20,20 took 1.60 s, 19,21 1.64 s, 21,19 1.65 s and
+     * 22,18 1.71 s; decode at one stream was the same for all. --pp-split overrides it. */
     m.lo = 0;
     m.hi = g.n_layer;
     if (m.pp > 1) {
-        int64_t l0 = (g.n_layer + 1) / 2 + 1;
+        int64_t l0 = g.n_layer / 2;
         if (ctx->pp_split0 > 0) {
             if ((int64_t)ctx->pp_split0 + ctx->pp_split1 != g.n_layer) {
                 fprintf(stderr, "radiance: qwen4exp: --pp-split %d,%d does not cover the model's "
