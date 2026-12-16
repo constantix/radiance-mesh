@@ -2540,7 +2540,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
     }
 
     if (m.dp_attn && T == 0) {
-        if (batch->draft_pass != 0) return;
+        /* An idle group's draft pass joins only the head's expert all-to-all, which runs when any
+         * group's head has rows for it (MoeQ::step_rows). */
+        if (batch->draft_pass != 0) {
+            if (m.have_mtp && !m.have_df) m.mtp.mlp.step_rows(c, 0);
+            return;
+        }
         for (const Layer& l : m.layers) l.mlp.step(c, batch);
         return;
     }
