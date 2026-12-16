@@ -1025,14 +1025,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
         }
     }
-    /* ---- the stage's layers. The default split is even (20,20 of 40, 24,24 of 48): the last
-     * stage's head and sampler are offset by the first stage's embedding and n-gram embedding.
-     * On Qwen4-35B (4x R9700, 32K prefill) 20,20 took 1.60 s, 19,21 1.64 s, 21,19 1.65 s and
-     * 22,18 1.71 s; decode at one stream was the same for all. --pp-split overrides it. */
+    /* ---- the stage's layers. Without a drafter the default split is even (20,20 of 40, 24,24
+     * of 48): the last stage's head and sampler are offset by the first stage's embedding and
+     * n-gram embedding. On Qwen4-35B (4x R9700, 32K prefill) 20,20 took 1.60 s, 19,21 1.64 s,
+     * 21,19 1.65 s and 22,18 1.71 s; decode at one stream was the same for all.
+     *
+     * With the MTP head drafting, stage 0 takes two layers more (22,18 / 26,22). The last stage
+     * also runs every draft round (the MTP layer and the head), about a third more kernel time
+     * than stage 0 at eight streams, so under decode lanes it was busy 95% of the time and
+     * stage 0 70%. Two layers measured best on both models: Qwen4-35B C=32 decode 2885 tok/s
+     * against 2699 at 20,20, and QFN C=8 893 against 830. Prefill pays: 32K takes 7% longer
+     * (1.75 s against 1.63 s). --pp-split overrides either default. */
     m.lo = 0;
     m.hi = g.n_layer;
     if (m.pp > 1) {
-        int64_t l0 = g.n_layer / 2;
+        const bool mtp_drafts = rad_ctx_draft_head(ctx) &&
+            meta_int2(meta, "qwen4exp.mtp_num_hidden_layers", "mtp_num_hidden_layers", 0) > 0;
+        int64_t l0 = g.n_layer / 2 + (mtp_drafts ? 2 : 0);
         if (ctx->pp_split0 > 0) {
             if ((int64_t)ctx->pp_split0 + ctx->pp_split1 != g.n_layer) {
                 fprintf(stderr, "radiance: qwen4exp: --pp-split %d,%d does not cover the model's "
@@ -1053,9 +1062,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.ple_at = m.ple_layer;
         if (!m.first) m.ple_layer = -1;   /* the first stage's */
         if (!ctx->shape_probe && ctx->rank % gctx.world_size == 0)
-            rad_note(b, "pipeline stage %d of %d: layers [%lld, %lld)%s", m.stage, m.pp,
+            rad_note(b, "pipeline stage %d of %d: layers [%lld, %lld)%s%s", m.stage, m.pp,
                      (long long)m.lo, (long long)m.hi,
-                     m.last ? " + output head and sampler" : " + embedding");
+                     m.last ? (mtp_drafts ? " + output head, sampler and MTP drafter"
+                                          : " + output head and sampler")
+                            : " + embedding",
+                     ctx->pp_split0 > 0 ? " (--pp-split)"
+                     : mtp_drafts ? " (default: stage 0 takes two layers more behind the MTP drafter)"
+                                  : " (default)");
     }
     {
         const int64_t budget = meta_int2(meta, "qwen4exp.indexer_budget", "indexer_budget", 0);
