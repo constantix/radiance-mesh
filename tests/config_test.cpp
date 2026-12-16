@@ -531,6 +531,8 @@ TEST(a_pipeline_needs_tp_a_multiple_of_pp_and_a_split_of_two) {
     CHECK(refused({ "--pp-split", "25,23", "--tp", "4" }));
     CHECK(refused({ "--pp", "2", "--tp", "4", "--pp-split", "25" }));
     CHECK(refused({ "--pp", "2", "--tp", "4", "--pp-split", "0,48" }));
+    CHECK(refused({ "--pp", "2", "--tp", "4", "--dp-attn" }));
+    CHECK(refused({ "--pp", "2", "--tp", "4", "--dp-size", "2" }));
     Config d;
     CHECK_EQ(parse({ "--pp", "2", "--tp", "4", "--pp-split", "25,23" }, &d), RAD_OK);
     CHECK_EQ(d.pp, 2);
