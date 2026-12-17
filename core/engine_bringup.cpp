@@ -647,14 +647,19 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     cfg_.embedding_host_mib = emb == TablePlacement::Ram ? align_up(emb_max, MiB) / MiB : 0;
 
     /* Encoder towers: on the card unless ram was named; then pinned or the server stops. Every rank
-     * pins a whole tower (encoders are not sharded). Decided before the n-gram table, whose tests
-     * need the final statics and the pools still to be allocated. A rank's tower bytes leave out
-     * the lookup tables the embedding pins (tower_pin_bytes); the pin, the card test below and
-     * the split in Engine::plan all read that figure. */
+     * that holds a tower pins a whole one (encoders are not sharded); under --pp only the first
+     * stage's ranks hold one, so the pin is the sum of the ranks' own, not --tp times the
+     * largest. Decided before the n-gram table, whose tests need the final statics and the pools
+     * still to be allocated. A rank's tower bytes leave out the lookup tables the embedding pins
+     * (tower_pin_bytes); the pin, the card test below and the split in Engine::plan all read that
+     * figure. */
     std::vector<int64_t> tower_bytes;
     for (const WeightFootprint& wf : wfs) tower_bytes.push_back(tower_pin_bytes(wf, emb));
-    int64_t tower_max = 0;
-    for (int64_t b : tower_bytes) tower_max = std::max(tower_max, b);
+    int64_t tower_max = 0, tower_pin = 0;
+    for (int64_t b : tower_bytes) {
+        tower_max = std::max(tower_max, b);
+        tower_pin += align_up(b, (int64_t)MiB);
+    }
     TablePlacement tw = cfg_.tower_placement;
     /* No tower to place: ram places nothing, as vram does, so a launcher's placement holds for a
      * text-only deployment (--mm-max-patches 0, which --pp requires) and for a text model. */
@@ -668,23 +673,28 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     }
     if (tw == TablePlacement::Ram) {
         std::string why;
-        const int64_t pin = (int64_t)cfg_.tp * align_up(tower_max, (int64_t)MiB);
-        if (!lockable_room(pin, pools_still + (int64_t)cfg_.tp * cfg_.embedding_host_mib * MiB,
+        if (!lockable_room(tower_pin, pools_still + (int64_t)cfg_.tp * cfg_.embedding_host_mib * MiB,
                            host_margin_bytes(), false, &why)) {
-            RAD_ERR("--vision-tower-placement ram: the encoder towers (%s a rank, pinned on every "
-                    "rank) cannot be held in host memory: %s. Use vram.", humanb(tower_max).c_str(),
-                    why.c_str());
+            RAD_ERR("--vision-tower-placement ram: the encoder towers (%s a rank, %s pinned in "
+                    "all) cannot be held in host memory: %s. Use vram.", humanb(tower_max).c_str(),
+                    humanb(tower_pin).c_str(), why.c_str());
             return RAD_E_NOMEM;
         }
     }
     cfg_.tower_resolved = tw;
+    /* Config's figure is the largest rank's; each rank's own pool takes its own (rank_cfg_). */
     cfg_.tower_host_mib = tw == TablePlacement::Ram ? align_up(tower_max, MiB) / MiB : 0;
+    tower_rank_mib_.assign(tower_bytes.size(), 0);
+    if (tw == TablePlacement::Ram)
+        for (size_t i = 0; i < tower_bytes.size(); ++i)
+            tower_rank_mib_[i] = align_up(tower_bytes[i], MiB) / MiB;
 
     TablePlacement ng = cfg_.ngram_placement;
     std::string ng_why;
     /* The fastest tier with room: the card (every rank holds the whole table), then a RAM copy,
      * then the container. */
-    const int64_t still = (int64_t)cfg_.tp * cfg_.host_pool_total_mib() * MiB +
+    const int64_t still = (int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib) * MiB +
+                          (tw == TablePlacement::Ram ? tower_pin : 0) +
                           cfg_.prefix_cache_mib * MiB + host_late;
     int64_t need = align_up(ngram_bytes, (int64_t)2 << 20);
     const char* copy = ngram_device ? "a pinned copy the card reads" : "a locked copy";
@@ -834,14 +844,18 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     decide("--embedding-placement", table_placement_name(emb),
            emb_max > 0 ? fmt("the table is %s a rank: %s", humanb(emb_max).c_str(), emb_why.c_str())
                        : emb_why);
+    int tower_ranks = 0;
+    for (int64_t b : tower_bytes) tower_ranks += b > 0;
     if (tower_max > 0)
-        RAD_INFO("placement: encoder towers (%s a rank) %s%s", humanb(tower_max).c_str(),
+        RAD_INFO("placement: encoder towers (%s a rank, on %d of %zu ranks) %s%s",
+                 humanb(tower_max).c_str(), tower_ranks, tower_bytes.size(),
                  table_placement_name(tw),
                  tw == TablePlacement::Ram ? ": pinned in host memory, read over the link once an "
                                              "image, their VRAM the KV cache's"
                                            : " (default)");
     decide("--vision-tower-placement", tower_max > 0 ? table_placement_name(tw) : "n/a",
-           tower_max > 0 ? fmt("the towers are %s a rank", humanb(tower_max).c_str())
+           tower_max > 0 ? fmt("the towers are %s a rank, on %d of %zu ranks",
+                               humanb(tower_max).c_str(), tower_ranks, tower_bytes.size())
                          : std::string("this server declares no encoder tower"));
     has_ngram_ = ngram_bytes > 0;
     decide("--ngram-placement", ngram_bytes > 0 ? table_placement_name(ng) : "n/a",
@@ -2422,6 +2436,8 @@ int Engine::plan() {
          * from `wfs`), once where not (the n-gram table, read by every rank from one mapping). */
         std::vector<int64_t> emb_bytes;
         std::vector<WeightFootprint> wfs;
+        /* The encoders' program, which every rank's media staging follows (BatchBuilder). */
+        const Program& enc_prog = ranks_[(size_t)enc_rank()]->program;
         int64_t ngram_bytes = 0, kv_floor = 0;
         /* One checkpoint slot (every rank's shard) and the ranks' host activation arenas: pinned
          * after the tables are placed, outside every pool. */
@@ -2559,7 +2575,7 @@ int Engine::plan() {
                       : r->program.is_image_filter() ? gen::FilterDriver::device_bytes(r->program)
                       : r->program.is_shape_generator() ? gen::ShapeDriver::device_bytes(r->program)
                       : r->program.is_restoration()    ? gen::RestorationDriver::device_bytes(r->program, rad_tools_encode_geom(plugins_))
-                                                        : BatchBuilder::device_bytes(r->program, cfg_, kg);
+                                                        : BatchBuilder::device_bytes(r->program, cfg_, kg, &enc_prog);
             if (f.staging < 0) return RAD_E_INVAL;
             late_step_bytes_ = std::max(late_step_bytes_, f.staging);
             /* The step batch's pinned host staging: one ring for every rank (BatchBuilder::init),
@@ -2568,7 +2584,7 @@ int Engine::plan() {
                                       r->program.is_video_generator() || r->program.is_image_filter() ||
                                       r->program.is_shape_generator() || r->program.is_restoration());
             if (step_batch) {
-                const int64_t hb = BatchBuilder::host_bytes(r->program, cfg_, kg);
+                const int64_t hb = BatchBuilder::host_bytes(r->program, cfg_, kg, &enc_prog);
                 if (hb < 0) return RAD_E_INVAL;
                 late_step_host_bytes_ = std::max(late_step_host_bytes_, hb);
             }
@@ -2829,6 +2845,12 @@ int Engine::plan() {
          * unpaged bytes would otherwise be wasted. When all ranks cost the same, rank_cfg_ equals
          * cfg_. A qualifying rank that is not re-split is logged once with the reason. */
         rank_cfg_.assign(ranks_.size(), cfg_);
+        /* The towers each rank pins: none on a rank without one (a --pp last stage), which then
+         * places no tower at all (Planner::pin_towers). */
+        for (size_t i = 0; i < rank_cfg_.size() && i < tower_rank_mib_.size(); ++i) {
+            rank_cfg_[i].tower_host_mib = tower_rank_mib_[i];
+            if (tower_rank_mib_[i] == 0) rank_cfg_[i].tower_resolved = TablePlacement::Vram;
+        }
         kv_planned_tokens_ = 0;
         /* kMiB is shared in core/rad_internal.h. */
         int64_t kv_max = 0;
