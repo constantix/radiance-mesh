@@ -878,8 +878,9 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    towers live (the vision tower; the audio encoder too). ram\n"
                 "                                    pins them in host memory beside --host-pool-mib, read over\n"
                 "                                    the link once an image, and gives their VRAM to the KV\n"
-                "                                    cache. Without a tower (--mm-max-patches 0, --pp, a text\n"
-                "                                    model) either places nothing",
+                "                                    cache; under --pp only the first stage's ranks hold one.\n"
+                "                                    Without a tower (--mm-max-patches 0, a text model) either\n"
+                "                                    places nothing",
                 [](const char*, const char* v, Config* c, ParseCtx*) {
                     TablePlacement p;
                     if (!parse_table_placement(v, &p) || p == TablePlacement::Disk) {
