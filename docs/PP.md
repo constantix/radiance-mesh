@@ -260,9 +260,10 @@ be compared bit for bit. qwen4exp has no LoRA path, at any `--pp`.
 
 - **A long-prompt parity miss on the measuring rig was a card, not `--pp`.** A greedy request with a
   prompt of about 20K tokens came back different from one session to the next (the first token's
-  logprob −0.317 against −0.280, then a near-tied later token). Plain TP2 does the same on any pair
-  of cards that holds one particular card of that rig, and reproduces exactly on every pair that
-  does not (five sessions each). Its link and error counters are clean. That card is one of the
+  logprob −0.317 against −0.280, then a near-tied later token). That one card does the same with no
+  collective at all, serving alone (four sessions, four values), where another card repeats one
+  value exactly. Plain TP2 varies on every pair that holds it and is exact on every pair that does
+  not. Its link and error counters are clean. That card is one of the
   four a PP2 × TP2 run needs, so `--pp` cannot be checked on that prompt there. On it, a 4K-token
   prompt, short prompts and decode reproduce exactly and match TP2 bit for bit.
 - **Single-stream MTP decode trails TP2.** At C = 1 behind MTP, a step costs about 1 ms more than
