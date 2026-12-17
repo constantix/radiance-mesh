@@ -557,6 +557,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     m.pp);
             return RAD_E_UNSUPPORTED;
         }
+        /* Text only: the tower would run on the first stage beside a trunk split across both.
+         * Refused here, on every stage alike, before any stage declares its handoff (a stage that
+         * went on would fail its p2p rendezvous with the peer that stopped, and that error would
+         * be the one reported). */
+        if (VisionTower::present(meta) && ctx->max_enc_patches > 0) {
+            if (ctx->rank == 0)
+                fprintf(stderr, "radiance: qwen4exp: --pp %d serves text only and this model has a "
+                                "vision tower: pass --mm-max-patches 0\n", m.pp);
+            return RAD_E_UNSUPPORTED;
+        }
         gctx.world_size = rad_build_tp_inner(ctx);
         gctx.rank       = ctx->rank % gctx.world_size;
         m.stage = rad_build_pp_stage(ctx);
@@ -1577,13 +1587,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                   RAD_INT("vocab_offset", g.vocab_off)),
                        RAD_WEIGHTS(m.w_tok)),
                    {}, {m.a_x.x});
-    /* The encoder's rows overwrite the lookup before its reduction (see MediaRows). Not under a
-     * pipeline: the tower would run on the first stage beside a trunk split across both. */
+    /* The encoder's rows overwrite the lookup before its reduction (see MediaRows). Never under
+     * a pipeline (refused above). */
     m.media = VisionTower::present(meta) && ctx->max_enc_patches > 0;
-    if (m.media && m.pp > 1) {
-        fprintf(stderr, "radiance: qwen4exp: --pp serves text only; pass --mm-max-patches 0\n");
-        return RAD_E_UNSUPPORTED;
-    }
     if (m.media) RAD_ARCH_TRY(m.mrows.declare(b, T, g.n_embd, m.a_x.x));
     /* Always exact: this sums disjoint rows, a token's embedding coming from exactly one rank. */
     if (g.world > 1)

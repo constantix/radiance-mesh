@@ -643,17 +643,18 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     for (const WeightFootprint& wf : wfs) tower_bytes.push_back(tower_pin_bytes(wf, emb));
     int64_t tower_max = 0;
     for (int64_t b : tower_bytes) tower_max = std::max(tower_max, b);
-    const TablePlacement tw = cfg_.tower_placement;
+    TablePlacement tw = cfg_.tower_placement;
+    /* No tower to place: ram places nothing, as vram does, so a launcher's placement holds for a
+     * text-only deployment (--mm-max-patches 0, which --pp requires) and for a text model. */
+    if (tw == TablePlacement::Ram && tower_max == 0) {
+        RAD_WARN("--vision-tower-placement ram: %s, so there is no encoder tower to place and the "
+                 "option has no effect",
+                 cfg_.mm_max_patches == 0 ? "--mm-max-patches 0 asked for no media"
+                                          : "this model has no encoder tower (no weight its "
+                                            "architecture reads once per request)");
+        tw = TablePlacement::Vram;
+    }
     if (tw == TablePlacement::Ram) {
-        if (tower_max == 0) {
-            if (cfg_.mm_max_patches == 0)
-                RAD_ERR("--vision-tower-placement ram: --mm-max-patches 0 asked for no media, so "
-                        "this server declares no encoder tower to place");
-            else
-                RAD_ERR("--vision-tower-placement ram: this model has no encoder tower (no weight "
-                        "its architecture reads once per request)");
-            return RAD_E_INVAL;
-        }
         std::string why;
         const int64_t pin = (int64_t)cfg_.tp * align_up(tower_max, (int64_t)MiB);
         if (!lockable_room(pin, pools_still + (int64_t)cfg_.tp * cfg_.embedding_host_mib * MiB,

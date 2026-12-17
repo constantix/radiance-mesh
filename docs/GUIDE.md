@@ -137,7 +137,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `placement` | `auto` | `auto`, `vram`, or `expert_tiered` (heat-driven MoE expert offload) |
 | `host-pool-mib` | auto | Total pinned host RAM for tiered weights (split evenly across ranks) |
 | `weights-disk-tier` | `false` | Stream cold weights from disk (for models larger than VRAM + RAM) |
-| `vision-tower-placement` | `auto` | Set `ram` to keep vision/audio encoders in host RAM and free VRAM for KV |
+| `vision-tower-placement` | `vram` | Set `ram` to keep vision/audio encoders in host RAM and free VRAM for KV (`auto` = `vram`; a server without media, e.g. under `--pp`, places nothing either way) |
 | `num-speculative-tokens` | `auto` | Draft depth (`0` disables drafter; `auto` uses container's drafter) |
 | `draft-window` | `fixed` | `fixed` (deterministic) or `adaptive` speculative window (nondeterministic even at temperature 0 because verify width varies across steps) |
 | `checkpoint-draft-window` | `false` | Include a block drafter's sliding-window KV in linear-state checkpoints so prefix hits restore it instead of re-prefilling it |
