@@ -135,14 +135,25 @@ public:
      * programs. */
     bool derives_conv_state_index() const { return derives_conv_state_index_; }
 
-    /* Bytes init() allocates on each rank's card (the step slab and, with an encoder, the media
-     * regions), computed without allocating, for the VRAM budget. -1 if init() would refuse. */
-    static int64_t device_bytes(Program& prog, const Config& cfg, const KVGeom& kvg);
+    /* Bytes init() allocates on `prog`'s rank's card (the step slab and, with an encoder, the
+     * media regions), computed without allocating, for the VRAM budget. -1 if init() would refuse.
+     * `media` is the program that declares the deployment's encoders when it is another rank's
+     * (under --pp the first stage's): every rank stages a step's encoder rows, only one that
+     * declares an encoder an encoder pass's input. Null: `prog`. */
+    static int64_t device_bytes(Program& prog, const Config& cfg, const KVGeom& kvg,
+                                const Program* media = nullptr);
     /* Pinned host bytes init() reserves (the staging ring and the media regions' host mirrors),
      * computed the same way, for the host memory still to be allocated when bring-up sizes what
      * it pins (checkpoint slots, tables). On unified memory these are the card's own pages.
-     * -1 if init() would refuse. */
-    static int64_t host_bytes(Program& prog, const Config& cfg, const KVGeom& kvg);
+     * -1 if init() would refuse. `media` as for device_bytes. */
+    static int64_t host_bytes(Program& prog, const Config& cfg, const KVGeom& kvg,
+                              const Program* media = nullptr);
+    /* Whether the image encoder attends both ways within a media run (RadEncoderDecl::
+     * bidirectional), so the scheduler keeps a run in one chunk. */
+    bool enc_bidirectional() const { return bidi_on_; }
+    static bool declares_encoder(const Program& p) {
+        return p.encoder.modalities != 0 || p.audio_encoder.modalities != 0;
+    }
 
     /* Cause of a null return from build(): status == RAD_OK means the plan was empty (nothing to
      * do); status < 0 means staging failed. When seq != 0 the failure belongs to that single
@@ -347,6 +358,9 @@ private:
     };
 
     Program*      prog_ = nullptr;
+    /* The program that declares the encoders: the first rank's that does, else init()'s. Under
+     * --pp the last stage (rank 0's) declares no tower, so its program is not the one to ask. */
+    const Program* enc_prog_ = nullptr;
     Config        cfg_{};
     ChunkGeometry geo_{};
     KVGeom        kvgeom_{};

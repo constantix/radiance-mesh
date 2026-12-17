@@ -11,7 +11,9 @@
  * pass when they fit. An audio clip is one segment of the audio encoder, whose passes are separate.
  *
  * Every rank runs the whole tower from its own copy of the patches: every rank embeds every token,
- * so this costs compute per card instead of a transfer between them.
+ * so this costs compute per card instead of a transfer between them. Under --pp only the first
+ * stage embeds, so only its ranks hold a tower and run the pass; the rows reach the last stage's
+ * ranks with the steps, as host memory, like every rank's (its draft head embeds tokens too).
  */
 #include "engine_priv.h"
 
@@ -64,7 +66,8 @@ int Engine::run_encodes() {
         }
     };
 
-    Rank& r0 = *ranks_[0];
+    /* The rank the pass is read back from (rank 0's, or the first stage's under --pp). */
+    Rank& r0 = *ranks_[(size_t)enc_rank()];
     const Program& prog = r0.program;
 
     /* Diagnostic: RADIANCE_DEBUG_MM_BUFFERS names encoder buffers (comma separated, with an
@@ -269,16 +272,25 @@ int Engine::run_encodes() {
                     enc_name.c_str());
             return RAD_E_STATE;
         }
-        /* kIssueModel: the pass only, with no sampler and no tiering tick. */
+        /* kIssueModel: the pass only, with no sampler and no tiering tick. Under --pp to the first
+         * stage alone: the last stage declares no tower. Nothing is in flight on the host's side
+         * here (the step loop encodes only with no step issued ahead, and a pipeline's halves are
+         * finished by then), and the last stage's stream may still be running its half of the
+         * step before, which this pass neither reads nor writes. */
+        const int enc_stage = cfg_.pp > 1 ? 0 : -1;
         issue_what_.store(kIssueModel, std::memory_order_release);
+        issue_stage_.store(enc_stage, std::memory_order_release);
         step_batch_.store(b, std::memory_order_release);
         barrier_->arrive_and_wait();
         barrier_->arrive_and_wait();
+        issue_stage_.store(-1, std::memory_order_release);
         auto finish_copies = [&](int first_error) {
             /* Never release a request's destinations or tp_lock while GPU work from this pass can
-             * still be running, even after an error. */
+             * still be running, even after an error. The ranks that ran it: every rank, or the
+             * first stage's. */
             int fence_error = RAD_OK;
             for (auto& rk : ranks_) {
+                if (enc_stage >= 0 && pp_stage(rk->index) != enc_stage) continue;
                 const int status = rad_stream_sync(rk->ctx.stream());
                 if (status < 0 && fence_error == RAD_OK) fence_error = status;
             }

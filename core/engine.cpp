@@ -2066,8 +2066,10 @@ int Engine::step_loop() {
             tp_lock.reset();
         }
         /* Encode at most one pass of media for waiting requests while nothing is in flight and
-         * decode interleave is not holding prefill/encode work back. */
-        if (!ahead && sched_.encode_due()) {
+         * decode interleave is not holding prefill/encode work back. Under --pp a half-issued step
+         * (pp_pend_, pp_early_) is in flight too; issue_ahead finishes either before it returns
+         * no step, so these are null whenever `ahead` is. */
+        if (!ahead && !pp_pend_ && !pp_early_ && sched_.encode_due()) {
             if (const int es = run_encodes(); es < 0) return fail_loop(es);
         }
         if (!ahead) {
