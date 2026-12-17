@@ -228,6 +228,46 @@ Media input (pass `--mm-max-patches 0`), DFlash2 / block drafters, tree drafters
 other than 2 (qwen4exp only). `--pp` and DP attention (`--dp-attn`, `--dp-size`) are
 exclusive meshes: the config refuses the pair.
 
+## Long prefill
+
+The setup is Qwen4-35B, a 109K-token prompt, one stream, and a launcher that spans prefill steps
+(`--prefill-span 8 --prefill-span-pass step --prefill-span-first on`) behind the MTP drafter.
+Under it TP2 prefills at 14.5K tok/s. PP2 × TP2 runs at 24.7K with the defaults: the MTP split
+22,18 and `--max-num-batched-tokens 8192`.
+
+**Where the defaults lose time** (rocprofv3, one request):
+- **Stage balance.** Stage 0 is busy 89% of the time and stage 1 74%. Stage 0 runs two layers
+  more for the drafter's sake, so it launches about 20% more kernels.
+- **The bubble.** While the last step crosses stage 1, stage 0 idles; that is about 6% here.
+
+**What does not help:**
+- The all-reduces are about a fifth of a stage's time. They are the coded, staged one-shot,
+  already link-bound.
+- A tapered tail (smaller last steps) changes nothing. With two stages taking a step in the same
+  time, a prompt takes the sum of its steps plus its *largest* step, in whatever order the
+  steps come.
+
+**What helps: smaller and balanced steps**
+
+| `--pp-split` | 2048 | 4096 | 6144 | 8192 | 16384 |
+|---|---|---|---|---|---|
+| 22,18 (MTP default) | | 25.4K | | 24.7K | 23.6K |
+| 20,20 | 26.4K | **27.1K** | 26.9K | 26.3K | |
+
+Other splits at 8192: 21,19 gives 25.7K, 19,21 25.9K, and 18,22 24.9K.
+
+`--pp-split 20,20 --max-num-batched-tokens 4096` reaches 27.1K tok/s, 1.88× TP2. Under these
+two flags:
+- C = 1 decode behind the MTP drafter stays at 318–320 tok/s (fixed draft window).
+- C = 8 is within run-to-run noise.
+- The KV pool is the same size.
+
+For many streams, keep the drafter's default split: 22,18 measured 7% faster C = 32 decode
+(above).
+
+Even with perfect balance and no bubble, a stage's busy time bounds this prompt at about 30K
+tok/s. Going past that needs less work a token, which TP2 would gain from as well.
+
 ## Options under `--pp`
 
 Each of these was served under `--pp 2 --tp 2` and gave the same six greedy texts as the plain PP
