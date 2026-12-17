@@ -306,6 +306,12 @@ be compared bit for bit. qwen4exp has no LoRA path, at any `--pp`.
   not. Its link and error counters are clean. That card is one of the
   four a PP2 × TP2 run needs, so `--pp` cannot be checked on that prompt there. On it, a 4K-token
   prompt, short prompts and decode reproduce exactly and match TP2 bit for bit.
-- **Single-stream MTP decode trails TP2.** At C = 1 behind MTP, a step costs about 1 ms more than
-  on TP2 (8.95 against 7.96 ms on Qwen4-35B: 322 against 362 tok/s) with the same steps, drafts
-  and acceptance, whatever the split. Spec 0 is level (186 tok/s on both).
+- **Single-stream MTP decode trails TP2 under dynamic clocks.** At C = 1 behind MTP, a step costs
+  about 1 ms more than on TP2 (8.95 against 7.96 ms on Qwen4-35B: 322 against 362 tok/s) with the
+  same steps, drafts and acceptance, whatever the split. Spec 0 is level (186 tok/s on both).
+  `rocprofv3` traces and a TP2 check on the stage-0 card pair alone (which matches TP2 at 361.8
+  tok/s) trace the gap to GPU power management: at C = 1 with MTP, stage 1 stays 100% busy (its
+  `p2p_recv` spins while waiting for stage 0, so every stage-1 kernel runs at TP2 speed), whereas
+  stage 0 sits idle for ~4.7 ms each step behind stage 1 + 4 draft rounds and downclocks / enters
+  GFXOFF under default DPM (`auto`), slowing stage-0 kernels by 30–75%. From C = 4 up, decode lanes
+  keep both stages busy without multi-millisecond idle gaps and the penalty disappears.
