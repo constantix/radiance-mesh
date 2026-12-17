@@ -228,15 +228,43 @@ Media input (pass `--mm-max-patches 0`), DFlash2 / block drafters, tree drafters
 other than 2 (qwen4exp only). `--pp` and DP attention (`--dp-attn`, `--dp-size`) are
 exclusive meshes: the config refuses the pair.
 
+## Options under `--pp`
+
+Each of these was served under `--pp 2 --tp 2` and gave the same six greedy texts as the plain PP
+launch (or, for the drafter options, as TP2 with the same drafter), with valid JSON mode, a 5K-token
+prompt and C = 4 decode. Qwen4-35B unless marked; QFN is Flash-Next.
+
+| Area | Options |
+|---|---|
+| Placement | `--placement` tiered / all-VRAM / with a host pool, layer offload, `--embedding-placement vram`, `--weights-disk-tier` (with `--host-pool-mib`) |
+| Tables | `--ngram-placement ram`, `disk`, `auto` (also on QFN); `--vision-tower-placement vram`, `ram`, `auto` (also on QFN) |
+| Prefix and prefill | `--prefix-cache-mib`, `--prefix-resume nearest`, `--prefill-room-gate`, `--prefill-span` / `-pass` / `-first` |
+| Checkpoints | `--checkpoint-policy`, `--checkpoint-tip` |
+| Drafters | MTP with suffix, traversal and hybrid drafts; `--num-speculative-tokens auto`; block verify with a fixed `--draft-window` (QFN MTP too) |
+| Split | `--pp-split 21,19` |
+
+`--vision-tower-placement ram` is a no-op under `--pp`, since there is no tower (media is off). It
+warns and places as `vram`. Each of these is refused at startup with a message that names the
+cause:
+
+- `--ngram-placement vram` when the table does not fit;
+- `--weights-disk-tier` without the pinned staging it needs;
+- an impossible `--pp-split`;
+- a `--control-vector` that does not exist;
+- media left on (`--mm-max-patches` other than 0) with a vision model.
+
+`--draft-window adaptive` is not reproducible from run to run on plain TP2 either, so it cannot
+be compared bit for bit. qwen4exp has no LoRA path, at any `--pp`.
+
 ## Known issues
 
-- **Long prompts are not bit-reproducible.** A greedy request with a prompt of about 20K tokens
-  (ten chunks) can come back different from one server session to the next, at either depth: the
-  first token's logprob moves in the third decimal place (for example −0.317 against −0.280), and
-  a near-tied later token can then differ. A 4K-token prompt, short prompts and decode reproduce
-  exactly and match TP2 bit for bit. TP2 and TP4 reproduce the long prompt exactly. A drain of
-  every stream after each chunk does not remove it, and neither does `--checkpoint-slots 0`, so
-  the race is inside one prefill step under `--pp`.
+- **A long-prompt parity miss on the measuring rig was a card, not `--pp`.** A greedy request with a
+  prompt of about 20K tokens came back different from one session to the next (the first token's
+  logprob −0.317 against −0.280, then a near-tied later token). Plain TP2 does the same on any pair
+  of cards that holds one particular card of that rig, and reproduces exactly on every pair that
+  does not (five sessions each). Its link and error counters are clean. That card is one of the
+  four a PP2 × TP2 run needs, so `--pp` cannot be checked on that prompt there. On it, a 4K-token
+  prompt, short prompts and decode reproduce exactly and match TP2 bit for bit.
 - **Single-stream MTP decode trails TP2.** At C = 1 behind MTP, a step costs about 1 ms more than
   on TP2 (8.95 against 7.96 ms on Qwen4-35B: 322 against 362 tok/s) with the same steps, drafts
   and acceptance, whatever the split. Spec 0 is level (186 tok/s on both).

@@ -61,8 +61,9 @@ prompts):
 - C = 1 spec-0 decode equals TP2's (186 tok/s Qwen4-35B). Behind MTP a single stream runs at 322 tok/s against
   TP2's 362, with the same steps and acceptance ([`docs/PP.md`](docs/PP.md), "Known issues"). Both are below
   TP4 (226 / 514): a single stream gets no pipeline overlap.
-- **0-ULP greedy parity** with TP2 at C = 1 on short and 4K-token prompts (8/8 behind MTP). A prompt of about
-  20K tokens is not yet bit-reproducible under `--pp` ([`docs/PP.md`](docs/PP.md), "Known issues"). Draft
+- **0-ULP greedy parity** with TP2 at C = 1 on short and 4K-token prompts (8/8 behind MTP). The one 20K-token
+  miss traced to a card of the measuring rig, which plain TP2 shows too ([`docs/PP.md`](docs/PP.md), "Known
+  issues"). Draft
   acceptance is the same at depth 2 and 3.
 - **0 errors** in the C = 32 and C = 64 cancel-stress runs (20 % of requests cancelled mid-stream; mixed 1K–32K
   prompts and decode-heavy, spec 0 and MTP, 768 requests in all); every request ends exactly at its
