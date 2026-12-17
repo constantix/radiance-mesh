@@ -1346,6 +1346,23 @@ TEST(the_embedding_is_ram_or_vram_and_the_ngram_table_takes_four) {
     CHECK_EQ(parse({ "--ngram-placement" }, &c), RAD_E_INVAL);
 }
 
+/* The encoder towers: vram (the default, which auto names too) or ram; never disk. Whether there
+ * is a tower to place is Engine::plan's question, which places nothing either way without one. */
+TEST(the_encoder_towers_are_vram_or_ram_and_auto_is_vram) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK(d.tower_placement == TablePlacement::Vram);
+    Config a;
+    CHECK_EQ(parse({ "--vision-tower-placement", "auto" }, &a), RAD_OK);
+    CHECK(a.tower_placement == TablePlacement::Vram);
+    Config r;
+    CHECK_EQ(parse({ "--vision-tower-placement", "ram", "--mm-max-patches", "0" }, &r), RAD_OK);
+    CHECK(r.tower_placement == TablePlacement::Ram);
+    Config b;
+    for (const char* bad : { "disk", "RAM", "host", "" })
+        CHECK_EQ(parse({ "--vision-tower-placement", bad }, &b), RAD_E_INVAL);
+}
+
 /* ram=DIR is ram whose pinned copy is a shared file in DIR; a later plain placement drops the
  * directory, and no other tier takes one. */
 TEST(the_ngram_table_takes_a_directory_for_a_shared_ram_copy) {
