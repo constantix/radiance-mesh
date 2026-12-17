@@ -557,16 +557,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     m.pp);
             return RAD_E_UNSUPPORTED;
         }
-        /* Text only: the tower would run on the first stage beside a trunk split across both.
-         * Refused here, on every stage alike, before any stage declares its handoff (a stage that
-         * went on would fail its p2p rendezvous with the peer that stopped, and that error would
-         * be the one reported). */
-        if (VisionTower::present(meta) && ctx->max_enc_patches > 0) {
-            if (ctx->rank == 0)
-                fprintf(stderr, "radiance: qwen4exp: --pp %d serves text only and this model has a "
-                                "vision tower: pass --mm-max-patches 0\n", m.pp);
-            return RAD_E_UNSUPPORTED;
-        }
         gctx.world_size = rad_build_tp_inner(ctx);
         gctx.rank       = ctx->rank % gctx.world_size;
         m.stage = rad_build_pp_stage(ctx);
@@ -1587,8 +1577,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                   RAD_INT("vocab_offset", g.vocab_off)),
                        RAD_WEIGHTS(m.w_tok)),
                    {}, {m.a_x.x});
-    /* The encoder's rows overwrite the lookup before its reduction (see MediaRows). Never under
-     * a pipeline (refused above). */
+    /* The encoder's rows overwrite the lookup before its reduction (see MediaRows). Under a
+     * pipeline the tower and this scatter are the first stage's, which owns the lookup; the last
+     * stage reads the 3-D rotary positions from the batch (RadBatch::rope_pos) as every stage
+     * does, and its MTP head scatters the same rows over its own lookup (below). */
     m.media = VisionTower::present(meta) && ctx->max_enc_patches > 0;
     if (m.media) RAD_ARCH_TRY(m.mrows.declare(b, T, g.n_embd, m.a_x.x));
     /* Always exact: this sums disjoint rows, a token's embedding coming from exactly one rank. */
@@ -2274,7 +2266,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             ts.qsa.emit_sel = m.mtp.attn.qsa_sel != 0;
         }
 
-        m.mtp.media = m.media;
+        /* The head embeds tokens itself, so it takes the encoder's rows wherever it runs: on the
+         * last stage under a pipeline, which declares no tower (the core stages a step's media rows
+         * on every rank). */
+        m.mtp.media = VisionTower::present(meta) && ctx->max_enc_patches > 0;
         RAD_ARCH_TRY(m.mtp.declare(b, nm, g, (int)g.n_layer, m.kv_full, &m.kv_qsa_bkey, m.n_rot,
                                    m.w_tok, m.w_lm_head, m.hccfg, g.max_spec, tw, ts));
         /* A head pass refills the rope table ahead of the head's ops (step), while the carry
@@ -2678,7 +2673,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
     /* An encoder pass runs only the vision tower (RadBatch::enc). */
     if (batch->enc) {
-        m.vit.step(c, batch);
+        /* Under a pipeline only the first stage declares the tower, and only it is released. */
+        if (m.media) m.vit.step(c, batch);
         return;
     }
 
