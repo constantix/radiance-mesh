@@ -22,7 +22,7 @@ lead, owns the output head, the sampler and the drafter as it does without a pip
 
 | stage | ranks | layers (40-layer Qwen4-35B) | also |
 |---|---|---|---|
-| 0 | 2, 3 | 0..19 (0..21 behind MTP) | token embedding, n-gram embedding (PLE) |
+| 0 | 2, 3 | 0..19 (0..21 behind MTP) | token embedding, n-gram embedding (PLE), vision tower |
 | 1 | 0, 1 | 20..39 (22..39 behind MTP) | output head, sampler, MTP head (and its own token embedding) |
 
 The default split is even without a drafter. With the MTP head drafting it gives stage 0 two
@@ -222,10 +222,52 @@ therefore the default behind the MTP head (22,18 on Qwen4-35B, 26,22 on QFN). Th
 7% of 32K prefill; a prefill-heavy deployment can pass `--pp-split 20,20` (`24,24`) to keep the
 even split.
 
+## Media (images and video)
+
+The vision tower lives on stage 0 alone, the stage that owns the token lookup. Stage 1's ranks
+declare no tower.
+
+- **Encoder passes.** `Engine::enc_rank()` is the first stage's first rank (rank 2 with four
+  cards), since rank 0 belongs to the last stage. `run_encodes` runs a pass only when no step is in
+  flight on the host side: no step issued ahead and no half-issued `pp_pend_` / `pp_early_`. It
+  releases the pass to stage 0 alone (`issue_stage_ = 0`), reads its rows back from `enc_rank()`
+  and fences only stage 0's streams. Stage 1 may still be finishing its half of the step before;
+  the pass neither reads nor writes anything of it. The server's media setup (processor, patch
+  budget) reads the encoders from that rank's program too.
+- **Rows and positions.** `BatchBuilder` takes the encoders from the first rank whose program
+  declares one. Every rank stages a step's encoder rows and its 3-D M-RoPE positions
+  (`RadBatch::rope_pos`): stage 1's full-attention layers rotate at them, and stage 1's MTP head
+  scatters the rows over its own token lookup, as it does without a pipeline. Each stage sums its
+  vocabulary-sharded lookup over its own ranks, so each stage's first rank (0 and 2) gets the rows
+  and the others get zeros. Only the tower's ranks are sent, and charged for, an encoder pass's
+  pixels.
+- **`--vision-tower-placement ram`** pins each rank's own tower: two copies with four cards, on
+  stage 0's ranks. Stage 1 pins none and places none (`rank_cfg_`). Before this, the pin was
+  `--tp` times the largest rank's tower.
+
+Measured with Qwen4-35B IQ6R (bf16 KV, `--tp-wire exact`, 16 × 65536):
+
+| | `vram` | `ram` |
+|---|---|---|
+| tower | 852 MiB a rank, on 2 of 4 ranks | the same, pinned on ranks 2 and 3 only |
+| host pool, ranks 0–1 / 2–3 | — | 485 MiB / 1.31 GiB (embedding / + tower) |
+| pinned by the process | 47.97 GiB | 49.63 GiB (+2 towers) |
+| KV at 32 × 262144 | 22.79 GiB a card, 4.40 M tokens | 23.41 GiB a card, 4.53 M tokens |
+
+- **Greedy parity with TP2.** Four images (a 2400×1216 chart of 2.9K prompt tokens, a logo, a
+  photo, a 2×2 test pattern) were described in 160 tokens, plus three text prompts. The output
+  matched TP2 byte for byte under `vram` and `ram` at spec 0, and behind MTP against TP2 behind MTP.
+  Behind MTP, PP2 also drafted and accepted exactly what TP2 did (879 / 540).
+- **Images under load.** Four image prompts arrived 1.5 s apart while six streams decoded 512
+  tokens each. That gave 0 errors and 0 hangs, under `vram`, `ram` and MTP, and on Flash-Next IQ5R
+  under `ram`. The image answers then diverge late from the solo ones at a near-tie, as plain TP2's
+  do in the same run (batch composition).
+- `--mm-max-patches 0 --vision-tower-placement ram` warns, places nothing and refuses images with
+  501.
+
 ## Not supported under `--pp`
 
-Media input (pass `--mm-max-patches 0`), DFlash2 / block drafters, tree drafters, and `--pp`
-other than 2 (qwen4exp only). `--pp` and DP attention (`--dp-attn`, `--dp-size`) are
+DFlash2 / block drafters, tree drafters, and `--pp` other than 2 (qwen4exp only). `--pp` and DP attention (`--dp-attn`, `--dp-size`) are
 exclusive meshes: the config refuses the pair.
 
 ## Long prefill
@@ -277,21 +319,19 @@ prompt and C = 4 decode. Qwen4-35B unless marked; QFN is Flash-Next.
 | Area | Options |
 |---|---|
 | Placement | `--placement` tiered / all-VRAM / with a host pool, layer offload, `--embedding-placement vram`, `--weights-disk-tier` (with `--host-pool-mib`) |
-| Tables | `--ngram-placement ram`, `disk`, `auto` (also on QFN); `--vision-tower-placement vram`, `ram`, `auto` (also on QFN) |
+| Tables | `--ngram-placement ram`, `disk`, `auto` (also on QFN); `--vision-tower-placement vram`, `ram`, `auto` (also on QFN; with media, see "Media") |
 | Prefix and prefill | `--prefix-cache-mib`, `--prefix-resume nearest`, `--prefill-room-gate`, `--prefill-span` / `-pass` / `-first` |
 | Checkpoints | `--checkpoint-policy`, `--checkpoint-tip` |
 | Drafters | MTP with suffix, traversal and hybrid drafts; `--num-speculative-tokens auto`; block verify with a fixed `--draft-window` (QFN MTP too) |
 | Split | `--pp-split 21,19` |
 
-`--vision-tower-placement ram` is a no-op under `--pp`, since there is no tower (media is off). It
-warns and places as `vram`. Each of these is refused at startup with a message that names the
-cause:
+With `--mm-max-patches 0`, `--vision-tower-placement ram` has no tower to place: it warns and
+places as `vram`. Each of these is refused at startup with a message that names the cause:
 
 - `--ngram-placement vram` when the table does not fit;
 - `--weights-disk-tier` without the pinned staging it needs;
 - an impossible `--pp-split`;
-- a `--control-vector` that does not exist;
-- media left on (`--mm-max-patches` other than 0) with a vision model.
+- a `--control-vector` that does not exist.
 
 `--draft-window adaptive` is not reproducible from run to run on plain TP2 either, so it cannot
 be compared bit for bit. qwen4exp has no LoRA path, at any `--pp`.
