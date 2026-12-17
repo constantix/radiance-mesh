@@ -69,14 +69,18 @@ prompts):
   prompts and decode-heavy, spec 0 and MTP, 768 requests in all); every request ends exactly at its
   `max_tokens` or EOS, and the cards return to 57 MB.
 
-Under `--pp` the server refuses media (`--mm-max-patches 0`), DFlash2 and tree drafters; see
+- **Images and video** under `--pp`: the vision tower runs on stage 0. `--vision-tower-placement ram`
+  pins it on stage 0's ranks only. Greedy image answers match TP2 byte for byte, with and without
+  MTP ([`docs/PP.md`](docs/PP.md), "Media").
+
+Under `--pp` the server refuses DFlash2 and tree drafters; see
 [`docs/PP.md`](docs/PP.md) for the design (stages, communicators, the handoff, the engine changes, decode lanes) and
 the full list of limits.
 
 ```sh
 # Qwen4-35B-A3B IQ6R + native MTP on four cards: two pipeline stages of TP2, 32 sequences, bf16 KV
 radiance --model qwen4-35b-a3b-iq6r-long-mtp.rad --tp 4 --pp 2 --tp-wire exact \
-         --kv-cache-dtype bf16 --mm-max-patches 0 --max-num-seqs 32 --max-model-len 295000 \
+         --kv-cache-dtype bf16 --max-num-seqs 32 --max-model-len 295000 \
          --num-speculative-tokens 4 --draft-window fixed --draft-depth adaptive --draft-depth-load on \
          --draft-coupling on          # add --pp-split 22,18 to state the split; this is the MTP default
 ```
