@@ -11005,6 +11005,72 @@ TEST(deepstack_rows_survive_interleaved_items_and_chunk_reuse_on_two_ranks) {
     bb.fini();
 }
 
+/* --pp 2 on four ranks: ranks 0 and 1 are the last stage, whose program declares no tower; ranks 2
+ * and 3 the first stage's, which does. The builder takes the encoders from the first stage's
+ * program, so every rank stages a step's rows and M-RoPE positions (the last stage's draft head
+ * embeds tokens too). Each stage reduces its vocabulary-sharded lookup over its own ranks, so each
+ * stage's first rank (0 and 2) gets the rows and the others zeros. Only the ranks declaring the
+ * tower are charged and sent an encoder pass's input. */
+TEST(pp_media_rows_reach_each_stage_lead_and_pass_input_only_the_tower_ranks) {
+    Fixture f(4096, 64, 64);
+    f.cfg.tp = 4;
+    f.cfg.pp = 2;
+    Program first = f.prog;
+    auto& enc = first.encoder;
+    enc.modalities = RAD_MM_IMAGE; enc.n_embd = 4; enc.patch_dim = 4;
+    enc.merge = 1; enc.max_patches = 32;
+    const KVGeom kvg = KVGeom::of(f.prog.kv_groups);
+    const int64_t text = BatchBuilder::device_bytes(f.prog, f.cfg, kvg);
+    const int64_t last = BatchBuilder::device_bytes(f.prog, f.cfg, kvg, &first);
+    const int64_t tower = BatchBuilder::device_bytes(first, f.cfg, kvg, &first);
+    CHECK(last > text);    /* the rows and positions */
+    CHECK(tower > last);   /* and the pass's input */
+    CHECK_EQ(BatchBuilder::device_bytes(first, f.cfg, kvg), tower);
+
+    BatchBuilder bb;
+    std::vector<BatchBuilder::RankIO> ranks{{0, nullptr, &f.prog}, {0, nullptr, &f.prog},
+                                            {0, nullptr, &first},  {0, nullptr, &first}};
+    f.init_batch_builder(bb, ranks);
+    auto item = std::make_shared<mm::Item>();
+    item->n_seg = 1; item->seg_rows = 8; item->encoded = true;
+    item->grid_t = 1; item->grid_h = 2; item->grid_w = 4; item->rows_h = 2; item->rows_w = 4;
+    item->n_patch = 8; item->patch_dim = 4;
+    item->pixels.assign(32, 7);
+    item->embd.assign(32, 100);
+    auto req = f.request(64, 4);
+    req->media = std::make_shared<mm::PromptMedia>();
+    req->media->items.push_back(mm::Placed{item, 0});
+    mm::RopeLayout::Run run;
+    run.tok = 4; run.n = 8; run.w = 4; run.base = 4; run.shift = -4; run.item = 0;
+    req->media->rope.runs.push_back(run);
+    CHECK_OK(f.kv.add_sequence(1)); CHECK_OK(f.kv.ensure(1, 64));
+    StepPlan plan; plan.reset();
+    StepEntry entry; entry.seq = 1; entry.card = 0; entry.n_tokens = 16; entry.req = req.get();
+    plan.e.push_back(entry); plan.n_tok = 16;
+    REQUIRE(bb.build(plan, f.kv, 0) != nullptr);
+    for (int rank = 0; rank < 4; ++rank) {
+        const RadBatch* b = bb.batch_for(rank);
+        REQUIRE(b != nullptr);
+        REQUIRE_EQ(b->n_mm_rows, (int64_t)8);
+        REQUIRE(b->rope_pos != nullptr);
+        CHECK_EQ(b->rope_mixed, 1);
+        CHECK_EQ(b->rope_pos[4], 4); CHECK_EQ(b->rope_pos[2 * 16 + 5], 5);
+        const auto* rows = static_cast<const uint16_t*>(b->mm_embd);
+        for (int i = 0; i < 32; ++i) CHECK_EQ(rows[i], (uint16_t)(rank % 2 ? 0 : 100));
+    }
+
+    std::vector<BatchBuilder::EncoderPart> parts{{item.get(), 0, 1}};
+    const RadBatch* eb = bb.build_encoder(parts, 1, enc);
+    REQUIRE(eb != nullptr);
+    for (int rank = 0; rank < 4; ++rank) {
+        const RadBatch* b = bb.batch_for(rank);
+        REQUIRE(b != nullptr);
+        CHECK_EQ(b->enc_n_patch, (int64_t)8);
+        CHECK_EQ(b->enc_pixels != nullptr, rank >= 2);
+    }
+    bb.fini();
+}
+
 /* ================================================================== runs read both ways */
 /* A picture whose placeholders the model reads both ways (RadEncoderDecl::bidirectional) is never
  * cut by a chunk: the chunk ends before it on the quantum (64 here, the linear group's chunk), or,

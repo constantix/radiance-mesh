@@ -709,12 +709,14 @@ int Engine::run_server() {
     std::unique_ptr<server::MultimodalBridge> mm_bridge;
     /* How the model hears, for the speech routes: the plugin's RadAudioFormat copied out. */
     server::SpeechFormat speech_fmt;
-    const RadEncoderDecl& encd = ranks_[0]->program.encoder;
+    /* The encoders are the program of enc_rank()'s, which under --pp is not rank 0's. */
+    const Program& encp = ranks_[(size_t)enc_rank()]->program;
+    const RadEncoderDecl& encd = encp.encoder;
     if (encd.modalities != 0) {
         mm::VisionConfig vc;
         std::string why;
         if (vc.from_meta(meta_, &why) < 0) {
-            RAD_ERR("the '%s' encoder has no processor: %s", ranks_[0]->program.encoder_name.c_str(),
+            RAD_ERR("the '%s' encoder has no processor: %s", encp.encoder_name.c_str(),
                     why.c_str());
             return RAD_E_INVAL;
         }
@@ -831,7 +833,7 @@ int Engine::run_server() {
         if (vc.patch_dim() != encd.patch_dim || (int64_t)vc.merge * vc.merge != encd.merge) {
             RAD_ERR("the container's processor cuts %lld-element patches merged %lld to a row; the "
                     "'%s' encoder takes %lld-element patches merged %lld", (long long)vc.patch_dim(),
-                    (long long)vc.merge * vc.merge, ranks_[0]->program.encoder_name.c_str(),
+                    (long long)vc.merge * vc.merge, encp.encoder_name.c_str(),
                     (long long)encd.patch_dim, (long long)encd.merge);
             return RAD_E_INVAL;
         }
@@ -872,11 +874,11 @@ int Engine::run_server() {
         if (!mm::decoder_available())
             RAD_WARN("media: the '%s' encoder is loaded but this build has no media decoder "
                      "(RAD_WITH_FFMPEG), so every media part will be refused",
-                     ranks_[0]->program.encoder_name.c_str());
+                     encp.encoder_name.c_str());
         else if (mm_proc->config().family == mm::Family::Lfm2)
             RAD_INFO("media: images through '%s'; a picture resizes to %lld..%lld pixels, or one "
                      "past %g times that is cut into %d..%d tiles of %d pixels a side plus a "
-                     "thumbnail; %lld patches a pass", ranks_[0]->program.encoder_name.c_str(),
+                     "thumbnail; %lld patches a pass", encp.encoder_name.c_str(),
                      (long long)mm_proc->config().image_min_pixels,
                      (long long)mm_proc->config().image_max_pixels,
                      mm_proc->config().max_pixels_tolerance, mm_proc->config().min_tiles,
@@ -885,7 +887,7 @@ int Engine::run_server() {
         else if (mm_proc->config().family == mm::Family::Glm5Next) {
             RAD_INFO("media: images through '%s'; an image becomes %d..%d tokens, padded to its "
                      "canvas rather than stretched; %lld patches a pass",
-                     ranks_[0]->program.encoder_name.c_str(), mm_proc->config().min_image_tokens,
+                     encp.encoder_name.c_str(), mm_proc->config().min_image_tokens,
                      mm_proc->config().max_image_tokens, (long long)encd.max_patches);
             if (mm_proc->config().max_image_tokens < vc.max_image_tokens)
                 RAD_INFO("media: the budget of %d tokens an image is lowered to %d, what one "
@@ -898,13 +900,13 @@ int Engine::run_server() {
                      "request's image_tokens may ask for 70..1120), a video %d a frame at %.3g "
                      "frames a second, at most %d frames; %lld patches a pass",
                      o.allow_image ? "images" : "", o.allow_video ? " and video" : "",
-                     ranks_[0]->program.encoder_name.c_str(), mm_proc->config().image_soft_tokens,
+                     encp.encoder_name.c_str(), mm_proc->config().image_soft_tokens,
                      mm_proc->config().video_soft_tokens, mm_proc->config().fps,
                      mm_proc->config().max_frames, (long long)encd.max_patches);
         else if (mm_proc->config().family == mm::Family::Inkling2)
             RAD_INFO("media: images through '%s'; a picture is padded to whole %d-pixel cells, "
                      "one token a cell, at most %d cells (larger pictures shrink to that); %lld "
-                     "patches a pass", ranks_[0]->program.encoder_name.c_str(),
+                     "patches a pass", encp.encoder_name.c_str(),
                      mm_proc->config().factor(), mm_proc->config().max_image_tokens,
                      (long long)encd.max_patches);
         else if (mm_proc->config().family == mm::Family::Radio)
@@ -912,7 +914,7 @@ int Engine::run_server() {
                      "(a quarter as many tokens), a video frame about %d patches, %d frames a "
                      "tubelet at %.3g frames a second, at most %d frames, no pruning; %lld "
                      "patches a pass", o.allow_image ? "images" : "",
-                     o.allow_video ? " and video" : "", ranks_[0]->program.encoder_name.c_str(),
+                     o.allow_video ? " and video" : "", encp.encoder_name.c_str(),
                      mm_proc->config().radio_min_patches, mm_proc->config().radio_max_patches,
                      mm_proc->config().radio_video_patches, mm_proc->config().radio_tubelet,
                      mm_proc->config().fps, mm_proc->config().max_frames,
@@ -921,24 +923,24 @@ int Engine::run_server() {
             RAD_INFO("media: %s%s through '%s'; an image resizes to at most %lld pixels (%lld "
                      "patches a pass), a video to %lld pixels over all its frames",
                      o.allow_image ? "images" : "", o.allow_video ? " and video" : "",
-                     ranks_[0]->program.encoder_name.c_str(),
+                     encp.encoder_name.c_str(),
                      (long long)mm_proc->config().image_max_pixels, (long long)encd.max_patches,
                      (long long)mm_proc->config().video_max_pixels);
     }
     /* Audio, when the program declared an audio encoder: framing comes from the container; the
      * encoder states the frame width and frames per output row. */
-    const RadEncoderDecl& aend = ranks_[0]->program.audio_encoder;
+    const RadEncoderDecl& aend = encp.audio_encoder;
     if (aend.modalities != 0) {
         mm::AudioConfig ac;
         std::string why;
         if (ac.from_meta(meta_, &why) < 0) {
             RAD_ERR("the '%s' encoder has no feature extractor: %s",
-                    ranks_[0]->program.audio_encoder_name.c_str(), why.c_str());
+                    encp.audio_encoder_name.c_str(), why.c_str());
             return RAD_E_INVAL;
         }
         if (ac.n_mels != aend.patch_dim) {
             RAD_ERR("the container's feature extractor makes %d-bin frames; the '%s' encoder takes "
-                    "%lld", ac.n_mels, ranks_[0]->program.audio_encoder_name.c_str(),
+                    "%lld", ac.n_mels, encp.audio_encoder_name.c_str(),
                     (long long)aend.patch_dim);
             return RAD_E_INVAL;
         }
@@ -987,7 +989,7 @@ int Engine::run_server() {
         if (ac.tok_start < 0 || ac.tok_end < 0) {
             RAD_ERR("the '%s' encoder's clips have no opening or closing token: the container "
                     "names none and the architecture plugin states none (rad_arch_audio_format)",
-                    ranks_[0]->program.audio_encoder_name.c_str());
+                    encp.audio_encoder_name.c_str());
             return RAD_E_INVAL;
         }
         ac.merge = (int32_t)aend.merge;
@@ -995,20 +997,20 @@ int Engine::run_server() {
         if (!mm_proc) mm_proc = std::make_unique<mm::Processor>();
         if (const int rc = mm_proc->init_audio(ac, &why); rc < 0) {
             RAD_ERR("the '%s' encoder's audio front end cannot be built: %s",
-                    ranks_[0]->program.audio_encoder_name.c_str(), why.c_str());
+                    encp.audio_encoder_name.c_str(), why.c_str());
             return rc;
         }
         o.allow_audio = true;
         if (mm::decoder_available() && ac.family == mm::AudioFamily::Gemma4Unified)
             RAD_INFO("media: audio through '%s'; a clip is cut at %.3g s, a token is a frame of %d "
                      "samples (%d ms); %lld frames a pass",
-                     ranks_[0]->program.audio_encoder_name.c_str(),
+                     encp.audio_encoder_name.c_str(),
                      (double)mm_proc->audio_config().max_samples / (double)ac.rate, ac.frame_length,
                      ac.frame_length * 1000 / ac.rate, (long long)aend.max_patches);
         else if (mm::decoder_available())
             RAD_INFO("media: audio through '%s'; a clip is cut at %.3g s, %d mel bins a %d ms frame, "
                      "%d frames a token; %lld frames a pass",
-                     ranks_[0]->program.audio_encoder_name.c_str(),
+                     encp.audio_encoder_name.c_str(),
                      (double)mm_proc->audio_config().max_samples / (double)ac.rate, ac.n_mels,
                      ac.hop * 1000 / ac.rate, ac.merge, (long long)aend.max_patches);
     }
@@ -1021,7 +1023,7 @@ int Engine::run_server() {
             RAD_INFO("speech: %s through '%s', %zu languages",
                      speech_fmt.transcribes() ? "/v1/audio/transcriptions"
                                               : "/v1/audio/align",
-                     ranks_[0]->program.audio_encoder_name.c_str(), speech_fmt.languages.size());
+                     encp.audio_encoder_name.c_str(), speech_fmt.languages.size());
         }
     }
 

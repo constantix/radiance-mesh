@@ -138,7 +138,9 @@ public:
     /* What this engine keeps pinned in host memory: its pools, its tables and its prefix cache's
      * host tier, as configured, and a prefill end's handoff pool as opened. */
     int64_t host_pinned_bytes() const {
-        return (((int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib + cfg_.tower_host_mib) +
+        int64_t towers = 0;   /* each rank its own (under --pp, the first stage's ranks only) */
+        for (int64_t t : tower_rank_mib_) towers += t;
+        return (((int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib) + towers +
                  cfg_.prefix_cache_mib) << 20) + handoff_host_bytes_;
     }
     void bringup_pause()  { if (bringup_lk_ && bringup_lk_->owns_lock()) bringup_lk_->unlock(); }
@@ -466,6 +468,9 @@ private:
      * its weights pool. Pools::configure and the planner must read the rank's entry, never cfg_;
      * plan() refuses a rank whose plan and weights pool disagree. */
     std::vector<Config> rank_cfg_;
+    /* Pinned host MiB of encoder tower each rank holds under --vision-tower-placement ram (0 on a
+     * rank without a tower; empty before resolve_table_placement). */
+    std::vector<int64_t> tower_rank_mib_;
     int64_t kv_planned_tokens_ = 0;   /* the common token count plan() sized the re-split pools for */
 
     /* The model's source, one of the two. A container stays mapped for the engine's life because
@@ -1503,6 +1508,10 @@ private:
     int  pp_trunk_mirror_ = 0;   /* the mirror the next ADV_TRUNK reads on the first stage */
     /* A rank's pipeline stage: 0 first, pp - 1 last (RadBuildCtx::pp_size). */
     int  pp_stage(int rank) const { return samples(rank) ? cfg_.pp - 1 : 0; }
+    /* The rank whose program declares the encoders, whose output an encoder pass is read from:
+     * rank 0, or under --pp the first stage's first rank, since rank 0 is the last stage's, which
+     * declares no tower. An encoder pass runs on the first stage alone (run_encodes). */
+    int  enc_rank() const { return cfg_.pp > 1 ? (cfg_.pp - 1) * cfg_.tp_inner() : 0; }
     /* --pp lanes with a drafter, whose rounds the host may wait on (--draft-depth adaptive): the
      * step issued ahead, when it is a lane, is built right after the open step's acceptance and
      * released to the first stage alone, which needs nothing of the open step, so it does not

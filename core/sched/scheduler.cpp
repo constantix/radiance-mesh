@@ -1858,7 +1858,7 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
  * and its rows see the run up to the cut (RadBatch::bidi_used). */
 int64_t Scheduler::bidi_fit(const Request& r, int64_t n_computed, int64_t n_target, int64_t want,
                             int64_t budget) const {
-    if (!prog_ || !prog_->encoder.bidirectional || !r.media || want <= 0) return want;
+    if (!prog_ || !builder_.enc_bidirectional() || !r.media || want <= 0) return want;
     const mm::PromptMedia& pm = *r.media;
     const int64_t Q = std::max<int64_t>(geo_.quantum, 1);
     /* The run read both ways that a chunk ending at `end` would cut, or null. */
@@ -2436,7 +2436,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         const int64_t end = chunk_end(r, target);
         want = plan_chunk(r.n_computed, end, cap, &ckpt, r.checkpoint_at, &r);
         /* A run read both ways (bidi_fit) the share cannot hold takes the step instead. */
-        if (want <= 0 && cap < budget && prog_->encoder.bidirectional &&
+        if (want <= 0 && cap < budget && builder_.enc_bidirectional() &&
             (!mixed_target_active_ || r.media))
             want = plan_chunk(r.n_computed, end, budget, &ckpt, r.checkpoint_at, &r);
         else if (cap < budget && want > 0)
@@ -2959,7 +2959,7 @@ const RadBatch* Scheduler::step(int* status) {
             const int64_t end = chunk_end(r, target);
             want = plan_chunk(r.n_computed, end, cap, &ckpt, r.checkpoint_at, &r);
             /* A run read both ways (bidi_fit) the share cannot hold takes the step instead. */
-            if (want <= 0 && cap < budget && prog_->encoder.bidirectional &&
+            if (want <= 0 && cap < budget && builder_.enc_bidirectional() &&
                 (!mixed_target_active_ || r.media))
                 want = plan_chunk(r.n_computed, end, budget, &ckpt, r.checkpoint_at, &r);
             else if (cap < budget && want > 0 && capped_at < 0) {
