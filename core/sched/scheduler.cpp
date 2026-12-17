@@ -4042,11 +4042,13 @@ const RadBatch* Scheduler::step_next2_locked() {
 const RadBatch* Scheduler::step_next2() {
     std::lock_guard<std::mutex> lk(mu_);
     const RadBatch* b = step_next2_locked();
-    if (!b)
-        for (const StepEntry& e : plan_.e)
-            if (e.slot >= 0 && (size_t)e.slot < reqs_.size() && reqs_[(size_t)e.slot] &&
-                reqs_[(size_t)e.slot]->entry_next < 0)
-                reqs_[(size_t)e.slot]->draft_next = 0;
+    /* Clear draft_next on any open-step row not carried by step_next or step_next2 (including
+     * rows omitted by the (D + 1) / 2 lane cap or max_tokens), so no stale count survives into a
+     * later unspeculated step. */
+    for (const StepEntry& e : plan_.e)
+        if (e.slot >= 0 && (size_t)e.slot < reqs_.size() && reqs_[(size_t)e.slot] &&
+            !carried(*reqs_[(size_t)e.slot]))
+            reqs_[(size_t)e.slot]->draft_next = 0;
     return b;
 }
 
@@ -4373,6 +4375,7 @@ int Scheduler::commit(StepResult& res) {
         /* A request the next step carries (or whose KV blocks an async P2P export is still
          * reading) finishes now but keeps its blocks until both finish. */
         const bool carried = this->carried(s);
+        if (!carried) s.draft_next = 0;
         const bool defer_free = carried || s.export_busy();
 
         /* Finish. emit() already stops at max_tokens, so the resize below is a backstop: a >=

@@ -10403,6 +10403,34 @@ TEST(depth3_verifies_the_open_steps_drafts) {
     (void)ids;
 }
 
+/* An open-step row omitted from step_next / step_next2 must not keep a stale draft_next from
+ * expect_draft: a later unspeculated continuation of that row would otherwise expect the stale
+ * count and fail set_draft. */
+TEST(depth3_omitted_row_clears_stale_draft_next) {
+    Fixture h(/*blocks=*/400, /*states=*/64);
+    h.start_spec(4);
+    h.sch.set_lanes(2);
+    h.sch.set_pp_depth(3);
+    std::vector<uint64_t> hids = lane_ids(h, 5, /*max_tokens=*/64);
+    h.step_commit();                                    /* prefill all 5 */
+    REQUIRE(h.sch.step() != nullptr);                   /* decode all 5 in plan_ */
+    for (uint64_t id : hids) h.sch.expect_draft(id, 3);
+    REQUIRE(h.sch.step_next() != nullptr);              /* carries first 3 of plan_ */
+    /* Last 2 rows of plan_ were NOT carried (e.g. waiting request blocked step_next2, or depth 2);
+     * commit must clear their stale draft_next. */
+    h.commit_plain();
+    for (int i = 0; i < 3; ++i) CHECK_OK(h.set_draft(hids[i], {11, 12, 13}));
+    h.sch.promote_next();                               /* first 3 now open, last 2 are ready */
+    h.commit_plain();                                   /* drain lanes */
+    /* Next step() schedules all 5 together; without expect_draft (0 drafts), step_next +
+     * step_next2 must plan n_spec=0 for every row, not stale 3. */
+    REQUIRE(h.sch.step() != nullptr);
+    REQUIRE(h.sch.step_next() != nullptr);
+    REQUIRE(h.sch.step_next2() != nullptr);
+    h.commit_plain();
+    for (uint64_t id : hids) CHECK_OK(h.set_draft(id, {}));
+}
+
 /* ================================================================== terminal paths */
 /* A lone request that outgrows the whole pool fails with the reason the client sees and gives its
  * blocks back; nothing is preempted, since there is nobody to preempt and preempting itself would
