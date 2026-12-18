@@ -3412,7 +3412,7 @@ TEST(op_vocabulary) {
         "gdn_conv_prep", "gdn_conv_update", "gdn_kkt_solve", "gdn_chunk_scan",
         "gdn_recurrent_update", "gdn_conv_recurrent_update", "gdn_gated_rmsnorm",
         "gdn_conv_update_tree", "gdn_recurrent_update_tree", "gdn_conv_recurrent_update_tree",
-        "all_reduce", "all_gather", "ep_a2a_dispatch", "ep_a2a_combine", "p2p_send", "p2p_recv",
+        "all_reduce", "all_reduce2", "all_gather", "ep_a2a_dispatch", "ep_a2a_combine", "p2p_send", "p2p_recv",
         "embed_lookup", "logits_gemm",
         "sample_penalties", "sample_dry", "sample_ngram_ban", "sample_temp", "sample_topk",
         "sample_topp", "sample_minp", "sample_typical", "sample_xtc", "sample_mask",
@@ -10245,6 +10245,35 @@ TEST(op_collectives_world1) {
     CHECK_EQ(y.at(1), 2.0f);
 }
 
+TEST(op_all_reduce2_world2_sums_each_message_as_all_reduce) {
+    /* Two ranks, two rows: x [2, 2] and x2 [2, 4], each summed in place; the second rank's
+     * contribution is ten times the first's. */
+    T a0(RAD_F32, {2, 2}); a0.f({1, 2, 3, 4});
+    T a1(RAD_F32, {2, 2}); a1.f({10, 20, 30, 40});
+    T b0(RAD_F32, {2, 4}); b0.f({1, 2, 3, 4, 5, 6, 7, 8});
+    T b1(RAD_F32, {2, 4}); b1.f({10, 20, 30, 40, 50, 60, 70, 80});
+    int st[2] = { 0, 0 };
+    auto rank_body = [&](int r, T& x, T& x2) {
+        A a; a.t(x).t(x2).i("world_size", 2).i("numel", 12).i("n1", 2).i("n2", 4)
+              .s("dtype", "f32").i("exact", 1);
+        st[r] = run("all_reduce2", a, r, 2);
+    };
+    std::thread t0(rank_body, 0, std::ref(a0), std::ref(b0));
+    std::thread t1(rank_body, 1, std::ref(a1), std::ref(b1));
+    t0.join();
+    t1.join();
+    CHECK_OK(st[0]);
+    CHECK_OK(st[1]);
+    for (int i = 0; i < 4; ++i) {
+        CHECK_EQ(a0.at(i), 11.0f * (float)(i + 1));
+        CHECK_EQ(a1.at(i), 11.0f * (float)(i + 1));
+    }
+    for (int i = 0; i < 8; ++i) {
+        CHECK_EQ(b0.at(i), 11.0f * (float)(i + 1));
+        CHECK_EQ(b1.at(i), 11.0f * (float)(i + 1));
+    }
+}
+
 TEST(op_collectives_world2) {
     /* The fake multi-device host backend: two rank threads in one address space, as the engine
      * runs tensor parallel (spec §1). */
@@ -16103,6 +16132,8 @@ std::vector<Geo> geometries() {
         G("rda_v_scale", "M", 3, a.i("M", R).i("heads", 2).i("head_v", 8).s("dtype", "bf16")),
         G("all_reduce", "numel", 16, a.i("world_size", 1).i("numel", R).s("dtype", "f32")
                                      .i("exact", 1)),
+        G("all_reduce2", "numel", 18, a.i("world_size", 1).i("numel", R).i("n1", 2).i("n2", 4)
+                                      .s("dtype", "f32").i("exact", 1)),
         G("all_gather", "numel", 16, a.i("world_size", 1).i("numel", R).s("dtype", "f32")),
         G("ep_a2a_dispatch", "M", 3, a.i("world_size", 1).i("M", R).i("n_embd", 128)
                                       .i("n_expert", 4).i("top_k", 2).i("group", 128)
