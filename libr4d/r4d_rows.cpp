@@ -2330,6 +2330,11 @@ static const RadConstraint cArGatherRmsNormHadQuantIq8r[] = {
 /* hc_write's own bounds plus the all-reduce's: `n DIV 8` because `y` is pushed as 16B words, and
  * world_size 2 because the handshake is one peer flag per block. */
 /* The same at four ranks, exact one-shot wide transport (LDS-staged row, n <= 28672). */
+static const RadConstraint cArRmsNormHadQuantI8g4[] = {
+    C_DIV("n", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP), C_LE("n", 28672),
+    C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_EQ("wire", 0),
+    C_P2P,
+};
 static const RadConstraint cArRmsNormHadQuantIq8r4[] = {
     C_DIV("n", R4D_I8_GROUP_WIDE), C_EQ("group", R4D_I8_GROUP_WIDE), C_LE("n", 28672),
     C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_EQ("wire", 0),
@@ -6108,6 +6113,12 @@ ROW_DEV("ar_rmsnorm_had_quant_iq8r", "ar_rmsnorm_had_quant_i8g", "quant",
     "bf16 in, int8 out with an f32 scale per (row, 256 columns) and an optional bf16 out of the UNROTATED norm output; x and the residual are ar_rmsnorm_quant_fp8's bytes, and the codes rmsnorm_had_quant_iq8r's over the same norm output",
     R4D_PRIO_ONLY, cArRmsNormHadQuantIq8r, ROW(tAr), nullptr, r4d_rad_ar_ln_win_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_ar_rmsnorm_had_quant_i8g),
 
+ROW_DEV("ar_rmsnorm_had_quant_i8g_4rank", "ar_rmsnorm_had_quant_i8g", "quant",
+    "four-rank exact one-shot all-reduce and RMS norm + 128-wide Hadamard + 128-group int8 quantisation in one kernel",
+    "exactly 4 ranks, all peer-accessible; exact wire only (wire 0); n a multiple of 128 (n <= 28672) and group 128; x unpitched; wide transport; cudagraph-safe",
+    "bf16 in, int8 out with an f32 scale per (row, 128 columns) and optional bf16 out; ascending-rank fp32 fold into x, byte-identical to all_reduce + rmsnorm_had_quant_i8g",
+    R4D_PRIO_ONLY, cArRmsNormHadQuantI8g4, ROW(tAr), nullptr, r4d_rad_ar_hc_wide_win_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_had_quant_i8g_4rank, nullptr, nullptr, nullptr, r4d_shape_ar_rmsnorm_had_quant_i8g),
+
 ROW_DEV("ar_rmsnorm_had_quant_iq8r_4rank", "ar_rmsnorm_had_quant_i8g", "quant",
     "four-rank exact one-shot all-reduce and RMS norm + 128-wide Hadamard + IQ8R (256-group) int8 quantisation in one kernel",
     "exactly 4 ranks, all peer-accessible; exact wire only (wire 0); n a multiple of 256 (n <= 28672) and group 256; x unpitched; wide transport; cudagraph-safe",
@@ -6978,7 +6989,8 @@ extern "C" int rad_kernel_chain(int i) {
          * forms (ar_mhc_post_collapse_rmsnorm, ar_mhc_post) chain too: wide at M <= 4, tail at
          * M = 5..32, ti8 where the wire is 6. */
         "ar_rmsnorm_quant_i8", "ar_rmsnorm_quant_i8g", "ar_rmsnorm_quant_i8_4rank",
-        "ar_rmsnorm_had_quant_i8g", "ar_rmsnorm_had_quant_iq8r", "ar_rmsnorm_had_quant_iq8r_4rank",
+        "ar_rmsnorm_had_quant_i8g", "ar_rmsnorm_had_quant_iq8r",
+        "ar_rmsnorm_had_quant_i8g_4rank", "ar_rmsnorm_had_quant_iq8r_4rank",
         "ar_rmsnorm_post_had_quant_iq8r", "ar_rmsnorm_post_had_quant_iq8r_4rank",
         /* ...and its bf16 form (no quantiser) for the bf16 blocks' fold, at the same width */
         "ar_rmsnorm_bf16",

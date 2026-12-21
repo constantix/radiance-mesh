@@ -5679,7 +5679,7 @@ extern "C" int r4d_ar_gather_rmsnorm_had_quant_i8g(
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
-// Four-rank exact one-shot all-reduce + RMS norm + 128-wide Hadamard + IQ8R (256-group) int8
+// Four-rank exact one-shot all-reduce + RMS norm + 128-wide Hadamard + grouped (128 or 256) int8
 // quantisation on the wide transport.
 extern "C" int r4d_ar_rmsnorm_had_quant_i8g_4rank(
     long peer_scratch0, long peer_scratch1, long peer_scratch2,
@@ -5698,7 +5698,8 @@ extern "C" int r4d_ar_rmsnorm_had_quant_i8g_4rank(
     if (gate && !gate_ctr) return -1;
     if (rank < 0 || rank >= WS) return -1;
     if (M <= 0 || n <= 0) return -2;
-    if (group != 2 * (int)kGroup) return -12;
+    if (group != (int)kGroup && group != 2 * (int)kGroup) return -12;
+    const bool wide = (group == 2 * (int)kGroup);
     if (n % group) return -3;
     if ((size_t)n * sizeof(uint16_t) > 56 * 1024) return -6;
     if ((long)M * n / 8 > slot_stride16) return -7;
@@ -5762,21 +5763,25 @@ extern "C" int r4d_ar_rmsnorm_had_quant_i8g_4rank(
     K.acq           = acq;
     K.pub           = pub;
 
-    const int thr = (n == 2048) ? 256 : r4d_act_threads(M, n);
+    const int thr = (n <= 2048) ? 256 : r4d_act_threads(M, n);
     const size_t lds_bytes = (size_t)n * sizeof(uint16_t);
-#define R4D_ARH4_LAUNCH(WF, RS, T, CH)                                                             \
-    R4D_EMIT((hipStream_t)stream, (ar_rmsnorm_had_quant_i8g_wide_kernel<WF, RS, T, 2u, WS, CH>),   \
+#define R4D_ARH4_LAUNCH(WF, RS, T, SUB, CH)                                                        \
+    R4D_EMIT((hipStream_t)stream, (ar_rmsnorm_had_quant_i8g_wide_kernel<WF, RS, T, SUB, WS, CH>),  \
              dim3((uint32_t)nb), dim3(T), lds_bytes, K)
-#define R4D_ARH4_C(WF, RS, T)                                                                      \
-    do { if (chain) R4D_ARH4_LAUNCH(WF, RS, T, r4dchain);                                          \
-         else       R4D_ARH4_LAUNCH(WF, RS, T, R4dUnchained); } while (0)
+#define R4D_ARH4_C(WF, RS, T, SUB)                                                                 \
+    do { if (chain) R4D_ARH4_LAUNCH(WF, RS, T, SUB, r4dchain);                                     \
+         else       R4D_ARH4_LAUNCH(WF, RS, T, SUB, R4dUnchained); } while (0)
+#define R4D_ARH4_S(WF, RS, T)                                                                      \
+    do { if (wide) R4D_ARH4_C(WF, RS, T, 2u);                                                      \
+         else      R4D_ARH4_C(WF, RS, T, 1u); } while (0)
 #define R4D_ARH4_T(WF, RS)                                                                         \
-    do { if (thr == 256)      R4D_ARH4_C(WF, RS, 256);                                             \
-         else if (thr == 512) R4D_ARH4_C(WF, RS, 512);                                             \
-         else                 R4D_ARH4_C(WF, RS, 1024); } while (0)
+    do { if (thr == 256)      R4D_ARH4_S(WF, RS, 256);                                             \
+         else if (thr == 512) R4D_ARH4_S(WF, RS, 512);                                             \
+         else                 R4D_ARH4_S(WF, RS, 1024); } while (0)
     if (w_f32) { if (res) R4D_ARH4_T(true, true);  else R4D_ARH4_T(true, false); }
     else       { if (res) R4D_ARH4_T(false, true); else R4D_ARH4_T(false, false); }
 #undef R4D_ARH4_T
+#undef R4D_ARH4_S
 #undef R4D_ARH4_C
 #undef R4D_ARH4_LAUNCH
     return hipGetLastError() == hipSuccess ? 0 : -4;
