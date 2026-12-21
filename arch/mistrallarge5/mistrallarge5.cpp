@@ -410,6 +410,9 @@ struct Model {
     WideEnter        enter{};
     const WideWrite* tail_write = nullptr;
     WideReadout      readout{};
+    WideJunction     fin{};
+    struct ExpertWire { rad_buf egu = 0; ActQ eff{}; };
+    std::unordered_map<int64_t, ExpertWire> moe_exp_wires;
     bool    gdp_o_i8 = false;
     int64_t gdp_o_g8 = RAD_SCALE_GROUP;
     MoeQ::Src probed_moe0{};
@@ -1065,7 +1068,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * all-reduce (and MoE's local routed + shared combine) into the wide-residual write. On shortcut
      * MoE blocks, the trunk loop runs inside a lane-1 window so collectives (ffn_junc and latent
      * ar_gather_ln / ar_ln) overlap with independent routed and shared compute on lane 0. */
-    const bool fuse_ar_wres = WideWrite::can_fuse_ar(b, g, s.wr);
+    const bool wrn_env = [] {
+        const char* e = std::getenv("RADIANCE_ML5_WRN_FUSE");
+        return !e || !*e || std::strcmp(e, "0") != 0;
+    }();
+    const char* wrn_op = m.g.w_bf16 ? "wres_write_read_rmsnorm"
+                                    : "wres_write_read_rmsnorm_had_quant_i8g";
+    const bool wrn_fuse = wrn_env && g.world > 1 && rad_op_declared(b, wrn_op) != 0;
+    const bool fuse_ar_wres = WideWrite::can_fuse_ar(b, g, s.wr) || wrn_fuse;
     Sdsa::Config trunk_sdsa_cfg = m.sdsa_cfg;
     trunk_sdsa_cfg.reduce_out = !fuse_ar_wres;
     NemoChonkMoe::Config trunk_moe_cfg = m.moe_cfg;
@@ -1105,7 +1115,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         RAD_ARCH_TRY(lay.mix_write.declare_weights(
             b, nm, g, s.wr, i, nm.f("blk.%d.attn_write", i),
-            write_src(nm, i, "attention_connection"), m.y, 0, m.S, fuse_ar_wres));
+            write_src(nm, i, "attention_connection"), m.y, 0, m.S, fuse_ar_wres,
+            fuse_ar_wres ? m.y : 0));
         pending = &lay.mix_write;
         if (!bl.ffn) continue;
 
@@ -1146,7 +1157,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         RAD_ARCH_TRY(lay.ffn_write.declare_weights(
             b, nm, g, s.wr, j, nm.f("blk.%d.ffn_write", j),
-            write_src(nm, j, "ffn_connection"), m.y, u2, m.S, ffn_reduce));
+            write_src(nm, j, "ffn_connection"), m.y, u2, m.S, ffn_reduce,
+            ffn_reduce ? m.y : 0));
         pending = &lay.ffn_write;
     }
     if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_end(b));
@@ -1162,11 +1174,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         for (rad_buf cb : cbufs)
             if (cb) RAD_ARCH_TRY(rad_buf_concurrent(b, cb));
     }
-    if (pending) {
-        RAD_ARCH_TRY(pending->declare_ops(b, g));
-        m.tail_write = pending;
-    }
-
     /* The next-layer expert prefetch: each routed layer predicts the next one's experts from its
      * own router input (MoeQ::xp_next; the core runs it only where experts sit in a pinned pool). */
     {
@@ -1179,9 +1186,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
 
     /* The final read port, the model norm and the untied head; fp32 logits from bf16 operands
-     * (skeleton.md §3.6: the reference's torch.mm with out_dtype float32). */
-    RAD_ARCH_TRY(m.readout.declare(b, nm, g, s.wr, nm.ckpt("wide_residual_readout.read_logit"),
-                                   nm.ckpt("norm.weight"), m.S, m.rd, m.final_hidden));
+     * (skeleton.md §3.6: the reference's torch.mm with out_dtype float32). Fuse pending tail write
+     * into readout via WideJunction (m.fin) when available. */
+    RAD_ARCH_TRY(m.readout.declare_weights(b, nm, g, s.wr,
+                                           nm.ckpt("wide_residual_readout.read_logit"),
+                                           nm.ckpt("norm.weight"), m.S, m.rd, m.final_hidden));
+    RAD_ARCH_TRY(m.fin.declare(b, g, s.wr, pending, nullptr, nullptr, false, &m.readout));
+    m.tail_write = nullptr;
     m.gather = rw(b,
                   RAD_OP(b, "gather_rows",
                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", g.n_embd),
@@ -1312,8 +1323,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (l.bl.ffn == '-') l.dense.step(c, batch);
         else                 l.moe.step(c, batch);
     }
-    if (m.tail_write) m.tail_write->step(c, T);
-    m.readout.step(c, T);
+    m.fin.step(c, T);
     if (m.have_df) {
         for (int ti = 0; ti < m.n_taps; ++ti)
             if (m.tap_block[ti] == (int)(m.layers.size() - 1))

@@ -2349,7 +2349,8 @@ extern "C" int RAD_AR_FN(rad_ar_rmsnorm_had_quant_i8g_4rank)(const RadArgs* a, R
     const long long M = x->shape[0], K = x->shape[1];
     if (M < 1 || K < 1 || M * K > in->max_numel) return RAD_E_SHAPE;
     const long long grp = RAD_AR_FN(geti_or)(a, "group", RAD_AR_SYM(I8_GROUP_WIDE));
-    if (grp != RAD_AR_SYM(I8_GROUP_WIDE) || K % grp) return RAD_E_SHAPE;
+    if ((grp != RAD_AR_SYM(I8_GROUP) && grp != RAD_AR_SYM(I8_GROUP_WIDE)) || K % grp)
+        return RAD_E_SHAPE;
     const long long nkb = K / grp;
     if (RAD_AR_FN(numel)(w) != K) return RAD_E_SHAPE;
     if (w->dtype != RAD_F32 && w->dtype != RAD_BF16) return RAD_E_DTYPE;
