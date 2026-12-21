@@ -1171,9 +1171,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.mtp_moe_cfg.calib_dir = m.calib_out_dir;
             m.mtp_moe_cfg.calib_tokens = m.calib_tokens;
         }
-        RAD_ARCH_TRY(NemoChonkMoe::probe(b, m.mtp.nm, m.g, ml, m.moe_shape, m.mtp_moe_cfg,
-                                         Ml5Mtp::kPre, &m.probed_mtp_moe));
-        m.have_probed_mtp_moe = true;
+        if (!m.have_probed_mtp_moe) {
+            RAD_ARCH_TRY(NemoChonkMoe::probe(b, m.mtp.nm, m.g, ml, m.mtp_moe_shape, m.mtp_moe_cfg,
+                                             Ml5Mtp::kPre, &m.probed_mtp_moe));
+            m.have_probed_mtp_moe = true;
+        }
         m.mtp_moe_cfg.expert_a8 = m.probed_mtp_moe.cfg.expert_iqr || m.probed_mtp_moe.cfg.expert_i8;
         if (s.n_moe == 0) {
             m.moe_cfg = m.mtp_moe_cfg;
