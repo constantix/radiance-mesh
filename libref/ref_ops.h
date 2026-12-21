@@ -525,6 +525,7 @@ REF_OP_DECL(ref_cfg_zero_euler);
 /* NemoChonk's wide residual (ref_wres.cpp) */
 REF_OP_DECL(ref_wres_read);
 REF_OP_DECL(ref_wres_write);
+REF_OP_DECL(ref_wres_write_read_rmsnorm);
 
 #undef REF_OP_DECL
 

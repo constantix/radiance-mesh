@@ -1071,6 +1071,32 @@ extern "C" int RAD_FUSE_FN(fuse_ar_rmsnorm)(const RadParam* p, int n_p, uint64_t
     }
 }
 
+extern "C" int RAD_FUSE_FN(fuse_ar_wres_write_read_rmsnorm)(const RadParam* p, int n_p,
+                                                            uint64_t present, int step,
+                                                            RadFuseStep* out) {
+    (void)present;
+    if (!out) return RAD_E_INVAL;
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
+    const int64_t world = pi(p, n_p, "world_size");
+    if (M <= 0 || n <= 0 || world <= 0) return RAD_E_UNSUPPORTED;
+    switch (step) {
+    case 0: {
+        Step st(out, "all_reduce");
+        st.mirror(p, n_p, "world_size").pint("numel", (long long)(M * n))
+          .mirror(p, n_p, "dtype").pint("exact", 1);
+        return st.wire({ 0, RAD_FUSE_NONE });       /* x (inout), y */
+    }
+    case 1: {
+        Step st(out, "wres_write_read_rmsnorm");
+        st.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "streams")
+          .mirror_opt(p, n_p, "max_forget").mirror(p, n_p, "eps").mirror(p, n_p, "dtype");
+        return st.wire({ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 });   /* u = x, the rest its own */
+    }
+    default:
+        return RAD_E_NOTFOUND;
+    }
+}
+
 /* ==========================================================================================
  * DeepSeek-V4.1's chains (kernels: libr4d/r4d_ds41_elem.hip, "fused chains").
  *
