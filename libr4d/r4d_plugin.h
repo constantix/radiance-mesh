@@ -620,6 +620,7 @@ int  r4d_rad_ar_rmsnorm_post_had_quant_i8g_2rank(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm_post_had_quant_i8g_4rank(const RadArgs*, RadStream);
 int  r4d_rad_ar_hc_write(const RadArgs*, RadStream);
 int  r4d_rad_ar_wres_write(const RadArgs*, RadStream);
+int  r4d_rad_ar_wres_write_4rank(const RadArgs*, RadStream);
 int  r4d_rad_ar_wres_write_read_had_quant_i8g(const RadArgs*, RadStream);
 /* ar_hc_write at four ranks, exact wire only, on an instance of the wide family keyed by its own
  * M bound. */
