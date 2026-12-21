@@ -258,6 +258,113 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
         }
 }
 
+/* --pp 2 splits the trunk 3/2 over two TP2 stages (world 4): stage 0 on ranks 2 and 3 embeds
+ * blocks 0..2 and sends its wide residual, while stage 1 on ranks 0 and 1 receives it, runs blocks
+ * 3..4 and owns the output head. The compact pattern puts one SDSA block on each side of the
+ * split; both stages declare the same KV groups in the same order, a trunk step is lint-clean with
+ * the handoff on its stage, and a draft pass on stage 0 issues nothing. */
+TEST(mistrallarge5_pipelines_over_two_stages) {
+    auto make_compact = []() {
+        Chonk f;
+        const char* pat = "M-M*EM*E";
+        f.kv.m.n_layers = (int64_t)std::strlen(pat);
+        f.kv.set("hybrid_layer_pattern", pat);
+        std::string sh;
+        for (const char* p = pat; *p; ++p)
+            sh += std::string(sh.empty() ? "" : " ") + (*p == '*' ? "full" : "off");
+        f.kv.set("dsa.sharing", sh.c_str());
+        return f;
+    };
+    for (int spec : { 0, 3 }) {
+        std::vector<std::string> kv_names[2];
+        bool kv_seen[2] = { false, false };
+        for (int rank = 0; rank < 4; ++rank) {
+            Chonk f = make_compact();
+            RadBuilder b;
+            native_encs(b);
+            RadBuildCtx ctx = build_ctx(rank, 4);
+            ctx.pp_size = 2;
+            ctx.pp_split0 = 3;
+            ctx.pp_split1 = 2;
+            ctx.max_spec = spec;
+            /* Exercise the separate MTP core-cache group (fp8 trunk vs bf16 MTP head) too. */
+            if (spec) ctx.kv_dtype = RAD_F8E4M3;
+            REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+            const mistrallarge5::Model& m = *mistrallarge5::models[rank];
+            const int stage = rank < 2 ? 1 : 0;
+            CHECK_EQ(m.pp, 2);
+            CHECK_EQ(m.stage, stage);
+            CHECK_EQ(m.g.world, 2);
+            CHECK_EQ(m.first, stage == 0);
+            CHECK_EQ(m.last, stage == 1);
+
+            int head_maps = 0;
+            for (const RecMap& mp : b.maps)
+                head_maps += mp.declared == std::string("output.weight");
+            if (stage == 0) {
+                CHECK_EQ(count_ops(b, "p2p_send"), 1);
+                CHECK_EQ(count_ops(b, "p2p_recv"), 0);
+                CHECK_EQ(count_ops(b, "logits_gemm"), 0);
+                CHECK_EQ(head_maps, 0);
+                CHECK(m.head == 0);
+                CHECK(m.head_op == 0);
+                CHECK(!m.have_mtp);
+                CHECK_EQ((int)b.drafter.kind, 0);
+            } else {
+                CHECK_EQ(count_ops(b, "p2p_recv"), 1);
+                CHECK_EQ(count_ops(b, "p2p_send"), 0);
+                CHECK_EQ(count_ops(b, "logits_gemm"), spec ? 2 : 1);
+                CHECK_EQ(head_maps, 1);
+                CHECK(m.head != 0);
+                if (spec) {
+                    CHECK(m.have_mtp);
+                    CHECK_EQ((int)b.drafter.kind, (int)RAD_DRAFT_SERIAL);
+                } else {
+                    CHECK(!m.have_mtp);
+                }
+            }
+            std::vector<std::string> names;
+            for (const RecKV& k : b.kv_groups) names.push_back(k.name);
+            if (!kv_seen[stage]) {
+                kv_names[stage] = names;
+                kv_seen[stage] = true;
+            } else {
+                CHECK(names == kv_names[stage]);
+            }
+
+            auto trunk = kit(b, { 1, 1 }, { 8 });
+            auto v = run_passes(b, mistrallarge5::step, { trunk.get() }, rank, 4);
+            CHECK_PASSES(b, v);
+            const auto issued = issued_ops(b, *v[0]);
+            if (stage == 0) {
+                CHECK_EQ(count_issued(issued, "p2p_send"), 1);
+                CHECK_EQ(count_issued(issued, "p2p_recv"), 0);
+                CHECK_EQ(count_issued(issued, "logits_gemm"), 0);
+            } else {
+                CHECK_EQ(count_issued(issued, "p2p_recv"), 1);
+                CHECK_EQ(count_issued(issued, "p2p_send"), 0);
+                CHECK_EQ(count_issued(issued, "logits_gemm"), 1);
+            }
+            if (spec) {
+                auto ver = kit(b, {}, std::vector<int>(3, 4), 40);
+                auto his = history_pass(b, *ver);
+                auto r2 = round_pass(b, 3, 2);
+                if (stage == 0) {
+                    /* The drafter is the last stage's; a draft pass here issues nothing. */
+                    auto d = run_passes(b, mistrallarge5::step, { his.get(), r2.get() }, rank, 4);
+                    for (const auto& c : d) CHECK(c->issues.empty());
+                } else {
+                    auto d = run_passes(b, mistrallarge5::step,
+                                        { ver.get(), his.get(), r2.get() }, rank, 4);
+                    CHECK_PASSES(b, d);
+                }
+            }
+        }
+        CHECK(kv_seen[0] && kv_seen[1]);
+        CHECK(kv_names[0] == kv_names[1]);
+    }
+}
+
 /* The checkpoint side of the name map follows skeleton.md §7: the mixer's ports under its own
  * index, a dense FFN's under the `-` index, every MoE tensor of a shortcut block under the MIXER's
  * index and nothing under the `E` index; the top-level embedding, readout, norm and untied head. */
