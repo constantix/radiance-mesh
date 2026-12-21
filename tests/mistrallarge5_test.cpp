@@ -1306,7 +1306,9 @@ TEST(mistrallarge5_dflash2_declares_and_steps_mixed_window_and_nope) {
         for (const auto& r : pl->issues) n += b.ops[r.op - 1].op == op;
         return n;
     };
-    CHECK_EQ(count_issued(v[0], "wres_read"), 12);
+    CHECK_EQ(count_issued(v[0], "wres_read") + count_issued(v[0], "wres_read_had_quant_i8g") +
+                 2 * count_issued(v[0], "wres_read_had_quant_i8g_dual"),
+             12);
     CHECK_EQ(count_issued(v[0], "pool_rows"), 5);
     CHECK_EQ(count_issued(v[1], "qkv_norm_rope_kv_store"), 4);
     CHECK_EQ(count_issued(v[1], "rope"), 0);
@@ -1397,7 +1399,9 @@ TEST(mistrallarge5_dflash2_tp2_replicated_and_sharded_and_refusals) {
             for (const auto& r : pl->issues) n += b.ops[r.op - 1].op == op;
             return n;
         };
-        CHECK_EQ(count_issued(v[0], "wres_read"), 5);
+        CHECK_EQ(count_issued(v[0], "wres_read") + count_issued(v[0], "wres_read_had_quant_i8g") +
+                     2 * count_issued(v[0], "wres_read_had_quant_i8g_dual"),
+                 5);
         CHECK_EQ(count_issued(v[0], "pool_rows"), 5);
     }
     if (prev) setenv("RADIANCE_DF2_REPL", saved.c_str(), 1);

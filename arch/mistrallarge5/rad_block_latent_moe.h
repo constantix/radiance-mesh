@@ -592,8 +592,9 @@ struct NemoChonkMoe {
          * so an unused eff.x would otherwise stay pinned across the entire arena lifetime). */
         m->egu = decl_b(b, nm.f("%s", egu_name), RAD_BF16, { slots, eff_w });
         m->eff = ActQ{};
-        const bool need_eff_x = c.expert_a8 || !(s.clamp > 0.0 && (eff_w & 31) == 0 &&
-                                                 rad_op_declared(b, "relu2_clamped_quant_fp8"));
+        const bool need_eff_x = c.calib || c.expert_a8 ||
+                                !(s.clamp > 0.0 && (eff_w & 31) == 0 &&
+                                  rad_op_declared(b, "relu2_clamped_quant_fp8"));
         if (need_eff_x) {
             m->eff.x = decl_b(b, nm.f("%s", eff_name), RAD_BF16, { slots, eff_w });
             if (!m->eff.x) return RAD_E_INVAL;
