@@ -140,10 +140,8 @@ public:
     /* What this engine keeps pinned in host memory: its pools, its tables and its prefix cache's
      * host tier, as configured, and a prefill end's handoff pool as opened. */
     int64_t host_pinned_bytes() const {
-        int64_t towers = 0;   /* each rank its own (under --pp, the first stage's ranks only) */
-        for (int64_t t : tower_rank_mib_) towers += t;
-        return (((int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib) + towers +
-                 cfg_.prefix_cache_mib) << 20) + handoff_host_bytes_;
+        return (((int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib) +
+                 cfg_.tower_host_mib + cfg_.prefix_cache_mib) << 20) + handoff_host_bytes_;
     }
     void bringup_pause()  { if (bringup_lk_ && bringup_lk_->owns_lock()) bringup_lk_->unlock(); }
     void bringup_resume() { if (bringup_lk_ && !bringup_lk_->owns_lock()) bringup_lk_->lock(); }
