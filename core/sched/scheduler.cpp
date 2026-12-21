@@ -4148,6 +4148,8 @@ const RadBatch* Scheduler::build_ahead_locked(StepPlan& p, const std::vector<int
                 ++hybrid_unahead_;
                 return nullptr;
             }
+            if (s.entry < 0) continue;
+            const StepEntry& e = plan_.e[(size_t)s.entry];
             if (!e.produces_token) continue;
             const int h = hybrid_match_ - 1;
             if (h < 1 || h > NgramIndex::kMaxN || tree_ ||

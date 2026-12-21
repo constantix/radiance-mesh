@@ -3033,7 +3033,10 @@ int Engine::dp_step_loop() {
                 rk->dp->sched.publish(/*idle=*/true);
                 if (rk->dp->sched.has_deferred()) rk->dp->sched.release_deferred();
             }
-            if (xflex_cap_ > 0 && broker_) xflex_tick(/*busy=*/false);
+            std::vector<int> dp_cards;
+            dp_cards.reserve(ranks_.size());
+            for (const auto& rk : ranks_) dp_cards.push_back(rk->device);
+            if (xflex_cap_ > 0 && broker_) xflex_tick(/*busy=*/false, dp_cards);
             arena_tick(rad_mono_ns());
             std::unique_lock<std::mutex> lk(dp_idle_mu_);
             dp_idle_cv_.wait_for(lk, std::chrono::microseconds(idle * 100), [&] {
@@ -3216,7 +3219,10 @@ int Engine::dp_step_loop() {
             if (dp.sched.has_deferred()) dp.sched.release_deferred();
         }
         const uint64_t now = rad_mono_ns();
-        if (xflex_cap_ > 0 && broker_) xflex_tick(/*busy=*/true);
+        std::vector<int> dp_cards;
+        dp_cards.reserve(ranks_.size());
+        for (const auto& rk : ranks_) dp_cards.push_back(rk->device);
+        if (xflex_cap_ > 0 && broker_) xflex_tick(/*busy=*/true, dp_cards);
         arena_tick(now);
         drain_completed();
     }
