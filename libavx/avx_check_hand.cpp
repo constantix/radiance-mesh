@@ -840,6 +840,36 @@ void shape_cases(std::vector<Hand>& hs) {
             .pi("group", 128).ps("dtype", "bf16").ps("act", "silu");
     }
 
+    /* ---- relu2_clamped_had_quant_i8g's optional live cap ------------------------------------ *
+     * The table passes no live tensor and covers both groups. With live=1 only row 0 is written;
+     * sentinel output bytes on rows 1..M-1 must stay untouched on both sides. */
+    for (int grp : { 128, 256 }) {
+        const int64_t M = 3, n = 512;
+        char name[96];
+        std::snprintf(name, sizeof name, "live=1 caps rows, group %d, out_bf16 sentinel", grp);
+        add(hs, name, "relu2_clamped_had_quant_i8g", 1e-2)
+            .df(RAD_BF16, { M, n }, 45, 3.0f)
+            .fc(RAD_I8, { M, n }, 7.0f, true)
+            .fc(RAD_F32, { M, n / grp }, -7.0f, true)
+            .fc(RAD_BF16, { M, n }, 9.0f, true)
+            .idx({ 1 }).pi("M", M).pi("n", n).pf("limit", 16.0).pi("round", 0)
+            .pi("group", grp).ps("dtype", "bf16");
+    }
+    add(hs, "refused: live dtype f32, no writes", "relu2_clamped_had_quant_i8g", 0.0)
+        .df(RAD_BF16, { 3, 256 }, 46, 3.0f)
+        .fc(RAD_I8, { 3, 256 }, 7.0f, true)
+        .fc(RAD_F32, { 3, 2 }, -7.0f, true).none()
+        .fc(RAD_F32, { 1 }, 1.0f)
+        .pi("M", 3).pi("n", 256).pf("limit", 16.0).pi("round", 0).pi("group", 128)
+        .ps("dtype", "bf16").refuses(RAD_E_DTYPE);
+    add(hs, "refused: empty live shape, no writes", "relu2_clamped_had_quant_i8g", 0.0)
+        .df(RAD_BF16, { 3, 256 }, 47, 3.0f)
+        .fc(RAD_I8, { 3, 256 }, 7.0f, true)
+        .fc(RAD_F32, { 3, 2 }, -7.0f, true).none()
+        .bytes(RAD_I32, { 0 }, { 1 }, 1, std::vector<uint8_t>(4, 0), false)
+        .pi("M", 3).pi("n", 256).pf("limit", 16.0).pi("round", 0).pi("group", 128)
+        .ps("dtype", "bf16").refuses(RAD_E_SHAPE);
+
     /* ---- scale_rows without its optional residual (the table always passes `add`) ---------- */
     add(hs, "no add, act sigmoid", "scale_rows", 1e-6).df(RAD_F32, { 4, 70 }, 72)
         .df(RAD_F32, { 4 }, 73, 2.0f).none().z(RAD_F32, { 4, 70 }).pi("M", 4).pi("n", 70)

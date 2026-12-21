@@ -33,6 +33,7 @@
 #include "r4d_emit.h"
 #include "r4d_fwht.h"
 #include "r4d_q8.h"
+#include "r4d_wres_wrn.h"
 
 #include <cmath>
 #include <cstdint>
@@ -42,6 +43,10 @@ namespace {
 
 constexpr int kThreads = 256;
 constexpr int kMaxStreams = 8;   /* ref_wres.cpp's kMaxStreams */
+using r4d_wrn::WrnArgs;
+using r4d_wrn::kWrnMaxThreads;
+constexpr uint32_t kChainMaxWaves = 384; /* 64 CUs * 6 waves: chain_room ceiling */
+constexpr long kChainRows = 64;   /* junction chained rows ceiling (r4d_wres_wrn.h) */
 
 typedef __attribute__((address_space(1))) const r4d_u32x4* nm_gu4;
 typedef __attribute__((address_space(1))) r4d_u32x4*       nm_gu4w;
@@ -171,8 +176,9 @@ __device__ __forceinline__ float relu2c_ex(float v, float limit, float inv, bool
 template <int V, class CH>
 __global__ __launch_bounds__(kThreads) void relu2_clamped_kernel(
     const uint16_t* x, uint16_t* y, long rows, long n, long xld,
-    long yld, float limit, float inv, int round) {
+    long yld, float limit, float inv, int round, const int32_t* live) {
     if (CH::on) r4d_chain_wait_vec();
+    if (live) rows = min(rows, (long)max(*live, 0));   /* rows past the live count: unwritten */
     const long groups = n / V, total = rows * groups;
     const bool exact_inv = (inv != 0.0f);
     for (long i = (long)blockIdx.x * kThreads + threadIdx.x; i < total;
@@ -479,6 +485,59 @@ __global__ __launch_bounds__(kThreads) void relu2_clamped_had_quant_i8g_kernel(
             *reinterpret_cast<uint32_t*>(q + r * qld + c0) =
                 q8_pack4<true>(v[0], v[1], v[2], v[3], isc);
         }
+    }
+    if (CH::on) r4d_chain_done();
+}
+
+/* Group-256 (SUB = 2) and live-row-count form of relu2_clamped_had_quant_i8g: one wave32 per
+ * quantisation group, four elements a lane per 128-wide half, a scalar row load. Used where the
+ * optimised V8 kernel's fixed group 128 or lack of a device row cap does not apply. */
+template <int SUB, class CH>
+__global__ __launch_bounds__(kThreads) void relu2_clamped_had_quant_i8g_live_kernel(
+    const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
+    uint16_t* __restrict__ y, long rows, long nkb, long xld, long qld, long sld, long yld,
+    float limit, float inv, int round, const int32_t* live) {
+    if (CH::on) r4d_chain_wait();
+    if (live) rows = min(rows, (long)max(*live, 0));
+    const long total_groups = rows * nkb;
+    const long w_id = ((long)blockIdx.x * kThreads + threadIdx.x) >> 5;
+    const long w_step = ((long)gridDim.x * kThreads) >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const bool exact_inv = (inv != 0.0f);
+    for (long gi = w_id; gi < total_groups; gi += w_step) {
+        const long r = gi / nkb, kb = gi - r * nkb;
+        const uint16_t* xr = x + r * xld;
+        uint16_t* yr = y ? y + r * yld : nullptr;
+        uint8_t* qr = q + r * qld;
+        float v[SUB][4];
+        uint32_t c0[SUB];
+        float m = 0.0f;
+#pragma unroll
+        for (int b = 0; b < SUB; ++b) {
+            c0[b] = (uint32_t)((kb * SUB + b) * 128 + (long)lane * 4);
+            uint16_t o[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const uint16_t h = rne(relu2c_ex(bf(xr[c0[b] + (uint32_t)e]), limit, inv,
+                                                  exact_inv, round));
+                o[e] = h;
+                v[b][e] = bf(h);
+            }
+            if (yr) {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) yr[c0[b] + (uint32_t)e] = o[e];
+            }
+            r4d_fwht_wave<128>(v[b], (int)lane);
+            m = fmaxf(m, fmaxf(fmaxf(fabsf(v[b][0]), fabsf(v[b][1])),
+                               fmaxf(fabsf(v[b][2]), fabsf(v[b][3]))));
+        }
+        m = r4d_wave_max(m);
+        const float sc = m > 0.0f ? m * (1.0f / q8_top<true>()) : 1.0f;
+        if (lane == 0) s[r * sld + kb] = sc;
+        const float inv_sc = 1.0f / sc;
+#pragma unroll
+        for (int b = 0; b < SUB; ++b)
+            *(uint32_t*)(qr + c0[b]) = q8_pack4<true>(v[b][0], v[b][1], v[b][2], v[b][3], inv_sc);
     }
     if (CH::on) r4d_chain_done();
 }
@@ -1283,6 +1342,16 @@ __global__ __launch_bounds__(kThreads) void wres_write_kernel(
     if (CH::on) r4d_chain_done();
 }
 
+/* ================================================================== wres_write_read_rmsnorm */
+/* The row body and operand rules live in r4d_wres_wrn.h, shared with the all-reduce fused in
+ * front of the junction (r4d_ar_wres.hip). */
+template <int V, int PORTS, int C, class CH, int SUB = 0>
+__global__ __launch_bounds__(kWrnMaxThreads) void wres_wrn_kernel(WrnArgs A) {
+    if (CH::on) r4d_chain_wait();
+    r4d_wrn::wrn_row<V, PORTS, C, SUB>(A, blockIdx.x);
+    if (CH::on) r4d_chain_done();
+}
+
 /* A flat grid over `blks` workgroups, stepped past the R9700 2048-wave cliff when unchained. */
 unsigned nm_grid_blks(long blks, bool chain = false, uint32_t waves = kThreads / 32,
                       long cap = 32768) {
@@ -1329,6 +1398,9 @@ extern "C" int r4d_rad_relu2_clamped(const RadArgs* a, RadStream stream) {
     const long long xld = r4d_rows_pitch(x, n, &xrows);
     if (yld < 0 || xld < 0) return R4D_NO(RAD_E_STRIDE);
     if (rows <= 0 || xrows < rows) return R4D_NO(RAD_E_SHAPE);
+    const RadTensor* lv = r4d_opt(a, 2);
+    if (lv && lv->dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
+    const int32_t* live = lv ? (const int32_t*)lv->data : nullptr;
     const bool v8 = n % 8 == 0 && xld % 8 == 0 && yld % 8 == 0 && al16(x->data) && al16(y->data);
     const long total = rows * (v8 ? n / 8 : n);
     /* The reciprocal only where it is exact: a power of two whose inverse is a normal float. */
@@ -1341,7 +1413,7 @@ extern "C" int r4d_rad_relu2_clamped(const RadArgs* a, RadStream stream) {
 #define R4D_RC(V, CH)                                                                              \
     R4D_EMIT(stream, (relu2_clamped_kernel<V, CH>), dim3(grid_for(total, chain)), dim3(kThreads),  \
              0, (const uint16_t*)x->data, (uint16_t*)y->data, (long)rows, (long)n, (long)xld,      \
-             (long)yld, lf, inv, round)
+             (long)yld, lf, inv, round, live)
     if (v8) return chain ? R4D_RC(8, r4dchain) : R4D_RC(8, R4dUnchained);
     return chain ? R4D_RC(1, r4dchain) : R4D_RC(1, R4dUnchained);
 #undef R4D_RC
@@ -1481,42 +1553,133 @@ extern "C" int r4d_rad_wres_write(const RadArgs* a, RadStream stream) {
 #undef R4D_WW
 }
 
-/* relu2_clamped_had_quant_i8g: x [M, n] bf16 -> q [M, n] i8, s [M, n/128] f32, optional y [M, n]. */
+/* wres_write_read_rmsnorm: 0 u?, 1 u2?, 2 w?, 3 ret?, 4 s [M, streams n], 5 r, 6 g, 7 y, 8 r2?,
+ * 9 g2?, 10 y2?. bf16 rows, the gains f32, n <= 8192. */
+extern "C" int r4d_rad_wres_write_read_rmsnorm(const RadArgs* a, RadStream stream) {
+    r4d_wrn::WrnLaunch L;
+    const int rc = r4d_wrn::wrn_parse(a, &L);
+    if (rc != RAD_OK) return rc;
+    const WrnArgs& A = L.A;
+    const long rows = (long)L.rows;
+    int C = 1;
+    unsigned B = 64;
+    r4d_wrn::wrn_geometry(A.n, rows, &C, &B);
+    const unsigned waves = (B + 31u) / 32u;
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && rows <= kChainRows && C == 1 &&
+                    nm_chain_ok(a, rows, waves);
+#define R4D_WRN(V, P, CC, CH)                                                                      \
+    R4D_EMIT(stream, (wres_wrn_kernel<V, P, CC, CH>), dim3((unsigned)rows), dim3(B), 0, A)
+#define R4D_WRN_C(V, P)                                                                            \
+    do {                                                                                           \
+        if (C == 2) return R4D_WRN(V, P, 2, R4dUnchained);                                         \
+        if (ch) return R4D_WRN(V, P, 1, r4dchain);                                                 \
+        return R4D_WRN(V, P, 1, R4dUnchained);                                                     \
+    } while (0)
+    if (L.v8) {
+        if (L.ports == 2) R4D_WRN_C(8, 2);
+        R4D_WRN_C(8, 1);
+    }
+    if (L.ports == 2) R4D_WRN_C(1, 2);
+    R4D_WRN_C(1, 1);
+#undef R4D_WRN_C
+#undef R4D_WRN
+}
+
+extern "C" int r4d_rad_wres_write_read_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream stream) {
+    r4d_wrn::WrnLaunch L;
+    const int rc = r4d_wrn::wrn_parse_hq8(a, &L);
+    if (rc != RAD_OK) return rc;
+    const WrnArgs& A = L.A;
+    const long rows = (long)L.rows;
+    int C = 1;
+    unsigned B = 64;
+    r4d_wrn::wrn_geometry(A.n, rows, &C, &B);
+    const unsigned waves = (B + 31u) / 32u;
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && rows <= kChainRows && C == 1 &&
+                    nm_chain_ok(a, rows, waves);
+#define R4D_WRNQ(V, P, CC, CH, SUB)                                                                \
+    R4D_EMIT(stream, (wres_wrn_kernel<V, P, CC, CH, SUB>), dim3((unsigned)rows), dim3(B), 0, A)
+#define R4D_WRNQ_C(V, P, SUB)                                                                      \
+    do {                                                                                           \
+        if (C == 2) return R4D_WRNQ(V, P, 2, R4dUnchained, SUB);                                  \
+        if (ch) return R4D_WRNQ(V, P, 1, r4dchain, SUB);                                          \
+        return R4D_WRNQ(V, P, 1, R4dUnchained, SUB);                                              \
+    } while (0)
+#define R4D_WRNQ_S(V, P)                                                                           \
+    do {                                                                                           \
+        if (L.qsub == 2) R4D_WRNQ_C(V, P, 2);                                                     \
+        R4D_WRNQ_C(V, P, 1);                                                                      \
+    } while (0)
+    if (L.v8) {
+        if (L.ports == 2) R4D_WRNQ_S(8, 2);
+        R4D_WRNQ_S(8, 1);
+    }
+    if (L.ports == 2) R4D_WRNQ_S(1, 2);
+    R4D_WRNQ_S(1, 1);
+#undef R4D_WRNQ_S
+#undef R4D_WRNQ_C
+#undef R4D_WRNQ
+}
+
+/* relu2_clamped_had_quant_i8g: x [M, n] bf16 -> q [M, n] i8, s [M, n/group] f32, optional
+ * out_bf16 [M, n] bf16, optional live [1] i32. group is 128 or 256 (IQ8R). */
 extern "C" int r4d_rad_relu2_clamped_had_quant_i8g(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3) return R4D_NO(RAD_E_INVAL);
     const RadTensor* x = r4d_opt(a, 0);
     const RadTensor* q = r4d_opt(a, 1);
     const RadTensor* s = r4d_opt(a, 2);
-    const RadTensor* y = r4d_opt(a, 3);
-    if (!x || !q || !s || !x->data || !q->data || !s->data) return R4D_NO(RAD_E_INVAL);
+    const RadTensor* y = a->n_t > 3 ? r4d_opt(a, 3) : nullptr;
+    const RadTensor* lv = a->n_t > 4 ? r4d_opt(a, 4) : nullptr;
     if (y && !y->data) y = nullptr;
+    if (lv && !lv->data) lv = nullptr;
+    if (!x || !q || !s || !x->data || !q->data || !s->data) return R4D_NO(RAD_E_INVAL);
     if (x->dtype != RAD_BF16 || q->dtype != RAD_I8 || s->dtype != RAD_F32 ||
-        (y && y->dtype != RAD_BF16))
+        (y && y->dtype != RAD_BF16) || (lv && lv->dtype != RAD_I32))
         return R4D_NO(RAD_E_DTYPE);
+    if (lv && r4d_numel(lv) < 1) return R4D_NO(RAD_E_SHAPE);
     const double limit = r4d_getf(a, "limit", 0.0);
     if (!std::isfinite(limit) || !(limit > 0.0)) return R4D_NO(RAD_E_SHAPE);
     const int round = r4d_geti_or(a, "round", 0) != 0;
-    const long long group = r4d_geti_or(a, "group", 128);
+    const long long grp = r4d_geti_or(a, "group", 128);
     const long long n = r4d_geti_or(a, "n", q->rank ? q->shape[q->rank - 1] : 0);
-    if (group != 128 || n <= 0 || (n & 127)) return R4D_NO(RAD_E_SHAPE);
-    const long long ng = n / 128;
+    if ((grp != 128 && grp != 256) || n <= 0 || (n % grp) != 0) return R4D_NO(RAD_E_SHAPE);
+    const long long nkb = n / grp;
     long long rows = 0, qrows = 0, srows = 0, yrows = 0;
     const long long xld = r4d_rows_pitch(x, n, &rows);
     const long long qld = r4d_rows_pitch(q, n, &qrows);
-    const long long sld = r4d_rows_pitch(s, ng, &srows);
+    const long long sld = r4d_rows_pitch(s, nkb, &srows);
     const long long yld = y ? r4d_rows_pitch(y, n, &yrows) : 0;
     if (xld < 0 || qld < 0 || sld < 0 || yld < 0) return R4D_NO(RAD_E_STRIDE);
     if (rows <= 0 || qrows < rows || srows < rows || (y && yrows < rows)) return R4D_NO(RAD_E_SHAPE);
     if ((qld & 3) || ((uintptr_t)q->data & 3u)) return R4D_NO(RAD_E_STRIDE);
+    const float lf = (float)limit;
+    int ex = 0;
+    const float inv = std::frexp(lf, &ex) == 0.5f && ex > -125 && ex < 126 ? std::ldexp(1.0f, 1 - ex)
+                                                                         : 0.0f;
+    const int32_t* live = lv ? (const int32_t*)lv->data : nullptr;
+    /* Group 256 (IQ8R) or a device row cap takes the wave-per-group kernel; plain group 128
+     * keeps the optimised V8/FAST_EXACT_NO_Y form. */
+    if (grp == 256 || live) {
+        const long total_threads = (long)rows * (long)nkb * 32;
+        const long blks = (total_threads + kThreads - 1) / kThreads;
+        const bool chain = nm_chain_ok(a, blks);
+        const unsigned grid = nm_grid_blks(blks, chain);
+#define R4D_RQL(SUB, CH)                                                                           \
+    R4D_EMIT(stream, (relu2_clamped_had_quant_i8g_live_kernel<SUB, CH>), dim3(grid),               \
+             dim3(kThreads), 0, (const uint16_t*)x->data, (uint8_t*)q->data, (float*)s->data,      \
+             y ? (uint16_t*)y->data : nullptr, (long)rows, (long)nkb, (long)xld, (long)qld,         \
+             (long)sld, (long)yld, lf, inv, round, live)
+        if (grp == 256)
+            return chain ? R4D_RQL(2, r4dchain) : R4D_RQL(2, R4dUnchained);
+        return chain ? R4D_RQL(1, r4dchain) : R4D_RQL(1, R4dUnchained);
+#undef R4D_RQL
+    }
+    const long long ng = n / 128;
     const bool v8 = (xld & 7) == 0 && ((uintptr_t)x->data & 15u) == 0 &&
                     (qld & 7) == 0 && ((uintptr_t)q->data & 7u) == 0;
     const int xvec = ((xld & 3) == 0 && ((uintptr_t)x->data & 7u) == 0) ? 1 : 0;
     const int yvec = v8 ? (y && (yld & 7) == 0 && ((uintptr_t)y->data & 15u) == 0 ? 1 : 0)
                         : (y && (yld & 3) == 0 && ((uintptr_t)y->data & 7u) == 0 ? 1 : 0);
-    const float lf = (float)limit;
-    int ex = 0;
-    const float inv = std::frexp(lf, &ex) == 0.5f && ex > -125 && ex < 126 ? std::ldexp(1.0f, 1 - ex)
-                                                                         : 0.0f;
     const NmFastDiv ng_div = nm_make_div((uint32_t)ng);
     const long total_groups = (long)rows * (long)ng;
     const long gpb = (kThreads / 32) * (v8 ? 2 : 1);

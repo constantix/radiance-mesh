@@ -649,6 +649,15 @@ SHAPE_FN(wres_write) {
         .finish("wres_write", operand, out);
 }
 
+/* A junction with both optional parts present: the write and two ports. */
+SHAPE_FN(wres_write_read_rmsnorm) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), s = GD("streams", 3);
+    return Opd().t(D, { M, n }).t(D, { M, n }).f32({ s }).f32({ s }).t(D, { M, s * n })
+        .f32({ s }).f32({ n }).t(D, { M, n }).f32({ s }).f32({ n }).t(D, { M, n })
+        .finish("wres_write_read_rmsnorm", operand, out);
+}
+
 SHAPE_FN(raon_mhc_mix) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), n = G("n"), s = GD("streams", 4);
@@ -945,7 +954,7 @@ SHAPE_FN(relu2_clamped_quant_fp8) {
 SHAPE_FN(relu2_clamped_had_quant_i8g) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), n = G("n"), ng = scale_groups(n, G("group"));
-    return Opd().t(D, { M, n }).i8({ M, n }).f32({ M, ng }).bf16({ M, n })
+    return Opd().t(D, { M, n }).i8({ M, n }).f32({ M, ng }).bf16({ M, n }).skip()
         .finish("relu2_clamped_had_quant_i8g", operand, out);
 }
 
