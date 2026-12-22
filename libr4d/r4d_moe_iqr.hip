@@ -697,22 +697,26 @@ void moe_iqr_kernel(R4D_MOEIQR_PARAMS) {
      * The limit is uniform. Reuse LDS only after all waves finish each run.
      * A chained launch still completes exactly once per physical block. */
     uint32_t x = (mode & 32u) ? blockIdx.y : blockIdx.x;
-    uint32_t limit = x + 1u;
-    if constexpr (!MAP) {
-        if (mode & kCompactRuns) {
-            const uint32_t r0 = (x / kRunStride) * kRows;
-            const uint32_t rN = r0 + kRows < T ? r0 + kRows : T;
-            limit = r0 + moe_run_slots((uint32_t)off[0], (uint32_t)off[n_expert], r0, rN);
-            x = r0 + x % kRunStride;
-        }
-    }
-    while (x < limit) {
+    if constexpr (MAP) {
         moe_iqr_body<F, KW, RTB, MAP, NT, TPW, PK, PAIRS>(
             X, XS, c_0, c_1, c_2, c_3, sorted, off, Y, map, T, fy, n_expert, inv_k,
             x_ld, xs_ld, y_ld, mode, run_tiles, inv_ft, x);
-        if constexpr (MAP) break;
-        x += kRunStride;
-        if (x < limit) lds_barrier();
+    } else if (__builtin_expect((mode & kCompactRuns) == 0u, 1)) {
+        moe_iqr_body<F, KW, RTB, MAP, NT, TPW, PK, PAIRS>(
+            X, XS, c_0, c_1, c_2, c_3, sorted, off, Y, map, T, fy, n_expert, inv_k,
+            x_ld, xs_ld, y_ld, mode, run_tiles, inv_ft, x);
+    } else {
+        const uint32_t r0 = (x / kRunStride) * kRows;
+        const uint32_t rN = r0 + kRows < T ? r0 + kRows : T;
+        const uint32_t limit = r0 + moe_run_slots((uint32_t)off[0], (uint32_t)off[n_expert], r0, rN);
+        x = r0 + x % kRunStride;
+        while (x < limit) {
+            moe_iqr_body<F, KW, RTB, MAP, NT, TPW, PK, PAIRS>(
+                X, XS, c_0, c_1, c_2, c_3, sorted, off, Y, map, T, fy, n_expert, inv_k,
+                x_ld, xs_ld, y_ld, mode, run_tiles, inv_ft, x);
+            x += kRunStride;
+            if (x < limit) lds_barrier();
+        }
     }
     if (CH::on) r4d_chain_done();
 }
