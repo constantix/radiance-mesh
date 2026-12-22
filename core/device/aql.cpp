@@ -1663,7 +1663,7 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
      * or once `unbarred` reaches kChainUnbarredMax so reserve() never wraps onto a live kernarg
      * slot. */
     const bool keep = !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle &&
-                        !s->peer_inflight && s->unbarred < kChainUnbarredMax);
+                        !(s->peer_inflight && card_shared(s)) && s->unbarred < kChainUnbarredMax);
     /* Without the bit, a kernel that acquires for itself takes none from the packet processor,
      * unless the ring or the host asked for this one. */
     publish(s, idx,
@@ -1818,7 +1818,7 @@ struct PlayRun {
         if (chain && s->prev_chained && !s->plain_inflight && !foreign && !done.handle) ordered = false;
         /* Keep a barrier behind any peer collective (single- or multi-engine) so downstream
          * spinning blocks cannot starve it. */
-        if (chain && s->peer_inflight) ordered = true;
+        if (chain && s->peer_inflight && card_shared(s)) ordered = true;
         if (s->unbarred >= kChainUnbarredMax) ordered = true;
         if (stamp) {
             stamp->ordered = ordered;
