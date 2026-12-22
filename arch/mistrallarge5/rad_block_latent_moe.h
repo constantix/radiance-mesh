@@ -359,7 +359,7 @@ struct NemoChonkMoe {
     int64_t           fc1_qfp8_rows = 0;
     NormQuantPair     ln_nq{};
     ActQ              ln_act{};
-    rad_op            op_ar_ln = 0, op_ar_gather_ln = 0;
+    rad_op            op_ar_ln = 0, op_ar_gather_ln = 0, op_lat_ar = 0;
     int64_t           ar_ln_rows = 0;
     NemoChonkRelu2Mlp shared{};
     MoeQ              moe{};
