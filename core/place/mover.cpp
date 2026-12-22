@@ -101,7 +101,7 @@ namespace {
 /* Lists the prefetch DMA queue may hold before a mover batch goes to the compute stream instead:
  * a soft limit that keeps the ring from filling. The hard one is RAD_XP_NO_WAIT, which refuses a
  * list the ring has no room for. */
-constexpr int64_t kDmaBehindMax = 512;
+constexpr int64_t kDmaBehindMax = 2048;
 
 }  /* namespace */
 
@@ -3507,8 +3507,14 @@ int Mover::dma_batch(const RadCopySeg* segs, const int32_t* recs, int k, int* wo
         if (!said.exchange(true))
             RAD_INFO("mover: a DMA batch went to the compute stream instead (%s; first of possibly many)", why);
     };
-    /* Before anything is armed: the soft limit (kDmaBehindMax). */
-    if (rad_xp_behind(device_) + k > kDmaBehindMax) {
+    /* Before anything is armed: the soft limit (kDmaBehindMax, overridable for A/B). */
+    static const int64_t behind_max = [] {
+        const char* v = std::getenv("RADIANCE_DMA_BEHIND_MAX");
+        if (!v || !*v) return kDmaBehindMax;
+        const int64_t n = std::strtoll(v, nullptr, 10);
+        return n < 64 ? 64 : (n > 3584 ? 3584 : n);
+    }();
+    if (rad_xp_behind(device_) + k > behind_max) {
         refuse("the DMA queue is too far behind");
         return 0;
     }
