@@ -5,6 +5,7 @@
 | Version | 32K prefill | 64K prefill | 128K prefill | C=1 prose | C=1 code | 32K-depth dec | 64K-depth dec | conc agg |
 |---|---|---|---|---|---|---|---|---|
 | `2.12.0+mesh` | - | 2126 t/s (47.31s) | - | 93.5 t/s (42.80ms) | 70.9 t/s (35.73ms) | 53.4 t/s (50.47ms) | - | C2: 95.3 (44.52ms) |
+| `2.12.1+mesh` | - | 2906 t/s (23.10s) | - | 142.0 t/s (49.07ms) | 76.5 t/s (35.38ms) | 50.7 t/s (48.51ms) | - | C2: 80.0 (50.44ms) |
 
 ## nemochonk-nano-pp2
 
@@ -36,3 +37,9 @@
 | `2.10.1+mesh` | 38391 t/s (1.42s) | - | 29720 t/s (5.50s) | 348.3 t/s (7.91ms) | - | 370.7 t/s (8.53ms) | 457.9 t/s (8.88ms) | C32: 2707.9 (12.89ms) / C8: 1378.6 (7.22ms) |
 | `2.12.0+mesh` | 35694 t/s (1.44s) | - | 28996 t/s (5.57s) | 317.6 t/s (8.38ms) | - | 325.6 t/s (9.04ms) | 411.8 t/s (9.87ms) | C32: 2226.3 (19.78ms) / C8: 1243.6 (8.39ms) |
 | `2.12.1+mesh` | 35076 t/s (1.44s) | - | 29343 t/s (5.34s) | 268.3 t/s (8.22ms) | 385.3 t/s (8.30ms) | 350.2 t/s (9.03ms) | 330.1 t/s (9.12ms) | C32: 2158.3 (20.76ms) / C8: 1306.2 (7.45ms) |
+
+## Vision benchmarks (keep-alive, `--vision-tower-placement ram`)
+
+| Model | Version | 128x128 ttft (wall) | 1024x1024 cold ttft (wall) | 1024x1024 repeat ttft (wall) | cache hit |
+|---|---|---|---|---|---|
+| nemochonk-flash-pp2 | `2.12.1+mesh` | 0.99s (3.35s) | 1.84s (3.38s) | 0.89s (1.62s) | yes |

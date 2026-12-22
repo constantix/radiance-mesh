@@ -5,15 +5,19 @@ Writes JSON results under bench/results/<version>/<model>.json and regenerates
 bench/results/SUMMARY.md comparing every published version side-by-side.
 """
 import argparse
+import base64
 import concurrent.futures
+import http.client
 import json
 import os
 import re
 import signal
+import struct
 import subprocess
 import sys
 import time
 import urllib.request
+import zlib
 
 GPU_SCOPE = "/mnt/gostar_data/models/radiance-gpu-scope.sh"
 GPUS = [
@@ -100,28 +104,33 @@ MODELS = {
         "concs": [4],
     },
     "nemochonk-flash-pp2": {
-        "served_name": "nemochonk-flash-422b",
-        "model": "/mnt/gostar_data/models/NemoChonk-Flash-422B-IQ3R-S-RAD/nemochonk-flash-422b-iq3r-s.rad",
+        "served_name": "nemochonk-flash-422b-pruned",
+        "model": "/mnt/gostar_data/models/NemoChonk-Flash-422B-IQ3R-S-Pruned-RAD/nemochonk-flash-422b-iq3r-s-pruned.rad",
         "yaml_cfg": {
-            "tp": 4, "pp": 2, "pp-split": "26,26", "mm-max-patches": 0, "tp-wire": "exact",
-            "kv-cache-dtype": "fp8", "placement": "expert_tiered", "host-pool-mib": 75000,
-            "embedding-placement": "ram", "gpu-headroom-mib": 64,
-            "max-num-seqs": 2, "max-model-len": 262144, "max-num-batched-tokens": 4096,
-            "prefill-span-first": "on", "prefill-span-min": 0, "prefill-span": 4,
+            "tp": 4, "pp": 2, "pp-split": "30,22", "tp-wire": "exact",
+            "kv-cache-dtype": "fp8", "weight-prefetch": "off",
+            "placement": "expert_tiered", "host-pool-mib": 72500,
+            "vision-tower-placement": "ram", "embedding-placement": "ram",
+            "gpu-headroom-mib": 64, "host-headroom-mib": 2048,
+            "max-num-seqs": 2, "max-model-len": 262144, "max-num-batched-tokens": 8192,
+            "prefill-span": 1, "prefill-interleave": 0,
             "prefix-cache-mib": 4096, "prefix-cache-ttl": 0, "prefix-resume": "nearest",
             "checkpoint-interval": 8192, "checkpoint-policy": "tip-only",
-            "num-speculative-tokens": 3, "draft-verify": "traversal", "draft-coupling": "on",
+            "num-speculative-tokens": 6, "draft-verify": "traversal", "draft-coupling": "on",
             "draft-depth": "adaptive", "draft-depth-load": "on",
+            "draft-window": "fixed", "draft-depth-lag": 1,
+            "draft-depth-load-from": 4, "draft-depth-max": 4,
             "plugin-options": {"mistrallarge5": {
                 "draft-vocab": "/mnt/gostar_data/models/NemoChonk-Flash-422B-IQ3R-S-RAD/nemochonk-draft-vocab.txt",
                 "draft-vocab-rows": 49152,
-                "expert-split": "experts",
+                "expert-split": "width",
             }},
         },
         "prefill_lens": {"64k": 256000},
         "depth_lens": {"32k": 128000},
         "c1_max_tok": 2048,
         "concs": [2],
+        "vision_bench": True,
     },
 }
 
@@ -179,6 +188,112 @@ def render_yaml(cfg_dict, indent=0):
 def rad_yaml_supports(build_dir, flag):
     h = subprocess.run([f"{build_dir}/bin/rad-yaml", "--help"], capture_output=True, text=True)
     return flag in (h.stdout + h.stderr)
+
+
+def make_gradient_png(w, h):
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    rows = []
+    for y in range(h):
+        g = (y * 255) // max(h - 1, 1)
+        row = bytearray(1 + w * 3)
+        for x in range(w):
+            i = 1 + x * 3
+            row[i] = (x * 255) // max(w - 1, 1)
+            row[i + 1] = g
+            row[i + 2] = ((x + y) * 127) // max(w + h - 2, 1)
+        rows.append(bytes(row))
+    raw = b"".join(rows)
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 1)) + chunk(b"IEND", b"")
+
+
+def run_vision_bench(port, served_name):
+    """Benchmark small (128x128), large uncached (1024x1024), and cached repeat over HTTP keep-alive."""
+    small_b64 = base64.b64encode(make_gradient_png(128, 128)).decode()
+    large_b64 = base64.b64encode(make_gradient_png(1024, 1024)).decode()
+    cases = [
+        ("small_128", small_b64, "Briefly describe the dominant colors in this image."),
+        ("large_1024_cold", large_b64, "Briefly describe the gradient pattern in this image."),
+        ("large_1024_repeat", large_b64, "What colors appear in the four corners of this image?"),
+    ]
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
+    out = {}
+    try:
+        for name, b64, text in cases:
+            payload = {
+                "model": served_name,
+                "stream": True,
+                "stream_options": {"include_usage": True},
+                "max_tokens": 64,
+                "temperature": 0,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                        {"type": "text", "text": text},
+                    ],
+                }],
+            }
+            t0 = time.time()
+            conn.request(
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json", "Connection": "keep-alive"},
+            )
+            resp = conn.getresponse()
+            if resp.status != 200:
+                err = resp.read().decode(errors="replace")
+                raise RuntimeError(f"vision bench {name} HTTP {resp.status}: {err[:200]}")
+            ttft = None
+            usage = {}
+            saw_done = False
+            while True:
+                line = resp.readline()
+                if not line:
+                    break
+                s = line.decode("utf-8", errors="replace").strip()
+                if not s:
+                    if saw_done:
+                        break
+                    continue
+                if not s.startswith("data:"):
+                    continue
+                data = s[5:].strip()
+                if data == "[DONE]":
+                    saw_done = True
+                    continue
+                ev = json.loads(data)
+                if ev.get("usage"):
+                    usage = ev["usage"]
+                choices = ev.get("choices") or []
+                if choices and ttft is None:
+                    delta = choices[0].get("delta") or {}
+                    if delta.get("content") or delta.get("reasoning_content"):
+                        ttft = time.time() - t0
+            resp.read()
+            resp.close()
+            wall = time.time() - t0
+            pt = usage.get("prompt_tokens", 0)
+            gt = usage.get("completion_tokens", 0)
+            dec_s = max(wall - (ttft or wall), 1e-6)
+            out[name] = {
+                "prompt_tokens": pt,
+                "gen_tokens": gt,
+                "ttft_s": round(ttft or wall, 3),
+                "wall_s": round(wall, 3),
+                "dec_tps": round(gt / dec_s, 1) if gt else 0.0,
+            }
+            print(
+                f"  vis-{name:<17s}: prompt={pt:5d} gen={gt:3d} ttft={out[name]['ttft_s']:5.2f}s "
+                f"wall={wall:5.2f}s dec_tps={out[name]['dec_tps']:5.1f}",
+                flush=True,
+            )
+    finally:
+        conn.close()
+    return out
 
 
 def parse_memory(log_path):
@@ -409,6 +524,17 @@ def bench_one(version, model_key, build_dir, repo_root, port, out_root):
                 flush=True,
             )
 
+        # 5. Optional vision benchmark (keep-alive HTTP for scoped vision cache hit)
+        if spec.get("vision_bench"):
+            result["vision"] = run_vision_bench(port, spec["served_name"])
+            cache_hit = False
+            with open(log_path, encoding="utf-8", errors="replace") as lf:
+                for l in lf:
+                    if "vision cache reused" in l:
+                        cache_hit = True
+            result["vision"]["cache_hit_logged"] = cache_hit
+            print(f"  vis-cache-hit: {cache_hit}", flush=True)
+
         out_dir = os.path.join(out_root, version)
         os.makedirs(out_dir, exist_ok=True)
         out_path = os.path.join(out_dir, f"{model_key}.json")
@@ -480,6 +606,31 @@ def write_summary(out_root):
                 f"| {d_fmt(dp32)} "
                 f"| {d_fmt(dp64)} "
                 f"| {conc_str or '-'} |"
+            )
+        lines.append("")
+
+    vis_rows = []
+    for mkey in sorted(by_model):
+        for d in sorted(by_model[mkey], key=lambda x: x["version"]):
+            vis = d.get("vision")
+            if not vis:
+                continue
+            vis_rows.append((mkey, d["version"], vis))
+    if vis_rows:
+        lines.append("## Vision benchmarks (keep-alive, `--vision-tower-placement ram`)")
+        lines.append("")
+        lines.append(
+            "| Model | Version | 128x128 ttft (wall) | 1024x1024 cold ttft (wall) | 1024x1024 repeat ttft (wall) | cache hit |"
+        )
+        lines.append("|---|---|---|---|---|---|")
+        v_fmt = lambda x: f"{x['ttft_s']:.2f}s ({x['wall_s']:.2f}s)" if x else "-"
+        for mkey, ver, vis in vis_rows:
+            lines.append(
+                f"| {mkey} | `{ver}` "
+                f"| {v_fmt(vis.get('small_128'))} "
+                f"| {v_fmt(vis.get('large_1024_cold'))} "
+                f"| {v_fmt(vis.get('large_1024_repeat'))} "
+                f"| {'yes' if vis.get('cache_hit_logged') else 'no'} |"
             )
         lines.append("")
 
