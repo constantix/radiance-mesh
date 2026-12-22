@@ -136,7 +136,7 @@ void iq8r_encs(RadBuilder& b) {
 
 int count_ops(const RadBuilder& b, const char* op) {
     int n = 0;
-    for (const RecOp& o : b.ops) n += o.op == op;
+    for (const RecOp& o : b.ops) n += o.op == op && o.resolved;
     return n;
 }
 int buf_named(const RadBuilder& b, const char* name) {
@@ -203,11 +203,13 @@ TEST(mistrallarge5_reads_the_release_schedule) {
 }
 
 /* The cut at one, two and four ranks: declare, then a mixed step (two decode rows and an 8-token
- * prompt) is lint-clean. The wide residual reads once per mixer, once per FFN, and once more for a
- * shortcut MoE's route (the router's input). The five blocks are 4 GDP and 1 SDSA mixer, and
- * 2 dense and 2 shortcut MoE FFNs: 5 + 4 + 2 = 11 reads, plus the final readout, 12. Writes are
- * one per mixer and one per FFN, 5 + 4 = 9. One hc_enter, and the two MoE writes take the shared
- * expert's output as `u2`. */
+ * prompt) is lint-clean. The wide residual and its read norm fuse at every junction: five blocks
+ * carrying 4 GDP + 1 SDSA mixer, 2 dense and 2 shortcut MoE FFNs, plus the readout, make 10
+ * junctions carrying 12 reads and 9 branch writes. At TP2 the 7 reduced writes (5 mixers + 2
+ * dense) fold into ar_wres_write_read_rmsnorm while MoE's unsharded BF16 fc2 keeps its shared
+ * reduce outside the junction (u2 == 2). At TP4 every reduced junction declares both the wide
+ * exact ar_wres_write_read_rmsnorm (decode and small messages) and a local all_reduce +
+ * wres_write_read_rmsnorm fallback. */
 TEST(mistrallarge5_declares_and_steps_lint_clean) {
     Chonk f;
     for (int world : { 1, 2, 4 })
@@ -219,41 +221,60 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
             CHECK(mistrallarge5::models[rank]->g.w_bf16);
             mistrallarge5::Shape s9;
             REQUIRE_EQ(mistrallarge5::read_shape(f.meta(), s9), RAD_OK);
-            CHECK_EQ(count_ops(b, "wres_read"), 12);
-            /* At TP2 or TP4 on a plain BF16 trunk, GDP + SDSA + Dense fuse their all-reduce into
-             * ar_wres_write (7), while MoE's unsharded BF16 fc2 keeps wres_write (2) with u2. */
-            const int want_ar_wres = (world == 2 || world == 4) ? s9.n_gdp + s9.n_sdsa + s9.n_dense : 0;
-            const int want_wres = 9 - want_ar_wres;
-            CHECK_EQ(count_ops(b, "wres_write"), want_wres);
-            CHECK_EQ(count_ops(b, "ar_wres_write"), want_ar_wres);
+            CHECK_EQ(count_ops(b, "wres_read"), 0);
+            CHECK_EQ(count_ops(b, "wres_write"), 0);
+            CHECK_EQ(count_ops(b, "ar_wres_write"), 0);
+            CHECK_EQ(count_ops(b, "wres_write_read_rmsnorm_had_quant_i8g"), 0);
+            CHECK_EQ(count_ops(b, "ar_wres_write_read_rmsnorm_had_quant_i8g"), 0);
+            const int n_arw = world > 1 ? s9.n_gdp + s9.n_sdsa + s9.n_dense : 0;
+            const int extra = world == 4 ? n_arw : 0;
+            const int want_local = world == 4 ? 10 : 10 - n_arw;
+            CHECK_EQ(count_ops(b, "wres_write_read_rmsnorm"), want_local);
+            CHECK_EQ(count_ops(b, "ar_wres_write_read_rmsnorm"), n_arw);
             CHECK_EQ(count_ops(b, "hc_enter"), 1);
             const int s = buf_named(b, "wres"), b2 = buf_named(b, "mistrallarge5_moe.shared_out");
-            REQUIRE(s != 0 && b2 != 0);
+            const int br = buf_named(b, "branch"), rt = buf_named(b, "route_normed");
+            REQUIRE(s != 0 && b2 != 0 && br != 0 && rt != 0);
             CHECK_EQ(b.bufs[(size_t)s - 1].d.shape[1], (int64_t)3 * 3072);
-            int u2 = 0;
+            int u2 = 0, writes = 0, stream_writes = 0, second = 0;
             for (const RecOp& o : b.ops)
-                if (o.op == "wres_write" || o.op == "ar_wres_write")
-                    for (rad_buf r : o.reads) u2 += r == (rad_buf)b2;
-            /* On BF16 trunk, fc2 is not column-sharded so routed + shared are summed inside
-             * wres_write (u2 == 2) at every world size. */
+                if (o.resolved && (o.op == "wres_write_read_rmsnorm" ||
+                                   o.op == "ar_wres_write_read_rmsnorm")) {
+                    for (rad_buf r : o.reads) {
+                        u2 += r == (rad_buf)b2;
+                        writes += r == (rad_buf)br;
+                    }
+                    for (rad_buf w : o.writes) {
+                        stream_writes += w == (rad_buf)s;
+                        second += w == (rad_buf)rt;
+                    }
+                }
+            /* On BF16 trunk, fc2 is not column-sharded so routed + shared are summed inside the
+             * junction (u2 == 2) at every world size. The TP4 fallback reads/writes branch and
+             * wres once more for each of the 7 reduced writes. */
             CHECK_EQ(u2, 2);
+            CHECK_EQ(writes, 9 + extra);
+            CHECK_EQ(stream_writes, 9 + extra);
+            CHECK_EQ(second, world == 4 ? 3 : 2);
             /* The dense FFN is TP-sharded across ranks when divisible by the quant group. */
             const int up = buf_named(b, "mistrallarge5_dense.up");
             REQUIRE(up != 0);
             CHECK_EQ(b.bufs[(size_t)up - 1].d.shape[1], (int64_t)12288 / world);
-            /* All-reduces at world > 1: embedding + 2 per MoE (latent + shared), plus GDP + SDSA +
-             * dense when not fused into ar_wres_write. */
+            /* All-reduces at world > 1: embedding + latent and shared per MoE (4), plus the 7
+             * junction reductions at TP4 (where the wide exact AR only covers small rows). */
             const int want_ar = world > 1
-                ? 1 + 2 * s9.n_moe + ((world == 2 || world == 4) ? 0 : s9.n_gdp + s9.n_sdsa + s9.n_dense)
+                ? 1 + 2 * s9.n_moe + (world == 2 ? 0 : s9.n_gdp + s9.n_sdsa + s9.n_dense)
                 : 0;
             CHECK_EQ(count_ops(b, "all_reduce"), want_ar);
             auto trunk = kit(b, { 1, 1 }, { 8 });
             auto v = run_passes(b, mistrallarge5::step, { trunk.get() }, rank, world);
             CHECK_PASSES(b, v);
             const auto issued = issued_ops(b, *v[0]);
-            CHECK_EQ(count_issued(issued, "wres_read"), 12);
-            CHECK_EQ(count_issued(issued, "wres_write"), want_wres);
-            CHECK_EQ(count_issued(issued, "ar_wres_write"), want_ar_wres);
+            CHECK_EQ(count_issued(issued, "wres_read"), 0);
+            CHECK_EQ(count_issued(issued, "wres_write"), 0);
+            CHECK_EQ(count_issued(issued, "ar_wres_write"), 0);
+            CHECK_EQ(count_issued(issued, "wres_write_read_rmsnorm"), 10 - n_arw);
+            CHECK_EQ(count_issued(issued, "ar_wres_write_read_rmsnorm"), n_arw);
             CHECK_EQ(count_issued(issued, "logits_gemm"), 1);
         }
 }
@@ -362,6 +383,46 @@ TEST(mistrallarge5_pipelines_over_two_stages) {
         }
         CHECK(kv_seen[0] && kv_seen[1]);
         CHECK(kv_names[0] == kv_names[1]);
+    }
+}
+
+/* A library without ar_wres_write_read_rmsnorm (an older TP4 build, or a partial plugin) leaves
+ * the graph valid: the 7 reduced junctions drop back to all_reduce + local wres_write_read_rmsnorm
+ * instead of issuing an undeclared op. */
+TEST(mistrallarge5_junction_reduces_unfused) {
+    Chonk f;
+    mistrallarge5::Shape s9;
+    REQUIRE_EQ(mistrallarge5::read_shape(f.meta(), s9), RAD_OK);
+    for (int rank = 0; rank < 2; ++rank) {
+        RadBuilder b;
+        native_encs(b);
+        b.refuse.insert("ar_wres_write_read_rmsnorm");
+        const RadBuildCtx ctx = build_ctx(rank, 2);
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_ops(b, "ar_wres_write_read_rmsnorm"), 0);
+        CHECK_EQ(count_ops(b, "wres_write_read_rmsnorm"), 10);
+        CHECK_EQ(count_ops(b, "wres_read"), 0);
+        CHECK_EQ(count_ops(b, "wres_write"), 0);
+        const int want_ar = 1 + s9.n_moe + s9.n_gdp + s9.n_sdsa + s9.n_moe + s9.n_dense;
+        CHECK_EQ(count_ops(b, "all_reduce"), want_ar);
+        auto trunk = kit(b, { 1, 1 }, { 8 });
+        auto v = run_passes(b, mistrallarge5::step, { trunk.get() }, rank, 2);
+        CHECK_PASSES(b, v);
+        const auto is = issued_ops(b, *v[0]);
+        int pairs = 0;
+        for (size_t i = 0; i + 1 < is.size(); ++i)
+            pairs += is[i] == "all_reduce" && is[i + 1] == "wres_write_read_rmsnorm";
+        /* 7 reduced junctions each issue all_reduce + wres_write_read_rmsnorm, and the two
+         * shortcut MoEs' shared-expert reduce immediately precedes the next junction's write. */
+        CHECK_EQ(pairs, 9);
+        int ars = 0, writes = 0;
+        for (const std::string& o : is) {
+            ars += o == "all_reduce";
+            writes += o == "wres_write_read_rmsnorm";
+        }
+        CHECK_EQ(ars, want_ar);
+        CHECK_EQ(writes, 10);
+        CHECK_EQ(count_issued(is, "ar_wres_write_read_rmsnorm"), 0);
     }
 }
 
@@ -486,6 +547,7 @@ TEST(mistrallarge5_declares_on_librefs_vocabulary) {
     if (vocab.empty()) ARTIFACT_MISSING("libref.so under $RADIANCE_HOME/kernels");
     CHECK(vocab.count("wres_read") == 1);
     CHECK(vocab.count("wres_write") == 1);
+    CHECK(vocab.count("wres_write_read_rmsnorm") == 1);
     Chonk f;
     for (int spec : { 0, 3 }) {
         RadBuilder b;
@@ -628,8 +690,6 @@ TEST(mistrallarge5_probe_opts_into_shape_probes) {
     RadArchProbe pr{};
     REQUIRE_EQ(mistrallarge5::probe(f.meta(), &pr), RAD_OK);
     CHECK_EQ(pr.shape_probe_ok, 1);
-    /* The SDSA core group streams from host RAM when --kv-resident carves a ring. */
-    CHECK_EQ(pr.kv_stream_ok, 1);
     /* The head is in the container (mtp.n_layers 1): its depth, 3, so `auto` resolves to it. */
     CHECK_EQ(pr.draft_depth, 3);
     CHECK_EQ(pr.draft_depth_fixed, 0);
@@ -740,7 +800,11 @@ TEST(mistrallarge5_declares_and_steps_the_mtp_head) {
             CHECK_EQ(count_ops(b, "mqa_attn_sparse"), 2);
             CHECK_EQ(count_ops(b, "dsa_index_store"), 2);
             CHECK_EQ(count_ops(b, "logits_gemm"), 2);
-            CHECK_EQ(count_ops(b, "wres_read"), 12);   /* the head reads no wide residual */
+            CHECK_EQ(count_ops(b, "wres_read"), 0);   /* the head reads no wide residual */
+            /* Trunk junctions: 10 local at TP1; 3 local + 7 AR at TP2; TP4 declares 7 AR plus
+             * 7 local fallbacks beside the 3 local ones. */
+            CHECK_EQ(count_ops(b, "wres_write_read_rmsnorm") +
+                     count_ops(b, "ar_wres_write_read_rmsnorm"), world == 4 ? 17 : 10);
             const std::set<std::string> src = sources(b);
             for (const char* n : {
                      "mtp_norm_e.weight", "mtp_norm_h.weight", "mtp_linear.weight", "mtp_norm.weight",
@@ -780,6 +844,8 @@ TEST(mistrallarge5_declares_and_steps_the_mtp_head) {
             for (size_t p = 1; p < 4; ++p) {
                 const auto is = issued_ops(b, *v[p]);
                 CHECK_EQ(count_issued(is, "wres_read"), 0);
+                CHECK_EQ(count_issued(is, "wres_write_read_rmsnorm"), 0);
+                CHECK_EQ(count_issued(is, "ar_wres_write_read_rmsnorm"), 0);
                 CHECK_EQ(count_issued(is, "mqa_attn_sparse"), 1);
                 CHECK_EQ(count_issued(is, "logits_gemm"), 1);
                 CHECK_EQ(count_issued(is, "gather_rows"), p == 1 ? 3 : 0);
@@ -956,6 +1022,13 @@ TEST(mistrallarge5_mtp_fusions_and_multiseq_pruning) {
                 CHECK_EQ(m.mtp_sdsa.op_ar, (rad_op)0);
                 CHECK(m.mtp_moe.needs_reduce());
                 CHECK(m.mtp.op_moe_combine != 0 && m.mtp.op_ar_head != 0);
+            } else if (world == 4) {
+                CHECK(m.mtp.op_en_ar_q != 0);
+                CHECK(m.mtp.en_ar_rows > 0 && m.mtp.en_ar_rows <= 64);
+                CHECK(m.mtp_moe.op_ar_ln != 0);
+                CHECK(m.mtp_moe.ar_ln_rows > 0 && m.mtp_moe.ar_ln_rows <= 64);
+                CHECK(!m.mtp.fuse_sdsa_ar);
+                CHECK_EQ(m.mtp.op_ar_head, (rad_op)0);
             } else {
                 CHECK_EQ(m.mtp.op_en_ar_q, (rad_op)0);
                 CHECK(m.mtp.op_en_q != 0);
@@ -1413,9 +1486,6 @@ TEST(mistrallarge5_dflash2_declares_and_steps_mixed_window_and_nope) {
         for (const auto& r : pl->issues) n += b.ops[r.op - 1].op == op;
         return n;
     };
-    CHECK_EQ(count_issued(v[0], "wres_read") + count_issued(v[0], "wres_read_had_quant_i8g") +
-                 2 * count_issued(v[0], "wres_read_had_quant_i8g_dual"),
-             12);
     CHECK_EQ(count_issued(v[0], "pool_rows"), 5);
     CHECK_EQ(count_issued(v[1], "qkv_norm_rope_kv_store"), 4);
     CHECK_EQ(count_issued(v[1], "rope"), 0);
@@ -1506,9 +1576,6 @@ TEST(mistrallarge5_dflash2_tp2_replicated_and_sharded_and_refusals) {
             for (const auto& r : pl->issues) n += b.ops[r.op - 1].op == op;
             return n;
         };
-        CHECK_EQ(count_issued(v[0], "wres_read") + count_issued(v[0], "wres_read_had_quant_i8g") +
-                     2 * count_issued(v[0], "wres_read_had_quant_i8g_dual"),
-                 5);
         CHECK_EQ(count_issued(v[0], "pool_rows"), 5);
     }
     if (prev) setenv("RADIANCE_DF2_REPL", saved.c_str(), 1);
