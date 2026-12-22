@@ -2330,7 +2330,11 @@ void Engine::probe_arena_levels() {
     lo = std::max<int64_t>(lo, 256);
     arena_span_rows_ = 0;
     const int64_t span_rows = cfg_.prefill_span > 1 ? prefill_shared_tok(cfg_) : 0;
-    const int64_t ladder_cap = span_rows > 0 ? std::min(span_rows, cfg_.max_tok) : cfg_.max_tok;
+    int64_t ladder_cap = span_rows > 0 ? std::min(span_rows, cfg_.max_tok) : cfg_.max_tok;
+    if (const char* lc = std::getenv("RADIANCE_ARENA_LADDER_CAP"); lc && *lc) {
+        const int64_t cap = std::strtoll(lc, nullptr, 10);
+        if (cap > 0 && cap < ladder_cap) ladder_cap = cap;
+    }
     std::vector<int64_t> want;
     for (int64_t R = lo; R < ladder_cap; R *= 4) want.push_back(R);
     if (span_rows >= lo && span_rows < cfg_.max_tok &&
