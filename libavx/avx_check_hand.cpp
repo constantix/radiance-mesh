@@ -5226,6 +5226,8 @@ void mqa_sparse_fp8_cases(std::vector<Hand>& hs) {
      .pi("M", 2).pi("heads", 2).pi("head_dim", 4).pi("block_size", 4)
      .pf("scale", 0.0009765625).ps("dtype", "bf16").ps("kv_dtype", "bf16");
     hs.push_back(std::move(r));
+}
+
 static void ep_a2a_cases(std::vector<Hand>& hs) {
     const int64_t M = 3, K = 2, ne = 8;
     std::vector<int32_t> meta(32 + M * (1 + K + 1), -1);
