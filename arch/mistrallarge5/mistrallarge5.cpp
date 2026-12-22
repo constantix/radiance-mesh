@@ -1610,8 +1610,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
     auto& m = *models[rad_slot(c)];
     const int64_t T = batch->n_tok, E = m.g.n_embd;
     if (batch->enc) {
-        /* Under a pipeline only the first stage declares the tower, and only it is released. */
-        if (m.vision.on) m.vision.step(c, batch);
+        /* PixtralNative is replicated with no collectives, and core/engine_mm.cpp only reads back
+         * enc_rank() (stage 0's rank 0 under --pp, rank 0 otherwise). Skip the redundant peer
+         * pass so --vision-tower-placement ram reads the pinned tower over PCIe once instead of
+         * once per rank. */
+        if (m.vision.on && m.g.rank == 0) m.vision.step(c, batch);
         return;
     }
     if (m.have_mtp) m.mtp.upload_vocab(c);
