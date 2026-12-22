@@ -473,6 +473,7 @@ struct Model {
     /* The vision tower and the scatter of its rows into the embedding (0 when not declared). */
     PixtralNative vision{};
     ImageRows     inject{};
+    bool          media = false;
     WideEnter        enter{};
     const WideWrite* tail_write = nullptr;
     WideReadout      readout{};
@@ -954,7 +955,9 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
     auto& g = m.g;
     const int l = (int)m.s.n_sub;
     Ml5Mtp::Wire w;
-    w.images = m.vision.on;
+    /* Under --pp the tower is stage 0's, while the last stage's MTP head still scatters the same
+     * encoder rows over its own lookup (the core stages them on every rank). */
+    w.images = m.media;
     w.final_hidden = m.final_hidden;
     w.logits = m.logits;
     w.branch = m.y;
@@ -1314,11 +1317,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         { g.n_vocab, g.n_embd }, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
         if (!m.head) return RAD_E_INVAL;
     }
-    const bool media = PixtralNative::present(meta) && ctx->max_enc_patches > 0;
-    if (media && m.pp > 1) {
-        fprintf(stderr, "radiance: mistrallarge5: --pp serves text only; pass --mm-max-patches 0\n");
-        return RAD_E_UNSUPPORTED;
-    }
+    m.media = PixtralNative::present(meta) && ctx->max_enc_patches > 0;
     if (m.first) {
         m.embed = rw(b,
                      RAD_OP(b, "embed_lookup",
@@ -1586,11 +1585,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
     auto& m = *models[rad_slot(c)];
     const int64_t T = batch->n_tok, E = m.g.n_embd;
     if (batch->enc) {
-        if (!m.vision.on) {
-            rad_step_fail(c, "mistrallarge5: an encoder pass, and no vision tower is declared");
-            return;
-        }
-        m.vision.step(c, batch);
+        /* Under a pipeline only the first stage declares the tower, and only it is released. */
+        if (m.vision.on) m.vision.step(c, batch);
         return;
     }
     if (m.have_mtp) m.mtp.upload_vocab(c);
