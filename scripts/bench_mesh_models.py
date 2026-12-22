@@ -77,18 +77,79 @@ MODELS = {
         "depth_lens": {"32k": 128000, "64k": 256000},
         "concs": [8, 32],
     },
+    "nemochonk-nano-pp2": {
+        "served_name": "nemochonk-nano-95b-a7b",
+        "model": "/mnt/gostar_data/models/NemoChonk-Nano-95B-A7B-Preview-radiance/nemochonk-nano-95b-a7b-preview-native-i8head.rad",
+        "yaml_cfg": {
+            "tp": 4, "pp": 2, "pp-split": "20,20", "mm-max-patches": 0, "tp-wire": "exact",
+            "kv-cache-dtype": "fp8", "placement": "expert_tiered", "host-pool-mib": 8000,
+            "max-num-seqs": 4, "max-model-len": 262144, "max-num-batched-tokens": 4096,
+            "prefill-span": 8, "checkpoint-interval": 4096, "prefix-cache-mib": 4096,
+            "prefix-resume": "nearest", "checkpoint-policy": "tip-only", "checkpoint-slots": 16,
+            "num-speculative-tokens": 7, "draft-verify": "traversal", "draft-window": "fixed",
+            "draft-coupling": "on", "draft-depth": "adaptive", "draft-depth-load": "on",
+            "draft-depth-load-from": 4, "draft-depth-max": 4,
+            "plugin-options": {"mistrallarge5": {
+                "draft-vocab": "/mnt/gostar_data/models/NemoChonk-Nano-95B-A7B-Preview-radiance/draft-vocab.txt",
+                "draft-vocab-rows": 49152,
+            }},
+        },
+        "prefill_lens": {"32k": 128000, "128k": 512000},
+        "depth_lens": {"32k": 128000, "64k": 256000},
+        "c1_max_tok": 256,
+        "concs": [4],
+    },
+    "nemochonk-flash-pp2": {
+        "served_name": "nemochonk-flash-422b",
+        "model": "/mnt/gostar_data/models/NemoChonk-Flash-422B-IQ3R-S-RAD/nemochonk-flash-422b-iq3r-s.rad",
+        "yaml_cfg": {
+            "tp": 4, "pp": 2, "pp-split": "26,26", "mm-max-patches": 0, "tp-wire": "exact",
+            "kv-cache-dtype": "fp8", "placement": "expert_tiered", "host-pool-mib": 75000,
+            "embedding-placement": "ram", "gpu-headroom-mib": 64,
+            "max-num-seqs": 2, "max-model-len": 262144, "max-num-batched-tokens": 4096,
+            "prefill-span-first": "on", "prefill-span-min": 0, "prefill-span": 4,
+            "prefix-cache-mib": 4096, "prefix-cache-ttl": 0, "prefix-resume": "nearest",
+            "checkpoint-interval": 8192, "checkpoint-policy": "tip-only",
+            "num-speculative-tokens": 3, "draft-verify": "traversal", "draft-coupling": "on",
+            "draft-depth": "adaptive", "draft-depth-load": "on",
+            "plugin-options": {"mistrallarge5": {
+                "draft-vocab": "/mnt/gostar_data/models/NemoChonk-Flash-422B-IQ3R-S-RAD/nemochonk-draft-vocab.txt",
+                "draft-vocab-rows": 49152,
+                "expert-split": "experts",
+            }},
+        },
+        "prefill_lens": {"64k": 256000},
+        "depth_lens": {"32k": 128000},
+        "c1_max_tok": 2048,
+        "concs": [2],
+    },
 }
 
-P_DEC = (
-    "Explain how pipeline parallelism and tensor parallelism work together in "
-    "distributed LLM inference, including scheduling bubbles, micro-batching, "
-    "and KV cache sharding."
-)
+P_DECODE_PROMPTS = {
+    "prose": (
+        "Explain how pipeline parallelism and tensor parallelism work together in "
+        "distributed LLM inference, including scheduling bubbles, micro-batching, "
+        "and KV cache sharding."
+    ),
+    "code": (
+        "Write a clean C++20 thread-safe bounded ring buffer template class with "
+        "push, try_pop, and shutdown methods using std::mutex and std::condition_variable, "
+        "plus a short usage example."
+    ),
+}
 
 
 def load_corpus(repo_root):
     parts = []
-    for rel in ("spec.md", "CMakeLists.txt", "arch/mistrallarge5/mistrallarge5.cpp"):
+    for rel in (
+        "spec.md",
+        "CMakeLists.txt",
+        "core/engine.cpp",
+        "core/sched/scheduler.cpp",
+        "arch/mistrallarge5/mistrallarge5.cpp",
+        "arch/qwen4exp_fp8/qwen4exp_fp8.cpp",
+        "docs/GUIDE.md",
+    ):
         p = os.path.join(repo_root, rel)
         if os.path.exists(p):
             with open(p, encoding="utf-8", errors="replace") as f:
@@ -97,6 +158,22 @@ def load_corpus(repo_root):
     if not blob:
         raise RuntimeError(f"no corpus files found under {repo_root}")
     return blob
+
+
+def render_yaml(cfg_dict, indent=0):
+    sp = "  " * indent
+    out = []
+    for k, v in cfg_dict.items():
+        if isinstance(v, dict):
+            out.append(f"{sp}{k}:")
+            out.extend(render_yaml(v, indent + 1))
+        elif isinstance(v, bool):
+            out.append(f"{sp}{k}: {'true' if v else 'false'}")
+        elif isinstance(v, (int, float)):
+            out.append(f"{sp}{k}: {v}")
+        else:
+            out.append(f"{sp}{k}: {json.dumps(str(v))}")
+    return out
 
 
 def rad_yaml_supports(build_dir, flag):
@@ -155,21 +232,35 @@ def bench_one(version, model_key, build_dir, repo_root, port, out_root):
             out = json.loads(resp.read().decode())
         return time.time() - t0, out["usage"]["prompt_tokens"], out["usage"]["completion_tokens"]
 
-    cmd = [
-        f"{build_dir}/bin/rad-yaml",
-        "--model", spec["model"],
-        "--radiance-home", f"{build_dir}/radiance_home",
-        "--served-model-name", spec["served_name"],
-        "--host", "127.0.0.1",
-        "--port", str(port),
-    ] + list(spec["args"])
-    opt = spec.get("optional_args", [])
-    if opt and rad_yaml_supports(build_dir, opt[0]):
-        cmd.extend(opt)
+    if "yaml_cfg" in spec:
+        cfg_obj = {
+            "server": {
+                "radiance-home": f"{build_dir}/radiance_home",
+                "host": "127.0.0.1",
+                "port": port,
+            },
+            "models": {
+                spec["served_name"]: {"model": spec["model"], **spec["yaml_cfg"]},
+            },
+        }
+        with open(cfg_path, "w") as f:
+            f.write("\n".join(render_yaml(cfg_obj)) + "\n")
+    else:
+        cmd = [
+            f"{build_dir}/bin/rad-yaml",
+            "--model", spec["model"],
+            "--radiance-home", f"{build_dir}/radiance_home",
+            "--served-model-name", spec["served_name"],
+            "--host", "127.0.0.1",
+            "--port", str(port),
+        ] + list(spec["args"])
+        opt = spec.get("optional_args", [])
+        if opt and rad_yaml_supports(build_dir, opt[0]):
+            cmd.extend(opt)
 
-    ry = subprocess.run(cmd, capture_output=True, text=True, check=True)
-    with open(cfg_path, "w") as f:
-        f.write(ry.stdout)
+        ry = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        with open(cfg_path, "w") as f:
+            f.write(ry.stdout)
 
     print(f"=== BENCH {version} | {model_key} ({build_dir}) ===", flush=True)
     scope_name = re.sub(r"[^a-zA-Z0-9_-]", "-", f"mesh-std-{version}-{model_key}-{port}")
@@ -229,29 +320,31 @@ def bench_one(version, model_key, build_dir, repo_root, port, out_root):
             }
             print(f"  prefill-{label:<4s} : prompt={pt:6d} step={ss:5.2f}s step_tps={pt/ss:7.0f} wall={dt:5.2f}s", flush=True)
 
-        # 2. Shallow C=1 decode (3 runs, 256 tok each)
-        ms_list, tps_list, step_list = [], [], []
-        for i in range(3):
+        # 2. Shallow C=1 decode (prose + code prompts)
+        c1_tok = spec.get("c1_max_tok", 256)
+        c1_res = {}
+        for kind, ptext in P_DECODE_PROMPTS.items():
             s0 = stats()
-            dt, pt, gt = req_one(f"[c1-const-{i}] " + P_DEC, 256)
+            dt, pt, gt = req_one(f"[c1-{kind}-const] " + ptext, c1_tok)
             s1 = stats()
             ds = max((s1["step_ns_decode"] - s0["step_ns_decode"]) / 1e9, 1e-6)
             steps = max(s1["steps_decode"] - s0["steps_decode"], 1)
-            ms_list.append(ds * 1000.0 / steps)
-            tps_list.append(gt / ds)
-            step_list.append(steps)
-        result["decode_c1"] = {
-            "tps_runs": [round(x, 1) for x in tps_list],
-            "ms_step_runs": [round(x, 2) for x in ms_list],
-            "steps_runs": step_list,
-            "mean_tps": round(sum(tps_list) / len(tps_list), 1),
-            "mean_ms_step": round(sum(ms_list) / len(ms_list), 2),
-        }
-        print(
-            f"  decode-C1    : mean_tps={result['decode_c1']['mean_tps']:6.1f} "
-            f"mean_ms/step={result['decode_c1']['mean_ms_step']:5.2f} runs={result['decode_c1']['ms_step_runs']}",
-            flush=True,
-        )
+            c1_res[kind] = {
+                "gen_tokens": gt,
+                "decode_s": round(ds, 3),
+                "tps": round(gt / ds, 1),
+                "steps": steps,
+                "ms_step": round(ds * 1000.0 / steps, 2),
+                "wall_s": round(dt, 3),
+            }
+            print(
+                f"  decode-C1-{kind:<5s}: gen={gt:4d} tps={gt/ds:6.1f} steps={steps:4d} "
+                f"ms/step={ds*1000/steps:5.2f} wall={dt:5.2f}s",
+                flush=True,
+            )
+        c1_res["mean_tps"] = round(sum(v["tps"] for v in c1_res.values() if isinstance(v, dict)) / len(P_DECODE_PROMPTS), 1)
+        c1_res["mean_ms_step"] = round(sum(v["ms_step"] for v in c1_res.values() if isinstance(v, dict)) / len(P_DECODE_PROMPTS), 2)
+        result["decode_c1"] = c1_res
 
         # 3. Decode at depth (32K / 64K cold prompt -> 256 tok decode)
         for label, nchars in spec["depth_lens"].items():
@@ -282,7 +375,7 @@ def bench_one(version, model_key, build_dir, repo_root, port, out_root):
             t0 = time.time()
             lats, tot_g, errs = [], 0, 0
             with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as ex:
-                futs = [ex.submit(req_one, f"[c{conc}-const-{i}] " + P_DEC, 256) for i in range(conc)]
+                futs = [ex.submit(req_one, f"[c{conc}-const-{i}] " + P_DECODE_PROMPTS["prose"], 256) for i in range(conc)]
                 for f in concurrent.futures.as_completed(futs):
                     try:
                         dt_i, _, gt_i = f.result()
@@ -357,26 +450,36 @@ def write_summary(out_root):
         lines.append(f"## {mkey}")
         lines.append("")
         lines.append(
-            "| Version | 32K prefill | 128K prefill | C=1 dec | 32K-depth dec | 64K-depth dec | C=8 agg | C=32 agg |"
+            "| Version | 32K prefill | 64K prefill | 128K prefill | C=1 prose | C=1 code | 32K-depth dec | 64K-depth dec | conc agg |"
         )
-        lines.append("|---|---|---|---|---|---|---|---|")
+        lines.append("|---|---|---|---|---|---|---|---|---|")
         for d in sorted(by_model[mkey], key=lambda x: x["version"]):
             pf32 = d["prefill"].get("32k", {})
+            pf64 = d["prefill"].get("64k", {})
             pf128 = d["prefill"].get("128k", {})
             c1 = d["decode_c1"]
+            c1p = c1.get("prose", {})
+            c1c = c1.get("code", {})
             dp32 = d["decode_depth"].get("32k", {})
             dp64 = d["decode_depth"].get("64k", {})
-            c8 = d["decode_conc"].get("C8", {})
-            c32 = d["decode_conc"].get("C32", {})
+            conc_str = " / ".join(
+                f"{ck}: {cv.get('agg_tps', 0):.1f} ({cv.get('ms_step', 0):.2f}ms)"
+                for ck, cv in sorted(d["decode_conc"].items())
+            )
+            pf_fmt = lambda x: f"{x['step_tps']:.0f} t/s ({x['wall_s']:.2f}s)" if x else "-"
+            d_fmt = lambda x: f"{x['decode_tps']:.1f} t/s ({x['ms_step']:.2f}ms)" if x else "-"
+            p_fmt = lambda x: f"{x['tps']:.1f} t/s ({x['ms_step']:.2f}ms)" if x else "-"
+            c1p_str = p_fmt(c1p) if c1p else f"{c1.get('mean_tps', 0):.1f} t/s ({c1.get('mean_ms_step', 0):.2f}ms)"
             lines.append(
                 f"| `{d['version']}` "
-                f"| {pf32.get('step_tps', 0):.0f} t/s ({pf32.get('wall_s', 0):.2f}s) "
-                f"| {pf128.get('step_tps', 0):.0f} t/s ({pf128.get('wall_s', 0):.2f}s) "
-                f"| {c1.get('mean_tps', 0):.1f} t/s ({c1.get('mean_ms_step', 0):.2f}ms) "
-                f"| {dp32.get('decode_tps', 0):.1f} t/s ({dp32.get('ms_step', 0):.2f}ms) "
-                f"| {dp64.get('decode_tps', 0):.1f} t/s ({dp64.get('ms_step', 0):.2f}ms) "
-                f"| {c8.get('agg_tps', 0):.1f} t/s ({c8.get('ms_step', 0):.2f}ms) "
-                f"| {c32.get('agg_tps', 0):.1f} t/s ({c32.get('ms_step', 0):.2f}ms) |"
+                f"| {pf_fmt(pf32)} "
+                f"| {pf_fmt(pf64)} "
+                f"| {pf_fmt(pf128)} "
+                f"| {c1p_str} "
+                f"| {p_fmt(c1c)} "
+                f"| {d_fmt(dp32)} "
+                f"| {d_fmt(dp64)} "
+                f"| {conc_str or '-'} |"
             )
         lines.append("")
 

@@ -1,0 +1,64 @@
+{
+  "version": "2.12.0+mesh",
+  "model": "nemochonk-flash-pp2",
+  "served_name": "nemochonk-flash-422b",
+  "build_dir": "/mnt/gostar_data/radiance-builds/ml5-pp2",
+  "memory": {
+    "arena_gib": 2.38,
+    "vram_weights_gib": 27.03,
+    "vram_kv_gib": 1.3,
+    "pinned_gib": 83.05
+  },
+  "prefill": {
+    "64k": {
+      "prompt_tokens": 66938,
+      "step_s": 31.479,
+      "step_tps": 2126.4,
+      "wall_s": 47.313
+    }
+  },
+  "decode_c1": {
+    "prose": {
+      "gen_tokens": 2048,
+      "decode_s": 21.911,
+      "tps": 93.5,
+      "steps": 512,
+      "ms_step": 42.8,
+      "wall_s": 22.743
+    },
+    "code": {
+      "gen_tokens": 2048,
+      "decode_s": 28.903,
+      "tps": 70.9,
+      "steps": 809,
+      "ms_step": 35.73,
+      "wall_s": 29.179
+    },
+    "mean_tps": 82.2,
+    "mean_ms_step": 39.27
+  },
+  "decode_depth": {
+    "32k": {
+      "prompt_tokens": 32729,
+      "gen_tokens": 256,
+      "decode_s": 4.794,
+      "decode_tps": 53.4,
+      "steps": 95,
+      "ms_step": 50.47,
+      "wall_s": 26.956
+    }
+  },
+  "decode_conc": {
+    "C2": {
+      "gen_tokens": 512,
+      "agg_tps": 95.3,
+      "step_tps": 107.5,
+      "steps": 107,
+      "ms_step": 44.52,
+      "wall_s": 5.374,
+      "p50_s": 5.372,
+      "max_s": 5.372,
+      "errs": 0
+    }
+  }
+}
