@@ -1783,7 +1783,7 @@ int Engine::load_weights() {
         };
 
         std::vector<uint8_t> shared_tower_w(r->program.weights.size(), 0);
-        if (r->index > 0) {
+        if (r->index != cfg_.tower_owner_rank()) {
             for (const MoveUnit& mu : r->plan.units) {
                 if (!mu.shared_tower) continue;
                 for (rad_weight wi : mu.weights)

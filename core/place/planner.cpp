@@ -76,7 +76,7 @@ int strategy_parse(const char* s, Strategy* out) {
 Budgets Budgets::from(const Config& c) {
     Budgets b;
     b.vram_weights = c.vram_weights_mib * 1024 * 1024;
-    b.host_pool    = c.host_pool_total_mib_for_rank(0) * 1024 * 1024;
+    b.host_pool    = c.host_pool_total_mib_for_rank(c.tower_owner_rank()) * 1024 * 1024;
     b.ssd          = c.weights_disk_tier;
     return b;
 }
@@ -1202,6 +1202,7 @@ int Planner::pin_towers(const Program& prog, const Config& cfg, Plan* p) const {
         }
         return true;
     };
+    const int owner = cfg.tower_owner_rank();
     int64_t need = 0, need_own = 0, n = 0, n_shared = 0;
     for (const MoveUnit& mu : p->units) {
         if (!tower(mu)) continue;
@@ -1209,7 +1210,7 @@ int Planner::pin_towers(const Program& prog, const Config& cfg, Plan* p) const {
         need += mu.slot_bytes;
         const bool rep = cfg.tp > 1 && is_replicated(mu);
         if (rep) ++n_shared;
-        if (!rep || in_.rank == 0) need_own += mu.slot_bytes;
+        if (!rep || in_.rank == owner) need_own += mu.slot_bytes;
     }
     /* Engine::plan resolves Ram only where weight_footprint found a tower by the same test. */
     if (!n) {
@@ -1229,7 +1230,7 @@ int Planner::pin_towers(const Program& prog, const Config& cfg, Plan* p) const {
     for (MoveUnit& mu : p->units) {
         if (!tower(mu)) continue;
         const bool rep = cfg.tp > 1 && is_replicated(mu);
-        if (!rep || in_.rank == 0) {
+        if (!rep || in_.rank == owner) {
             p->host_budget -= mu.slot_bytes;
             p->tower_host_bytes += mu.slot_bytes;
         }
@@ -1238,13 +1239,14 @@ int Planner::pin_towers(const Program& prog, const Config& cfg, Plan* p) const {
         mu.site = Site::DeviceZeroCopy;
         mu.movable = false;
         mu.host_forced = true;
-        mu.reason = rep && in_.rank > 0
-                        ? "--vision-tower-placement ram; shared from rank 0's pinned host pool"
+        mu.reason = rep && in_.rank != owner
+                        ? "--vision-tower-placement ram; shared from tower owner's pinned host pool"
                         : "--vision-tower-placement ram; read over the link in place";
     }
-    if (n_shared == n && in_.rank > 0)
-        RAD_INFO("placement: the encoder towers, %lld units (%s), shared from rank 0's pinned "
-                 "host pool (--vision-tower-placement ram)", (long long)n, humanb(need).c_str());
+    if (n_shared == n && in_.rank != owner)
+        RAD_INFO("placement: the encoder towers, %lld units (%s), shared from rank %d's pinned "
+                 "host pool (--vision-tower-placement ram)", (long long)n, humanb(need).c_str(),
+                 owner);
     else
         RAD_INFO("placement: the encoder towers, %lld units (%s), in the pinned host pool, read in "
                  "place (--vision-tower-placement ram%s)", (long long)n, humanb(need).c_str(),

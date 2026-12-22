@@ -206,7 +206,7 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
             us.static_off = align_up(static_need, RAD_ALIGN_UNIT);
             static_need = us.static_off + mu.bytes;
         } else if (mu.tier == Tier::HostPinned) {
-            if (mu.shared_tower && cfg_.shared_towers && cfg_.rank > 0 && !mu.weights.empty()) {
+            if (mu.shared_tower && cfg_.shared_towers && !mu.weights.empty()) {
                 const std::string& key = prog.weights[mu.weights[0]].name;
                 auto it = cfg_.shared_towers->find(key);
                 if (it != cfg_.shared_towers->end()) {
@@ -706,7 +706,7 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         const MoveUnit& mu = plan.units[(size_t)u];
         UnitState& us = unit_[(size_t)u];
         us.slab_slot = mu.slab_slot;
-        if (mu.shared_tower && cfg_.shared_towers && cfg_.rank == 0 && !mu.weights.empty() &&
+        if (mu.shared_tower && cfg_.shared_towers && !us.shared_host && !mu.weights.empty() &&
             us.tier == Tier::HostPinned && us.pool_slot >= 0 && us.klass >= 0) {
             const ClassPools& cp = pools_[(size_t)us.klass];
             if (cp.has_pool() && cp.has_pool_dev()) {

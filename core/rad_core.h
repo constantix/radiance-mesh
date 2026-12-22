@@ -1306,10 +1306,14 @@ struct Config {
     int64_t        tower_host_mib  = 0;
     /* The pinned host pool one rank allocates: --host-pool-mib and the tables placed beside it. */
     int64_t host_pool_total_mib() const { return host_pool_mib + embedding_host_mib + tower_host_mib; }
-    /* The encoder tower is replicated across TP ranks and read-only, so rank 0 pins one shared
-     * copy in host memory and ranks 1..tp-1 reuse its device-mapped pointer. */
+    /* The encoder tower is replicated across the ranks that hold it and read-only, so the first
+     * rank that declares it (rank 0, or stage 0's first rank under --pp) pins one shared copy in
+     * host memory and the other ranks holding it reuse its device-mapped pointer. */
+    int tower_owner_rank() const {
+        return pp > 1 && tp > 0 && tp % pp == 0 ? (pp - 1) * (tp / pp) : 0;
+    }
     int64_t host_pool_total_mib_for_rank(int rank) const {
-        return host_pool_mib + embedding_host_mib + (rank == 0 ? tower_host_mib : 0);
+        return host_pool_mib + embedding_host_mib + (rank == tower_owner_rank() ? tower_host_mib : 0);
     }
     bool    deterministic = false;
     /* --control-vector off|on. Without the flag (`disabled`) no vector is loaded: the program
