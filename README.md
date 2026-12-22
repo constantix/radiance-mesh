@@ -7,19 +7,41 @@ Constantin ([`constantix`](https://github.com/constantix)): **pipeline paralleli
 
 > **Credit and attribution.** This repository is a standalone copy of upstream
 > [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) (Apache-2.0, see [`LICENSE`](LICENSE) and
-> [`NOTICE`](NOTICE)) at release **2.10.0**, with its full git history, plus the commits listed below. The engine,
-> kernels, architectures and everything not named here are the work of StillDeadcode and the upstream contributors;
-> every upstream commit keeps its original author. This is **not** a GitHub fork and nothing here has been merged
-> upstream (yet): `main` is upstream 2.10.0 + the two mesh features. Use upstream for anything you want supported.
+> [`NOTICE`](NOTICE)), with its full git history, plus the mesh commits. The engine, kernels, architectures and
+> everything not named here are the work of StillDeadcode and the upstream contributors; every upstream commit keeps
+> its original author. This is **not** a GitHub fork. Use upstream for anything you want supported.
 
-| branch | contents |
+| branch / tag | contents |
 |---|---|
-| `main` | upstream 2.10.0 + PP × TP + DP × TP/EP, integrated (the two meshes are exclusive: `--pp` with `--dp-attn`/`--dp-size` is refused) |
-| `feat/pp2-tp2` | upstream 2.10.0 + PP × TP only |
-| `feat/dp-ep-mesh` | upstream 2.10.0 + DP × TP/EP only |
+| `main` (`2.10.1+mesh`) | upstream **2.10.1** + PP × TP + DP × TP/EP (faster decode baseline; predates upstream `#1008` peer barrier) |
+| `feat/mesh-r212` (`2.12.0+mesh`) | upstream **2.12.0** + PP × TP + DP × TP/EP + [PR #1613](https://codeberg.org/StillDeadcode/radiance/pulls/1613) (`moe_iqr_kernel` fast-path); keeps upstream `#1008` safety barrier |
+| `feat/pp2-tp2` | PP × TP only |
+| `feat/dp-ep-mesh` | DP × TP/EP only |
 
-`main` builds for `gfx1201` and passes `ctest -L fast` (including `abi_layout_test`, `config_test`, `sched_test`,
-`ep_a2a_test`, `ref_test`, `arch_test`, `avx_check`).
+The two meshes are exclusive: `--pp` with `--dp-attn`/`--dp-size` is refused.
+
+## Benchmarks
+
+Standard model-specific PP2×TP2 benchmark: [`scripts/bench_mesh_models.py`](scripts/bench_mesh_models.py).
+Each tagged version publishes JSON results under `bench/results/<version>/` and updates
+[`bench/results/SUMMARY.md`](bench/results/SUMMARY.md):
+
+```sh
+python3 scripts/bench_mesh_models.py \
+  --version 2.12.0+mesh \
+  --build /path/to/build \
+  --models qwen4-iq6r-pp2,qfn-iqr-v4-pp2,qfn-iq5r-v4-pp2
+```
+
+Every model runs: memory/VRAM split, cold `32K` and `128K` prefills, `3× C=1` shallow decode, **`32K`-depth and
+`64K`-depth decode**, and concurrent `C=8` / `C=32` decode (`256` tokens each, `0` errors).
+
+See [`bench/results/SUMMARY.md`](bench/results/SUMMARY.md) and the GitHub Releases for `2.10.1+mesh` and
+`2.12.0+mesh` for the full side-by-side numbers. Summary of `2.12.0+mesh` vs `2.10.1+mesh`:
+- Upstream 2.11/2.12 intentionally kept a hardware AQL barrier behind every `peer_inflight` collective to avoid
+  open issue [`#1008`](https://codeberg.org/StillDeadcode/radiance/issues/1008) (single-engine `gfx1201` TP2 hang
+  requiring MODE1 reset). An experimental revert recovered `+18.3%` on Qwen4-35B `C=32`, but was reverted for safety.
+- No extra context-depth collapse on either version: `ms/step` scales smoothly from shallow `C=1` → `32K` → `64K`.
 
 ## 2-stage pipeline × TP2 (`--tp 4 --pp 2`)
 
@@ -79,10 +101,11 @@ the full list of limits.
 
 ```sh
 # Qwen4-35B-A3B IQ6R + native MTP on four cards: two pipeline stages of TP2, 32 sequences, bf16 KV
-radiance --model qwen4-35b-a3b-iq6r-long-mtp.rad --tp 4 --pp 2 --tp-wire exact \
+# (--num-speculative-tokens 3 --draft-depth fixed --draft-depth-load off beats adaptive+load at C=32)
+radiance --model qwen4-35b-a3b-iq6r-long-mtp.rad --tp 4 --pp 2 --pp-split 20,20 --tp-wire exact \
          --kv-cache-dtype bf16 --max-num-seqs 32 --max-model-len 295000 \
-         --num-speculative-tokens 4 --draft-window fixed --draft-depth adaptive --draft-depth-load on \
-         --draft-coupling on          # add --pp-split 22,18 to state the split; this is the MTP default
+         --num-speculative-tokens 3 --draft-window fixed --draft-depth fixed --draft-depth-load off \
+         --draft-coupling on
 ```
 
 ## DP attention × TP/EP mesh (`--dp-attn`, `--dp-size`, `--tbo`)
@@ -122,10 +145,7 @@ cmake --build build -j
 ctest --test-dir build -L fast                 # the fast tier needs no card
 ```
 
-All benchmark numbers above were taken by the author on the branches this repository was rebuilt from, on top of
-upstream 2.9.0 (the PP numbers with `perf/code000-rdna4-qwen4`'s HyperConn kernels, which are not part of this
-repository); they were not re-measured after the move to 2.10.0, so treat them as the design's measured behaviour,
-not a guarantee of this tree.
+Current published PP2×TP2 benchmark results live in [`bench/results/SUMMARY.md`](bench/results/SUMMARY.md).
 
 The upstream README follows unchanged.
 
