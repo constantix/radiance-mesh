@@ -478,8 +478,6 @@ struct Model {
     const WideWrite* tail_write = nullptr;
     WideReadout      readout{};
     WideJunction     fin{};
-    struct ExpertWire { rad_buf egu = 0; ActQ eff{}; };
-    std::unordered_map<int64_t, ExpertWire> moe_exp_wires;
     bool    gdp_o_i8 = false;
     int64_t gdp_o_g8 = RAD_SCALE_GROUP;
     MoeQ::Src probed_moe0{};
