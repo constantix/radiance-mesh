@@ -1120,10 +1120,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 if (bl.mixer == 'M') ++gdp1; else ++sdsa1;
             }
         }
-        if (gdp0 == 0 || gdp1 == 0 || sdsa0 == 0 || sdsa0 != sdsa1) {
+        if (gdp0 == 0 || gdp1 == 0 || sdsa0 == 0 || sdsa1 == 0) {
             fprintf(stderr, "radiance: mistrallarge5: --pp-split %d,%d leaves %d/%d GDP and "
                             "%d/%d sparse-attention blocks; both stages need at least one GDP "
-                            "block and the same number of sparse-attention blocks\n",
+                            "block and at least one sparse-attention block\n",
                     split0, nblk - split0, gdp0, gdp1, sdsa0, sdsa1);
             return RAD_E_UNSUPPORTED;
         }
@@ -1522,6 +1522,31 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 RAD_ARCH_TRY(rad_bind_layer_kv(b, ml, m.sdsa_caches.core));
             }
             RAD_ARCH_TRY(rad_bind_layer_kv(b, ml, m.sdsa_caches.index));
+        }
+    }
+    /* Under --pp with unequal sparse-attention counts across stages (e.g. --pp-split 32,20 for
+     * pruned Flash), mirror-bind the excess SDSA layer slots on the shorter stage so both stages
+     * declare identical replicated kv_sdsa_core / kv_sdsa_index group widths. */
+    if (m.pp > 1 && m.sdsa_caches.core && m.sdsa_caches.index) {
+        const int split0 = m.first ? m.hi : m.lo;
+        int sdsa0 = 0, sdsa1 = 0;
+        for (int bi = 0; bi < (int)s.blocks.size(); ++bi) {
+            if (s.blocks[(size_t)bi].mixer != 'M') {
+                if (bi < split0) ++sdsa0;
+                else             ++sdsa1;
+            }
+        }
+        const int mine = m.first ? sdsa0 : sdsa1;
+        const int other = m.first ? sdsa1 : sdsa0;
+        if (mine < other) {
+            int need = other - mine;
+            for (int bi = 0; bi < (int)s.blocks.size() && need > 0; ++bi) {
+                if (bi >= m.lo && bi < m.hi) continue;
+                if (s.blocks[(size_t)bi].mixer == 'M') continue;
+                RAD_ARCH_TRY(rad_bind_layer_kv(b, bi, m.sdsa_caches.core));
+                RAD_ARCH_TRY(rad_bind_layer_kv(b, bi, m.sdsa_caches.index));
+                --need;
+            }
         }
     }
     int stage_gdp = 0, stage_sdsa = 0, stage_dense = 0, stage_moe = 0;
