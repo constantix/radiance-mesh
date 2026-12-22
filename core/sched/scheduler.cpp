@@ -2639,6 +2639,15 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         return rc;
     }
 
+    /* Pre-reclaim the KV loan once at admission for a lone multi-chunk prefill so later chunks do
+     * not repeatedly drain the in-flight pipeline via mover.reclaim(). */
+    static const bool kv_prereclaim = [] {
+        const char* v = std::getenv("RADIANCE_KV_PRERECLAIM");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    if (kv_prereclaim && running_.empty() && r.n_computed + want < target && kv_->can_ever_fit(target))
+        (void)kv_->prereclaim(r.id, target);
+
     /* Counted once per admission, here, where it is known to have happened. */
     if (s.hit_owed) {
         m_.prompt_tokens += (int64_t)r.prompt.size();
@@ -3750,6 +3759,14 @@ const RadBatch* Scheduler::idle_batch(int step, int draft_pass) {
 }
 
 /* ------------------------------------------------------------------ media */
+bool Scheduler::prefill_active_locked() const {
+    for (int32_t slot : running_) {
+        const SchedReq& s = *reqs_[(size_t)slot];
+        if (s.req && s.req->n_computed < (int64_t)s.req->prompt.size()) return true;
+    }
+    return false;
+}
+
 bool Scheduler::prefill_continues() const {
     std::lock_guard<std::mutex> lk(mu_);
     /* Only the step being released has a plan to read. Between a commit and the next step (an
