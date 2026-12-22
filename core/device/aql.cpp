@@ -1331,9 +1331,10 @@ inline void host_writes_out(Stream* s) {
     }
 }
 
-inline void publish(Stream* s, uint64_t idx, uint16_t header, uint16_t setup) {
+inline void publish(Stream* s, uint64_t idx, uint16_t header, uint16_t setup,
+                    bool flush_hdp = true) {
     s->wr = idx + 1;
-    host_writes_out(s);                 /* the argument slot, in VRAM before the header */
+    if (flush_hdp) host_writes_out(s);  /* the argument slot, in VRAM before the header */
     __atomic_store_n(reinterpret_cast<uint32_t*>(
                          static_cast<hsa_kernel_dispatch_packet_t*>(s->q->base_address) +
                          (idx & s->mask)),
@@ -1560,6 +1561,16 @@ static inline void sync_profiler(Stream* s) {
     }
 }
 
+inline bool aql_strict_chain_room(const Stream* s) {
+    static const int mode = [] {
+        const char* e = std::getenv("RADIANCE_AQL_CHAIN_ROOM");
+        if (!e || !*e) return -1;
+        return std::strcmp(e, "0") != 0 ? 1 : 0;
+    }();
+    if (mode >= 0) return mode != 0;
+    return card_shared(s);
+}
+
 int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
             uint64_t* out_idx = nullptr) {
     s->lock();
@@ -1586,7 +1597,7 @@ int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
         s->last_sys_acq = (int64_t)idx;
         s->epoch = G().dev[(size_t)s->ord].host_epoch.load(std::memory_order_acquire);
     }
-    publish(s, idx, header(HSA_PACKET_TYPE_BARRIER_AND, acq, rel), 0);
+    publish(s, idx, header(HSA_PACKET_TYPE_BARRIER_AND, acq, rel), 0, /*flush_hdp=*/false);
     s->unlock();
     return RAD_OK;
 }
@@ -1662,8 +1673,9 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
      * peer collective (so downstream spinning blocks cannot starve a collective waiting on peers),
      * or once `unbarred` reaches kChainUnbarredMax so reserve() never wraps onto a live kernarg
      * slot. */
+    const bool strict_chain = aql_strict_chain_room(s);
     const bool keep = !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle &&
-                        !s->peer_inflight && s->unbarred < kChainUnbarredMax);
+                        !(s->peer_inflight && strict_chain) && s->unbarred < kChainUnbarredMax);
     /* Without the bit, a kernel that acquires for itself takes none from the packet processor,
      * unless the ring or the host asked for this one. */
     publish(s, idx,
@@ -1815,10 +1827,11 @@ struct PlayRun {
          * start early (it touched nothing in flight) adds nothing to the counter, so a chained
          * kernel that reads its output and sits behind a chained one (a cache read beside a
          * collective, say) would wait for the chained blocks only. */
+        const bool strict_chain = aql_strict_chain_room(s);
         if (chain && s->prev_chained && !s->plain_inflight && !foreign && !done.handle) ordered = false;
-        /* Keep a barrier behind any peer collective (single- or multi-engine) so downstream
-         * spinning blocks cannot starve it. */
-        if (chain && s->peer_inflight) ordered = true;
+        /* Keep a barrier behind a peer collective on shared cards (or when
+         * RADIANCE_AQL_CHAIN_ROOM=1) so downstream spinning blocks cannot starve it. */
+        if (chain && s->peer_inflight && strict_chain) ordered = true;
         if (s->unbarred >= kChainUnbarredMax) ordered = true;
         if (stamp) {
             stamp->ordered = ordered;
