@@ -110,7 +110,7 @@ __device__ __forceinline__ void r4d_ar_twoshot_wide_exact_body(
   auto push1 = [&](int j) {
     const int p0 = w0 + j * pw, p1 = p0 + pw < w1 ? p0 + pw : w1;
     for (int i = 0; i < NPEERS; ++i) {
-      const int p = FORM == R4D_AR8_FORM_LOCKSTEP ? i : (i + rank) % NPEERS;
+      const int p = (FORM == R4D_AR8_FORM_LOCKSTEP && WS != 4) ? i : (i + rank) % NPEERS;
       const int owner = peers.rank[p];
       const int4* s1 = in4 + (size_t)R4D_TS_OFF(owner);
       int4* dst = pa[p];
@@ -140,7 +140,10 @@ __device__ __forceinline__ void r4d_ar_twoshot_wide_exact_body(
       for (int l = 0; l < LANES; ++l) r4d_ar_from_f(acc[l], po[l]);
       my_out[k] = o;
 #pragma unroll
-      for (int p = 0; p < NPEERS; ++p) pa[p][sh_max + k] = o;  // region B
+      for (int i = 0; i < NPEERS; ++i) {
+        const int p = (WS == 4) ? (i + rank) % NPEERS : i;
+        pa[p][sh_max + k] = o;  // region B
+      }
     }
   };
   // every peer-owned shard from my region B copies
