@@ -680,6 +680,10 @@ static int probe_trunk(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
         m.moe_cfg.expert_base = 0;
         m.moe_cfg.width_split = true;
     }
+    if (const char* mr = std::getenv("RADIANCE_ML5_MOE_ROWS"); mr && *mr) {
+        const int64_t r = std::strtoll(mr, nullptr, 10);
+        if (r > 0 && r < m.g.max_tok) m.moe_cfg.rows = r;
+    }
     bool probed_first_moe = false;
     auto probe_moe_layer = [&](int j, const char* pre, Names& lnm, NemoChonkFfnShape& ls,
                                NemoChonkMoe::Config& lc, MoeQ::Src& out_ms, bool& has_out,
