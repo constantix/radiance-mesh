@@ -448,7 +448,7 @@ struct Model {
      * a pipeline there is one stage, both first and last. */
     int  pp = 1, stage = 0, lo = 0, hi = 0;
     bool first = true, last = true;
-    rad_op op_p2p_send = 0, op_p2p_recv = 0;
+    rad_op op_p2p_send = 0, op_p2p_recv = 0, op_tail_ar = 0;
     /* This rank's GDP geometry (whole heads), and the per-model state and conv groups. */
     GdpQ::Config gdp_cfg{};
     rad_kvgroup  gdp_state = 0, gdp_conv = 0;
@@ -1512,6 +1512,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     } else {
         /* A stage before the last hands its wide residual to the next stage's rank of equal TP
          * rank, behind its last block's write. */
+        if (pending) {
+            if (pending->reduce && !(!pending->u2 && WideWrite::can_fuse_ar(b, g, s.wr))) {
+                m.op_tail_ar = decl_all_reduce(b, g, pending->red);
+                if (!m.op_tail_ar) return RAD_E_INVAL;
+                pending->reduce = false;
+            }
+            RAD_ARCH_TRY(pending->declare_ops(b, g));
+        }
         m.tail_write = pending;
         m.op_p2p_send = rw(b, RAD_OP(b, "p2p_send",
                                      RAD_PARAMS(RAD_INT("world_size", 2),
@@ -1689,7 +1697,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (l.bl.ffn == '-') l.dense.step(c, batch);
         else                 l.moe.step(c, batch);
     }
-    if (m.tail_write) m.tail_write->step(c, T);
+    if (m.tail_write) {
+        if (m.op_tail_ar)
+            RAD_ISSUE_N(c, m.op_tail_ar, T * E, brows(m.tail_write->red, T), RAD_NONE);
+        m.tail_write->step(c, T);
+    }
     if (!m.last) {
         RAD_ISSUE_N(c, m.op_p2p_send, T, brows(m.S, T));
         return;
