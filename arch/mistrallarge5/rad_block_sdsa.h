@@ -228,6 +228,47 @@ struct Sdsa {
         return RAD_OK;
     }
 
+    /* Under --pp the stage before the last declares the MTP head's core cache group in the same
+     * order as the last stage's head, binds its layer, and declares the group's block-size
+     * consumer op over a scratch buffer the stage already has. The caller never issues the op: it
+     * exists only so both stages list the same KV groups and sizes, while the MTP head itself is
+     * declared on the last stage. */
+    static int declare_core_group_only(RadBuilder* b, Names& nm, const Geom& geom, int l,
+                                       const Wire& wire, Caches* out_caches, const Config& cfg) {
+        if (!b || !out_caches || !wire.qkv) return RAD_E_INVAL;
+        if (!out_caches->core) {
+            RadKVGroupDecl d{};
+            d.kind = RAD_KV_FULL;
+            d.n_head_kv = 1;
+            if (cfg.fp8_kv) {
+                d.dtype = RAD_U8;
+                d.head_dim = kFp8Row / 2;
+            } else {
+                d.dtype = RAD_BF16;
+                d.head_dim = kHeadDim;
+            }
+            out_caches->core = rad_decl_kv_group(b, nm.f("kv_sdsa_core"), &d);
+            if (!out_caches->core) return RAD_E_INVAL;
+            if (geom.world > 1) RAD_ARCH_TRY(rad_kv_group_replicated(b, out_caches->core));
+        }
+        RAD_ARCH_TRY(rad_bind_layer_kv(b, l, out_caches->core));
+        const int64_t T = geom.max_tok;
+        rad_op op = cfg.fp8_kv
+            ? rw(b, RAD_OP(b, "kv_store_fp8ds",
+                           RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", kHeadDim),
+                                      RAD_INT("block_size", kKvBlock)),
+                           RAD_NOWEIGHTS),
+                 { wire.qkv }, {})
+            : rw(b, RAD_OP(b, "kv_store",
+                           RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", kHeadDim),
+                                      RAD_INT("n_head_kv", 1), RAD_INT("block_size", kKvBlock),
+                                      RAD_STR("kv_dtype", "bf16")),
+                           RAD_NOWEIGHTS),
+                 { wire.qkv }, {});
+        if (!op || rad_kv_block_size(b, out_caches->core) != kKvBlock) return RAD_E_INVAL;
+        return RAD_OK;
+    }
+
     /* One `*` layer. `l` names the declared weights (blk.<l>.*), binds the caches and groups the
      * weights; `ckpt` is the checkpoint's prefix for this sublayer ("layers.5.attention"). The
      * caches are shared by every `*` layer: pass the same Caches to each, empty before the first. */

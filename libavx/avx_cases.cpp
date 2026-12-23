@@ -1071,6 +1071,8 @@ std::vector<Case> build_cases() {
     /* Collectives at world_size 1, the only width libavx serves. */
     add("all_reduce", { HI("world_size", 1), HI("numel", 645), HS("dtype", "f32"), HI("exact", 1),
                         HI("min_bytes", 0), HI("hops", 1) });
+    /* No all_reduce2 case: in place at world 1 it writes nothing, so a comparison would be
+     * vacuous; ref_test's two-rank case checks its sums. */
     add("all_gather", { HI("world_size", 1), HI("numel", 645), HS("dtype", "f32"), HI("row", 0) });
     add("ep_a2a_dispatch", { HI("world_size", 1), HI("M", 5), HI("n_embd", 128), HI("n_expert", 8),
                              HI("top_k", 3), HI("group", 128), HS("dtype", "i8"),

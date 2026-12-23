@@ -355,3 +355,20 @@ be compared bit for bit. qwen4exp has no LoRA path, at any `--pp`.
   stage 0 sits idle for ~4.7 ms each step behind stage 1 + 4 draft rounds and downclocks / enters
   GFXOFF under default DPM (`auto`), slowing stage-0 kernels by 30–75%. From C = 4 up, decode lanes
   keep both stages busy without multi-millisecond idle gaps and the penalty disappears.
+
+## mistrallarge5 (NemoChonk Nano 95B / Flash 422B)
+
+`--tp 4 --pp 2` serves `mistrallarge5` as two TP2 stages too. For this architecture `--pp-split
+L0,L1` counts **blocks** (transformer layers), not sublayers: `20,20` on Nano's 40 blocks,
+`26,26` on Flash's 52 blocks (the default is an even block split). Both stages must carry at
+least one GDP block and the same number of sparse-attention blocks. Stage 0 owns the token
+embedding and sends the `[T, 3*E]` wide residual; stage 1 owns the residual readout, output
+head, sampler and MTP drafter. `expert-split experts|width` partitions each stage's layers
+across its two TP ranks. The MTP head's separate BF16 core KV group (when the trunk cache is
+FP8) is mirrored on stage 0 as an unused group so both stages declare the same KV groups in the
+same order.
+
+## Not supported under `--pp`
+
+Media input (pass `--mm-max-patches 0`; both qwen4exp and mistrallarge5 currently serve text
+only under `--pp`), DFlash2 / block drafters, tree drafters, and `--pp` other than 2.

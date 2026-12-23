@@ -131,7 +131,7 @@ struct WideRead {
     int declare_ops(RadBuilder* b, const Geom& g) {
         op_read = op_fused = 0;
         if (out_act.q8_fed && out_act.q8_rot && out_act.cq() && out_act.cs() &&
-            out_act.cg() == 128 && (g.n_embd & 127) == 0 &&
+            (out_act.cg() == 128 || out_act.cg() == 256) && (g.n_embd % out_act.cg()) == 0 &&
             rad_op_declared(b, "wres_read_had_quant_i8g")) {
             op_fused = rw(b, RAD_OP(b, "wres_read_had_quant_i8g",
                                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
@@ -182,8 +182,9 @@ struct WideReadDual {
     static bool can_fuse(RadBuilder* b, const Geom& g, const WideResid::Config& c,
                          const ActQ& a0, const ActQ& a1) {
         return WideResid::config_ok(c) && a0.q8_fed && a0.q8_rot && a0.cq() && a0.cs() &&
-               a0.cg() == 128 && a1.q8_fed && a1.q8_rot && a1.cq() && a1.cs() && a1.cg() == 128 &&
-               (g.n_embd & 127) == 0 && rad_op_declared(b, "wres_read_had_quant_i8g_dual") != 0;
+               (a0.cg() == 128 || a0.cg() == 256) && a1.q8_fed && a1.q8_rot && a1.cq() && a1.cs() &&
+               a1.cg() == a0.cg() && (g.n_embd % a0.cg()) == 0 &&
+               rad_op_declared(b, "wres_read_had_quant_i8g_dual") != 0;
     }
 
     bool active() const { return op != 0; }
@@ -257,8 +258,13 @@ struct WideWrite {
     bool       fused_ar = false;
 
     static bool can_fuse_ar(RadBuilder* b, const Geom& g, const WideResid::Config& c) {
-        return g.world == 2 && g.wire_exact && (g.n_embd & 7) == 0 &&
-               c.streams >= 1 && c.streams <= 8 && rad_op_declared(b, "ar_wres_write") != 0;
+        if (g.world == 2)
+            return g.wire_exact && (g.n_embd & 7) == 0 && c.streams >= 1 && c.streams <= 8 &&
+                   rad_op_declared(b, "ar_wres_write") != 0;
+        if (g.world == 4)
+            return g.wire_exact && (g.n_embd & 63) == 0 && c.streams >= 1 && c.streams <= 8 &&
+                   rad_op_declared(b, "ar_wres_write") != 0;
+        return false;
     }
 
     /* `u2` 0 for a plain branch; the shortcut MoE passes its shared expert's output there.

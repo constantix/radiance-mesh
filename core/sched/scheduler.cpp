@@ -4169,16 +4169,18 @@ const RadBatch* Scheduler::build_ahead_locked(StepPlan& p, const std::vector<int
                 ++hybrid_unahead_;
                 return nullptr;
             }
-            if (s.entry < 0) continue;
-            const StepEntry& e = plan_.e[(size_t)s.entry];
-            if (!e.produces_token) continue;
+            /* A lane's sequence has committed; a continuation row still has a step in flight
+             * whose draft and bonus token can create the match at its commit. */
+            const StepEntry* e = (next_lane_ || s.entry < 0)
+                                     ? nullptr : &plan_.e[(size_t)s.entry];
+            if (!e || !e->produces_token) continue;
             const int h = hybrid_match_ - 1;
             if (h < 1 || h > NgramIndex::kMaxN || tree_ ||
-                e.n_spec > e.n_draft || !e.req) return nullptr;
-            const TokenSeq hist = history_of(*e.req);
+                e->n_spec > e->n_draft || !e->req) return nullptr;
+            const TokenSeq hist = history_of(*e->req);
             auto& ix = s.guard_ix;
-            if (ix.owner() != e.req->id) ix.reset(e.req->id);
-            if (ix.may_repeat(hist, h, e.draft, e.n_spec)) return nullptr;
+            if (ix.owner() != e->req->id) ix.reset(e->req->id);
+            if (ix.may_repeat(hist, h, e->draft, e->n_spec)) return nullptr;
         }
     }
 
@@ -4189,7 +4191,7 @@ const RadBatch* Scheduler::build_ahead_locked(StepPlan& p, const std::vector<int
         SchedReq& s = *reqs_[(size_t)slot];
         if (!s.req || s.req->state != ReqState::Running || !s.running) return nullptr;
         Request& r = *s.req;
-        /* A continuation's row in the open step; a committed sequence (a lane's) has none. */
+        /* A continuation's row in the open step; a lane's sequence has none. */
         const StepEntry* e = s.entry >= 0 ? &plan_.e[(size_t)s.entry] : nullptr;
         /* A mid-prompt chunk continues as a prefill from where the host knows it is. A grammar
          * that cannot rewind decides at commit whether the next step may speculate; one that can,

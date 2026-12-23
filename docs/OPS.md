@@ -412,6 +412,7 @@ Tensor-parallel all-reduce (exact and lossy `wht6`), all-gather, reduce-scatter 
 | op | params | operands |
 |---|---|---|
 | `all_reduce` | `world_size` `numel`(range) `dtype` `exact` `min_bytes`/opt `hops`/opt `overlap`/opt | `x`:inout, `y`:out? |
+| `all_reduce2` | `world_size` `numel`(range) `n1` `n2` `dtype` `exact` | `x`:inout, `x2`:inout |
 | `all_gather` | `world_size` `numel` `dtype` `row`/opt | `x` → `y` |
 | `p2p_send` | `world_size` `M`(range) `n` `dtype` | `x` |
 | `p2p_recv` | `world_size` `M`(range) `n` `dtype` | → `y` |

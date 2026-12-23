@@ -407,6 +407,7 @@ REF_OP_DECL(ref_gdn_gated_rmsnorm);
 
 /* ---- collectives */
 REF_OP_DECL(ref_all_reduce);
+REF_OP_DECL(ref_all_reduce2);
 REF_OP_DECL(ref_all_gather);
 REF_OP_DECL(ref_ep_a2a_dispatch);
 REF_OP_DECL(ref_ep_a2a_combine);
