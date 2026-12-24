@@ -60,6 +60,7 @@ struct Shape {
     int64_t window = 0;   /* keys a sliding row sees, its own token included */
     /* DFly2 and the tower */
     int64_t dfly_layers = 0;
+    bool dfly_hc = true;   /* dfly_enable_hidden_correction (false in Hy4.1-flash) */
     int64_t v_layers = 0, v_embd = 0, v_ff = 0, v_patch = 0, v_chan = 0, v_merge = 0, v_pos = 0;
     int64_t v_heads = 0, v_side = 0;   /* v_side: the position grid's side, max_image_size / patch */
     double v_eps = 1e-5;

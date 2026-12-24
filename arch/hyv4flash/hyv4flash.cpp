@@ -287,6 +287,7 @@ static int read_shape(Shape& s, const RadModelMeta* m) {
     }
 
     s.dfly_layers = top(m, "dfly_num_hidden_layers", 0);
+    s.dfly_hc = top(m, "dfly_enable_hidden_correction", 1) != 0;
     s.v_layers = top(m, "vision_config.num_hidden_layers", 0);
     s.v_embd = top(m, "vision_config.hidden_size", 0);
     s.v_ff = top(m, "vision_config.intermediate_size", 0);
@@ -584,12 +585,24 @@ static int drafter(RadBuilder* b, Model& m) {
         { "dfly.confidence.bias", "confidence_head.proj.bias", true, 1, 0, false, RAD_SHARD_NONE },
     };
     for (const auto& w : one) {
+        /* Hy4.1-flash disables hidden correction (`dfly_enable_hidden_correction: false`) and
+         * ships logit_correction instead. Skip the absent hidden_correction tensors and declare
+         * the manifest only, leaving speculation to prompt lookup. */
+        if (!s.dfly_hc && std::strncmp(w.name, "dfly.correct_", 13) == 0) {
+            m.df.refuse("the checkpoint disables hidden correction (dfly_enable_hidden_correction is false)");
+            continue;
+        }
         const char* name = nm.f("%s", w.name);
         RAD_ARCH_TRY(map_copy(b, name, nm.ckpt("%s.%s", dp, w.src)));
+        /* The confidence head is declared but not read; its input width is E + 128 in Hy4.1-flash
+         * (logit-correction slots included) and E in earlier releases. Take the checkpoint's own
+         * width now that the name map is registered, else E for a builder with no model. */
+        const int64_t cols = std::strcmp(w.name, "dfly.confidence.weight") == 0
+                                 ? d.extent(name, 1, w.cols) : w.cols;
         Decl& dd = w.shard == RAD_SHARD_NONE ? d : ds;
         if (w.gain) RAD_ARCH_TRY(dd.f32(name, { w.rows }));
-        else RAD_ARCH_TRY(w.linear ? dd.linear(name, { w.rows, w.cols }, w.shard)
-                                   : dd.mat(name, { w.rows, w.cols }, w.shard));
+        else RAD_ARCH_TRY(w.linear ? dd.linear(name, { w.rows, cols }, w.shard)
+                                   : dd.mat(name, { w.rows, cols }, w.shard));
     }
     /* A draft-owned embedding (vLLM loads `dfly_layers.embed_tokens` where the checkpoint has
      * one, else shares the target's). Declared only where the model has it. */
