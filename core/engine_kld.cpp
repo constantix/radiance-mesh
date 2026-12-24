@@ -7,14 +7,41 @@
 #include "server/sink.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
+#include <sys/stat.h>
+
 namespace rad {
+
+/* mkdir -p for a run's output directory. The calibration tap opens <dir>/gram.r<rank>.<what>.bin
+ * with fopen and creates nothing, so a --calib-dir that did not exist yet lost every statistic of
+ * a whole run; the KL mode's own directory was made one level up in Kld, and made here the same
+ * way so a nested --calib-dir or --kld-record lands whole. */
+static bool make_dirs(const std::string& dir) {
+    if (dir.empty()) return true;
+    std::string cur;
+    size_t i = 0;
+    if (dir[0] == '/') { cur = "/"; i = 1; }
+    while (i < dir.size()) {
+        size_t j = dir.find('/', i);
+        if (j == std::string::npos) j = dir.size();
+        if (j > i) {
+            if (!cur.empty() && cur.back() != '/') cur += '/';
+            cur.append(dir, i, j - i);
+            if (::mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) return false;
+        }
+        i = j + 1;
+    }
+    return true;
+}
 
 /* Every request of a corpus run through the scheduler, each reaped once its sink is done; the
  * documents that ended in an error go to *bad. With `fit_pool`, a request is submitted only while
@@ -111,6 +138,10 @@ int Engine::run_docs(std::vector<std::unique_ptr<Request>>& reqs,
 }
 
 int Engine::run_kld() {
+    if (!make_dirs(cfg_.calib_dir)) {
+        RAD_ERR("calib: cannot create %s: %s", cfg_.calib_dir.c_str(), std::strerror(errno));
+        return RAD_E_IO;
+    }
     /* Each rank's logits buffer must hold a step's tokens after the sampler's rows
      * (RadBuildCtx::max_out_rows); a plugin that ignored the field is refused here rather than
      * overrun. */
@@ -275,6 +306,10 @@ int Engine::run_kld() {
  * preempts all the same is reported as failed. */
 int Engine::run_calib() {
     if (!calib_) return RAD_E_STATE;
+    if (!make_dirs(cfg_.calib_dir)) {
+        RAD_ERR("calib: cannot create %s: %s", cfg_.calib_dir.c_str(), std::strerror(errno));
+        return RAD_E_IO;
+    }
     const size_t n = calib_->n_docs();
     {
         const KVManager& kv = ranks_[0]->kv;
