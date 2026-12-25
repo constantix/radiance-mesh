@@ -22,10 +22,11 @@ const RadOperandSpec kSwigluQuantOperands[] = {
     { "q",        RAD_OPD_OUT, 0 },
     { "scale",    RAD_OPD_OUT, 0 },
     { "out_bf16", RAD_OPD_OUT, 1 },
+    { "live",     RAD_OPD_IN,  1 },
 };
 
 const RadOpSchema kSchemas[RAD_GLM_N_OPS] = {
-    { "swiglu_clamped_had_quant_i8g", kSwigluQuantParams, 5, kSwigluQuantOperands, 4,
+    { "swiglu_clamped_had_quant_i8g", kSwigluQuantParams, 5, kSwigluQuantOperands, 5,
       "swiglu_clamped then had_quant_act_i8g over its bf16 product, in one pass: min(g, limit) "
       "silu'd times up clamped to [-limit, limit], rounded to bf16; then each `group` of columns "
       "(128, or IQ8R's 256 as two 128-wide halves under one scale) rotated by the unnormalised "
@@ -147,7 +148,10 @@ int rad_glm_swiglu_quant_args(const RadArgs* a, RadGlmSwigluQuantCall* out) {
     const RadTensor* q  = rad_arg_in(a, 1);
     const RadTensor* s  = rad_arg_in(a, 2);
     const RadTensor* y  = rad_arg_in(a, 3);
+    const RadTensor* lv = rad_arg_in(a, 4);
     if (!gu || !q || !s) return RAD_E_INVAL;
+    if (lv && (lv->dtype != RAD_I32 || lv->rank != 1 || lv->shape[0] < 1))
+        return lv->dtype != RAD_I32 ? RAD_E_DTYPE : RAD_E_SHAPE;
     const int64_t n = rad_args_geti_or(a, "n", 0), group = rad_args_geti_or(a, "group", 128);
     const double limit = rad_args_getf_or(a, "limit", 0.0);
     if (gu->dtype != RAD_BF16 || q->dtype != RAD_I8 || s->dtype != RAD_F32 ||
@@ -165,6 +169,7 @@ int rad_glm_swiglu_quant_args(const RadArgs* a, RadGlmSwigluQuantCall* out) {
     c.q = (int8_t*)q->data;
     c.s = (float*)s->data;
     c.y = y ? (uint16_t*)y->data : nullptr;
+    c.live = lv ? (const int32_t*)lv->data : nullptr;
     c.M = M;
     c.n = n;
     c.group = group;
@@ -187,6 +192,13 @@ int rad_glm_swiglu_quant_shape(const RadParam* p, int n_p, int operand, RadOpdDe
     case 1: *out = desc(RAD_I8, M, n); return RAD_OK;
     case 2: *out = desc(RAD_F32, M, n / g); return RAD_OK;
     case 3: *out = desc(RAD_BF16, M, n); return RAD_OK;
+    case 4: {
+        RadOpdDesc d{};
+        d.flags = RAD_OPD_F_ABSENT;
+        d.idx_const = -1;
+        *out = d;
+        return RAD_OK;
+    }
     default: return RAD_E_NOTFOUND;
     }
 }
@@ -196,6 +208,7 @@ int rad_glm_swiglu_quant_shape(const RadParam* p, int n_p, int operand, RadOpdDe
 int rad_glm_swiglu_quant_replaces(const RadParam* p, int n_p, uint64_t present, int step,
                                   RadFuseStep* out) {
     if (!out) return RAD_E_INVAL;
+    if (RAD_FUSE_HAS(present, 4)) return RAD_E_UNSUPPORTED;
     const RadParam* M = rad_param_find(p, n_p, "M");
     const RadParam* n = rad_param_find(p, n_p, "n");
     const RadParam* lim = rad_param_find(p, n_p, "limit");

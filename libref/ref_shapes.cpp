@@ -2543,7 +2543,7 @@ SHAPE_FN(rmsnorm_quant_fp8) {
 SHAPE_FN(gated_quant_fp8) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), n = G("n"), ng = scale_groups(n, G("group"));
-    return Opd().t(D, { M, 2 * n }).fp8({ M, n }).f32({ M, ng }).bf16({ M, n })
+    return Opd().t(D, { M, 2 * n }).fp8({ M, n }).f32({ M, ng }).bf16({ M, n }).skip()
         .finish("gated_quant_fp8", operand, out);
 }
 
@@ -4734,6 +4734,7 @@ int ref_swiglu_clamped_had_quant_i8g_shape(const RadParam* p, int n_p, int opera
     o.t((uint32_t)RAD_I8, { M, n });        /* q */
     o.t((uint32_t)RAD_F32, { M, ng });      /* scale (amax / 127) */
     o.t((uint32_t)RAD_BF16, { M, n });      /* out_bf16 -- what the codes were taken over */
+    o.skip();                               /* live (optional dynamic row cap) */
     return o.finish("swiglu_clamped_had_quant_i8g", operand, out);
 }
 

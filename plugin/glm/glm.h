@@ -32,6 +32,7 @@ struct RadGlmSwigluQuantCall {
     int8_t*         q;      /* [M, n] int8 codes over the rotated product */
     float*          s;      /* [M, n / group] f32 scales */
     uint16_t*       y;      /* [M, n] bf16 unrotated product, or null */
+    const int32_t*  live;   /* [1] i32 dynamic active row cap, or null */
     int64_t M, n, group;
     int64_t gu_ld, q_ld, s_ld, y_ld;
     float   limit;
