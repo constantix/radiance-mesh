@@ -864,7 +864,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
     const long heads = r4d_geti_or(a, "heads", 0), bs = r4d_geti_or(a, "block_size", 0),
                window = SEL ? 0 : r4d_geti_or(a, "window", 0);
     const float scale = (float)r4d_getf(a, "scale", 0);
-    const long stable = r4d_geti_or(a, "stable", 0), kb = r4d_geti_or(a, "kb", 2);
+    const long stable = r4d_geti_or(a, "stable", 0), kb_in = r4d_geti_or(a, "kb", 2);
     heads_view(q, heads, D);
     heads_view(qr, heads, RD);
     heads_view(o, heads, D);
@@ -897,7 +897,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
     if (kv8 && kvw <= 0) return RAD_E_SHAPE;
     long min_kvs0 = 0, min_bts0 = 0;
     if (r4d_geti_or(a, "latent_dim", 0) != D || r4d_geti_or(a, "rope_dim", 0) != RD ||
-        stable < 0 || stable > 1 || (kb != 1 && kb != 2) || heads < 8 || heads > 64 || heads % 8 || bs < 1 || bs > 256 || (bs & (bs - 1)) || window < 0 ||
+        stable < 0 || stable > 1 || (kb_in != 1 && kb_in != 2) || heads < 8 || heads > 64 || heads % 8 || bs < 1 || bs > 256 || (bs & (bs - 1)) || window < 0 ||
         window > INT_MAX || !std::isfinite(scale) || scale <= 0 || q.rank != 3 || rows < 1 ||
         rows > 65535 || !row_tensor_ok(q, rows, heads, D) || !row_tensor_ok(qr, rows, heads, RD) ||
         !row_tensor_ok(o, rows, heads, D) || kv.rank != 4 || kv.shape[0] < 1 ||
@@ -995,6 +995,12 @@ int sink_body(const RadArgs* a, RadStream stream) {
             splits = 1;
         }
     }
+    /* The unsplit prefill (stable 0, rows past the split cap) has workgroups to spare and is
+     * LDS-occupancy limited: one key buffer admits a second/third workgroup a WGP while the extra
+     * barrier a chunk is hidden behind their waves. Decode/verify and split/fused forms keep the
+     * caller's double-buffer choice. */
+    const long kb_eff = (!stable && !fused && splits == 1 &&
+                         rows > sink_rows_cap(SEL, window, false)) ? 1 : kb_in;
     const bool wide = kv8 ? !((uintptr_t)kv.data & 15) && !(kv.stride[0] % 16) &&
                                     !(kv.stride[2] % 16)
                           : form != 3 && !((uintptr_t)kv.data & 15) && !(kv.stride[0] % 8) &&
@@ -1089,7 +1095,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
            : (last_reduce ? SINK_EMIT3(HG, WD, K8, false, KB, true)                                \
                           : SINK_EMIT3(HG, WD, K8, false, KB, false)))
 /* `kb`: one key buffer (a second workgroup a WGP) or two (a barrier a chunk fewer). */
-#define SINK_EMIT(HG, WD, K8) (kb == 1 ? SINK_EMIT2(HG, WD, K8, 1) : SINK_EMIT2(HG, WD, K8, 2))
+#define SINK_EMIT(HG, WD, K8) (kb_eff == 1 ? SINK_EMIT2(HG, WD, K8, 1) : SINK_EMIT2(HG, WD, K8, 2))
     int rc;
     if (kv8) {
         if (hg == 4) rc = SINK_EMIT(4, true, true);
