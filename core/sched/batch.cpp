@@ -461,6 +461,7 @@ int BatchBuilder::layout(Program& prog, const Config& cfg) {
     derived_.clear();
     derived_bytes_ = 0;
     proj_on_handle_ = RAD_NULL_HANDLE;
+    proj_on_name_.clear();
     for (size_t bi = 1; bi < prog.buffers.size(); ++bi) {
         BufferInfo& b = prog.buffers[bi];
         if (b.decl.kind != RAD_BUF_DERIVED) continue;
@@ -497,8 +498,10 @@ int BatchBuilder::layout(Program& prog, const Config& cfg) {
         d.capacity = n;
         d.buf = &b;
         d.off = derived_bytes_;
-        if (std::strcmp(d.name, "projection_on_rows") == 0 && proj_on_handle_ == RAD_NULL_HANDLE)
+        if (std::strcmp(d.name, "projection_on_rows") == 0 && proj_on_handle_ == RAD_NULL_HANDLE) {
             proj_on_handle_ = d.handle;
+            proj_on_name_ = b.name;
+        }
 
         /* `conv_state_index` reads a rolling window, and conv groups may differ in depth, so the
          * buffer names its group; 0 means the only conv group. With several conv groups and no
@@ -845,10 +848,21 @@ int BatchBuilder::run_derivations(const StepPlan& plan, Set& s, int32_t step, in
             if (d.produced <= 1) continue;  /* empty/full decision is host-only */
         }
 
-        /* Copy into every rank's arena on that rank's stream; each rank has its own slot. */
+        /* Copy into every rank's arena on that rank's stream; each rank has its own slot. Under a
+         * pipeline the stages declare different buffers, so find the same-named one per rank
+         * instead of assuming rank 0's handle index. A rank that does not declare it does not
+         * read it. */
         for (const RankIO& io : ranks_) {
-            if (d.handle >= io.prog->buffers.size()) return RAD_E_STATE;
-            void* dst = io.prog->buffers[d.handle].ptr;
+            if (!io.prog) return RAD_E_STATE;
+            rad_buf h = d.handle;
+            if (h == 0 || (size_t)h >= io.prog->buffers.size() ||
+                io.prog->buffers[h].name != d.buf->name) {
+                h = 0;
+                for (size_t bi = 1; bi < io.prog->buffers.size(); ++bi)
+                    if (io.prog->buffers[bi].name == d.buf->name) { h = (rad_buf)bi; break; }
+                if (!h) continue;
+            }
+            void* dst = io.prog->buffers[h].ptr;
             if (!dst) {
                 RAD_ERR("derived buffer '%s' has no arena slot; the buffer plan has not run",
                         d.buf->name.c_str());
@@ -1828,10 +1842,16 @@ AdvanceArgs BatchBuilder::advance_args(int rank) const {
     }
     if (cvec_cast_ && cvec_cast_->enabled) {
         if (s.d_cvec_init) a.cvec_init_off = off(s.d_cvec_init);
-        if (proj_on_handle_ != RAD_NULL_HANDLE && ranks_[(size_t)rank].prog &&
-            (size_t)proj_on_handle_ < ranks_[(size_t)rank].prog->buffers.size()) {
-            a.proj_on = static_cast<int32_t*>(
-                ranks_[(size_t)rank].prog->buffers[proj_on_handle_].ptr);
+        Program* rp = ranks_[(size_t)rank].prog;
+        if (proj_on_handle_ != RAD_NULL_HANDLE && rp) {
+            rad_buf h = proj_on_handle_;
+            if ((size_t)h >= rp->buffers.size() || rp->buffers[h].name != proj_on_name_) {
+                h = 0;
+                for (size_t bi = 1; bi < rp->buffers.size(); ++bi)
+                    if (rp->buffers[bi].name == proj_on_name_) { h = (rad_buf)bi; break; }
+            }
+            if (h && (size_t)h < rp->buffers.size())
+                a.proj_on = static_cast<int32_t*>(rp->buffers[h].ptr);
         }
     }
     return a;

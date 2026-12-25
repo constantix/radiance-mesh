@@ -1814,6 +1814,13 @@ int Engine::issue_ahead_pp3(const RadBatch** out) {
     if (may_build) {
         for (int i = 0; i < serial_rows_ && serial_done_ > 0; ++i)
             sched_.expect_draft(serial_row_[(size_t)i].seq, depth_row_nodes(i));
+        for (int i = 0; i < block_rows_; ++i) {
+            const int k_exp = (depth_cfg_.on && !tree_ && (size_t)i < depth_of_.size() &&
+                               depth_of_[(size_t)i] > 0)
+                                  ? std::min(depth_of_[(size_t)i], block_steps_)
+                                  : block_steps_;
+            sched_.expect_draft(block_row_[(size_t)i].seq, k_exp);
+        }
     }
     const RadBatch* s1 = nullptr;
     uint64_t s1_builds = 0;

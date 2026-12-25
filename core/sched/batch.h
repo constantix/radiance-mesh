@@ -440,6 +440,7 @@ private:
     /* Program::plugin_words: the words a sequence may carry, 0 for none. */
     int64_t                pw_cap_ = 0;
     rad_buf                proj_on_handle_ = RAD_NULL_HANDLE;
+    std::string            proj_on_name_;
     CvecCastState*         cvec_cast_ = nullptr;
     int64_t                n_embd_ = 0;
     std::vector<void*>     mm_dev_;
