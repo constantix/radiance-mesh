@@ -606,7 +606,7 @@ static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, in
 }
 
 
-// ---- f32-output form for the lm_head at verify/draft row counts (17 <= M <= 64) -----------------
+// ---- f32-output form for the lm_head at verify/draft row counts (17 <= M <= 320) ----------------
 // logits_gemm_bf16 runs one workgroup a vocabulary column at any M (r4d_model_bf16.hip), which at
 // M = 56..64 reads the head once per row group and runs far from its bandwidth bound. This is the
 // same WMMA body with an f32 store: a wave owns a 16-column tile, the weight fragment is reused over
@@ -621,14 +621,16 @@ __global__ __launch_bounds__(1024) void r4d_logits_wmma_kernel(
 extern "C" int r4d_logits_gemm_bf16_wmma(long a, long w, long c, int M, int K, int N, int a_ld,
                                          int c_ld, long stream) {
   if (!a || !w || !c) return -1;
-  if (M < 17 || M > 64 || K <= 0 || N <= 0) return -2;
+  if (M < 17 || M > 320 || K <= 0 || N <= 0) return -2;
   if (K % 16) return -3;
   if ((long)N * K > 0xFFFFFFFFL) return -3;      // the weight offset is 32-bit unsigned
   if ((a_ld && a_ld != K) || (c_ld && c_ld != N)) return -3;   // dense rows only
-  const int WV = 8, SK = 1, MT = (M + 15) / 16;
+  const int WV = 8, SK = 1;
+  const int MT = (M + 15) / 16 < 4 ? (M + 15) / 16 : 4;
+  const int gy = (M + MT * 16 - 1) / (MT * 16);
   const int ntiles = (N + 15) / 16;
-  const dim3 g2d = m64_cliff_grid((uint32_t)((ntiles + WV - 1) / WV), 1u, (uint32_t)(WV * SK),
-                                  false);
+  const dim3 g2d = m64_cliff_grid((uint32_t)((ntiles + WV - 1) / WV), (uint32_t)gy,
+                                  (uint32_t)(WV * SK), false);
   const dim3 grid(g2d.x * g2d.y);
   const int gx = (int)g2d.x;
   dim3 block(WV * SK * WAVE32);
@@ -680,7 +682,7 @@ extern "C" int r4d_rad_gemm_bf16_m64(const RadArgs* a, RadStream s) {
 
 
 // logits_gemm_bf16_wmma: the operand checks of r4d_rad_logits_gemm (r4d_model_bf16.hip), the band
-// 17..64 and dense rows, then the f32-output WMMA form.
+// 17..320 and dense rows, then the f32-output WMMA form.
 extern "C" int r4d_rad_logits_gemm_wmma(const RadArgs* a, RadStream s) {
     const RadTensor* x = r4d_opt(a, 0);
     const RadTensor* w = r4d_opt(a, 1);
@@ -699,7 +701,7 @@ extern "C" int r4d_rad_logits_gemm_wmma(const RadArgs* a, RadStream s) {
     const long long x_ld = r4d_rows_pitch(x, n_embd, &M);
     const long long y_ld = r4d_rows_pitch(y, n_vocab, &My);
     if (x_ld < 0 || y_ld < 0) return R4D_NO(RAD_E_STRIDE);
-    if (M < 17 || M > 64 || My < M) return R4D_NO(RAD_E_SHAPE);
+    if (M < 17 || M > 320 || My < M) return R4D_NO(RAD_E_SHAPE);
     if (x_ld != n_embd || y_ld != n_vocab) return R4D_NO(RAD_E_STRIDE);
     if (!r4d_aligned(x->data, 16) || !r4d_aligned(w->data, 16)) return R4D_NO(RAD_E_ALIGN);
     return r4d_logits_gemm_bf16_wmma(r4d_addr(x), r4d_addr(w), r4d_addr(y), (int)M, (int)n_embd,

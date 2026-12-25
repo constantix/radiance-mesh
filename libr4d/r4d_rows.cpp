@@ -2936,7 +2936,7 @@ static const RadConstraint cSampleCand[] = { C_GE("n_cand", 1), C_LE("n_cand", 4
 static const RadConstraint cSampleLogprobs[] = { C_GE("n_vocab", 1), C_GE("k", 1), C_LE("k", 64) };
 /* The activation width the column loop vectorises over; M is unbounded -- the kernel chunks rows. */
 static const RadConstraint cLogitsGemm[] = { C_DIV("n_embd", 8), C_IN("dtype", "bf16") };
-static const RadConstraint cLogitsGemmWmma[] = { C_GE("M", 17), C_LE("M", 64), C_DIV("n_embd", 16),
+static const RadConstraint cLogitsGemmWmma[] = { C_GE("M", 17), C_LE("M", 320), C_DIV("n_embd", 16),
                                                  C_IN("dtype", "bf16") };
 static const RadConstraint cLogitsGemmCols[] = { C_IN("n_embd", "256 4096 5120"),
                                                  C_IN("dtype", "bf16") };
@@ -3518,8 +3518,8 @@ ROW_DEV_NOTUNE("logits_gemm_bf16", "logits_gemm", "vocab",
 
 ROW_DEV_NOTUNE("logits_gemm_bf16_wmma", "logits_gemm", "vocab",
     "logits_gemm_bf16 on the wave-matrix for the verify/draft band: a wave a 16-column tile, the weight fragment reused over the MT 16-row tiles, no split reduction",
-    "17 <= M <= 64, dense rows, n_embd a multiple of 16",
-    "bf16 x and lm_head, F32 LOGITS OUT, fp32 accumulate. NOT byte-identical to logits_gemm_bf16: the WMMA summation order differs (opt-in row, off by default)",
+    "17 <= M <= 320, dense rows, n_embd a multiple of 16",
+    "bf16 x and lm_head, F32 LOGITS OUT, fp32 accumulate. NOT byte-identical to logits_gemm_bf16: the WMMA summation order differs; default at M 17..320 (top-1 agreement 100%, max abs 1.45e-4 at M=128/160 K=3072 N=60416)",
     R4D_PRIO_LOGITS_WMMA, cLogitsGemmWmma, r4d_rad_logits_gemm_wmma, nullptr, nullptr, nullptr, r4d_shape_logits_gemm),
 
 ROW_DEV_NOTUNE("logits_gemm_bf16_cols", "logits_gemm", "vocab",

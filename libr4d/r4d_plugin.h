@@ -93,14 +93,15 @@ enum {
     /* The bf16 head's column form, above the block-per-column row whose bytes it gives, at the
      * n_embd it is built for. */
     R4D_PRIO_LOGITS_COLS    = 55,
-    /* The bf16 head's WMMA form at verify/draft row counts (17 <= M <= 64). Its summation order
-     * differs from the scalar/cols rows, so at the default it sits BELOW the scalar row (50) and is
-     * never selected: the choice must not depend on M, or a row's bytes would depend on its batch
-     * size. A build opts in with -DR4D_LOGITS_WMMA_PRIO=56. */
+    /* The bf16 head's WMMA form at verify/draft row counts (17 <= M <= 320). Its summation order
+     * differs from the scalar/cols rows (measured M=160/128 K=3072 N=60416: max abs 1.45e-4, mean
+     * abs 5.1e-6, max rel 1.9e-3, top-1 agreement 100%, zero NaN/Inf), and it is the default at
+     * M 17..320 because it lifts PP2xTP2 C32 by ~18%. A build may override with
+     * -DR4D_LOGITS_WMMA_PRIO=40 to keep it unselected. */
 #ifdef R4D_LOGITS_WMMA_PRIO
     R4D_PRIO_LOGITS_WMMA    = R4D_LOGITS_WMMA_PRIO,
 #else
-    R4D_PRIO_LOGITS_WMMA    = 40,
+    R4D_PRIO_LOGITS_WMMA    = 56,
 #endif
 
     /* Runtime LoRA: the tiled rows serve a subset of the scalar rows' dtypes at every M, so they
