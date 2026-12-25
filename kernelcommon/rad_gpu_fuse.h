@@ -278,23 +278,11 @@ extern "C" int RAD_FUSE_FN(fuse_gated_quant_fp8)(const RadParam* p, int n_p, uin
 }
 #endif /* !RAD_FUSE_GEN_ONLY */
 
-#if RAD_FUSE_IS_R4D
 /* ==========================================================================================
- * router_sigmoid_topk_scatter -- GLM's selection, the sort over its ids and the shared gate's fill.
- * (kernel: libr4d/r4d_glm.hip, router_sigmoid_scatter_kernel)
+ * swiglu_clamped_quant_fp8 -- clipped SwiGLU and the fp8 quantiser in one pass.
+ * (kernels: libr4d/r4d_fused_quant.hip, libhalo/halo_glm.hip)
  *
- * Operands: [0] logits  [1] bias  [2] ids  [3] weights  [4] sorted_tok  [5] expert_offset
- *           [6] expert_count  [7] gate?  [8] inverse?
- *
- * The sort runs over this rank's slice, so `moe_scatter`'s `n_expert` is the fused op's `n_local`;
- * with the inverse it is `moe_scatter_inv`. The fill steps in only with the gate.
- */
-#else
-/* ==========================================================================================
- * swiglu_clamped_quant_fp8 -- GLM's clipped SwiGLU and the fp8 quantiser in one pass.
- * (kernel: libhalo/halo_glm.hip, swiglu_clamped_quant_kernel)
- *
- * Operands: [0] gate_up  [1] q  [2] scale  [3] out_bf16?
+ * Operands: [0] gate_up  [1] q  [2] scale  [3] out_bf16?  [4] live?
  *
  * Each element is `swiglu_clamped_bf16`'s expression, rounded to bf16 once, and the codes are
  * quant_act_fp8's over that rounded value, so the chain is the two rows with the product between.
@@ -304,7 +292,15 @@ extern "C" int RAD_FUSE_FN(fuse_swiglu_clamped_quant_fp8)(const RadParam* p, int
 
     if (!out) return RAD_E_INVAL;
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
-    if (!fp8_geometry_ok(p, n_p, M, n)) return RAD_E_UNSUPPORTED;
+#if RAD_FUSE_IS_R4D
+    const int64_t grp = pi(p, n_p, "group", RAD_FUSE_SYM(I8_GROUP));
+    const bool g_ok = M > 0 && n > 0 &&
+                      (grp == RAD_FUSE_SYM(I8_GROUP) || (grp == 32 && (n % 32) == 0));
+#else
+    const bool g_ok = fp8_geometry_ok(p, n_p, M, n);
+#endif
+    if (!g_ok) return RAD_E_UNSUPPORTED;
+    if (RAD_FUSE_HAS(present, 4)) return RAD_E_UNSUPPORTED;
     const int16_t mid = RAD_FUSE_HAS(present, 3) ? (int16_t)3 : RAD_FUSE_TMP(0);
 
     switch (step) {
@@ -323,6 +319,18 @@ extern "C" int RAD_FUSE_FN(fuse_swiglu_clamped_quant_fp8)(const RadParam* p, int
     }
 }
 
+#if RAD_FUSE_IS_R4D
+/* ==========================================================================================
+ * router_sigmoid_topk_scatter -- GLM's selection, the sort over its ids and the shared gate's fill.
+ * (kernel: libr4d/r4d_glm.hip, router_sigmoid_scatter_kernel)
+ *
+ * Operands: [0] logits  [1] bias  [2] ids  [3] weights  [4] sorted_tok  [5] expert_offset
+ *           [6] expert_count  [7] gate?  [8] inverse?
+ *
+ * The sort runs over this rank's slice, so `moe_scatter`'s `n_expert` is the fused op's `n_local`;
+ * with the inverse it is `moe_scatter_inv`. The fill steps in only with the gate.
+ */
+#else
 /* ==========================================================================================
  * router_sigmoid_topk_scatter -- GLM's selection, the sort over its ids and the shared gate's fill.
  * (kernel: libhalo/halo_glm.hip, router_sigmoid_scatter_kernel)
@@ -1190,6 +1198,65 @@ extern "C" int RAD_FUSE_FN(fuse_mhc_post_collapse_rmsnorm)(const RadParam* p, in
     }
 }
 
+extern "C" int RAD_FUSE_FN(fuse_mhc_collapse_rmsnorm_had_quant_i8g)(
+    const RadParam* p, int n_p, uint64_t present, int step, RadFuseStep* out) {
+    if (!out) return RAD_E_INVAL;
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t grp = pi(p, n_p, "group", 128);
+    if (M <= 0 || n <= 0 || (n % 128) || grp != 128 || hc < 1 || hc > 8) return RAD_E_UNSUPPORTED;
+    const int16_t y_src = RAD_FUSE_HAS(present, 6) ? (int16_t)6 : RAD_FUSE_TMP(0);
+    switch (step) {
+    case 0: {
+        Step s(out, "mhc_collapse");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "hc").mirror(p, n_p, "dtype");
+        return s.wire({ 0, 1, 2 });
+    }
+    case 1: {
+        Step s(out, "rmsnorm");
+        mirror_norm(s, p, n_p);
+        return s.wire({ 2, 3, y_src });
+    }
+    case 2: {
+        Step s(out, "had_quant_act_i8g");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").pint("group", 128).mirror(p, n_p, "dtype");
+        return s.wire({ y_src, 4, 5 });
+    }
+    default: return RAD_E_NOTFOUND;
+    }
+}
+
+extern "C" int RAD_FUSE_FN(fuse_mhc_post_collapse_rmsnorm_had_quant_i8g)(
+    const RadParam* p, int n_p, uint64_t present, int step, RadFuseStep* out) {
+    if (!out) return RAD_E_INVAL;
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t grp = pi(p, n_p, "group", 128);
+    if (M <= 0 || n <= 0 || (n % 128) || grp != 128 || hc < 1 || hc > 8) return RAD_E_UNSUPPORTED;
+    const int16_t y_src = RAD_FUSE_HAS(present, 10) ? (int16_t)10 : RAD_FUSE_TMP(0);
+    switch (step) {
+    case 0: {
+        Step s(out, "mhc_post");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "hc").mirror(p, n_p, "dtype");
+        return s.wire({ 0, 1, 2, 3, 4 });
+    }
+    case 1: {
+        Step s(out, "mhc_collapse");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "hc").mirror(p, n_p, "dtype");
+        return s.wire({ 4, 5, 6 });
+    }
+    case 2: {
+        Step s(out, "rmsnorm");
+        mirror_norm(s, p, n_p);
+        return s.wire({ 6, 7, y_src });
+    }
+    case 3: {
+        Step s(out, "had_quant_act_i8g");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").pint("group", 128).mirror(p, n_p, "dtype");
+        return s.wire({ y_src, 8, 9 });
+    }
+    default: return RAD_E_NOTFOUND;
+    }
+}
+
 extern "C" int RAD_FUSE_FN(fuse_ar_mhc_post_collapse_rmsnorm)(const RadParam* p, int n_p, uint64_t present,
                                                      int step, RadFuseStep* out) {
     (void)present;
@@ -1212,6 +1279,38 @@ extern "C" int RAD_FUSE_FN(fuse_ar_mhc_post_collapse_rmsnorm)(const RadParam* p,
          .mirror(p, n_p, "eps").mirror(p, n_p, "dtype")
          .mirror_opt(p, n_p, "wadd").mirror_opt(p, n_p, "mult");
         return s.wire({ 0, 1, 2, 3, 4, 5, 6, 7, 8 });
+    }
+    default: return RAD_E_NOTFOUND;
+    }
+}
+
+extern "C" int RAD_FUSE_FN(fuse_ar_mhc_post_collapse_rmsnorm_had_quant_i8g)(
+    const RadParam* p, int n_p, uint64_t present, int step, RadFuseStep* out) {
+    if (!out) return RAD_E_INVAL;
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t world = pi(p, n_p, "world_size"), grp = pi(p, n_p, "group", 128);
+    if (M <= 0 || M > 96 || n <= 0 || n > 16384 || (n % 128) || grp != 128 || hc < 2 || hc > 8 ||
+        (world != 3 && world != 4))
+        return RAD_E_UNSUPPORTED;
+    const int16_t y_src = RAD_FUSE_HAS(present, 10) ? (int16_t)10 : RAD_FUSE_TMP(0);
+    switch (step) {
+    case 0: {
+        Step s(out, "all_reduce");
+        s.mirror(p, n_p, "world_size").pint("numel", (long long)(M * n))
+         .mirror(p, n_p, "dtype").pint("exact", 1);
+        return s.wire({ 0, RAD_FUSE_NONE });
+    }
+    case 1: {
+        Step s(out, "mhc_post_collapse_rmsnorm");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "hc")
+         .mirror(p, n_p, "eps").mirror(p, n_p, "dtype")
+         .mirror_opt(p, n_p, "wadd").mirror_opt(p, n_p, "mult");
+        return s.wire({ 0, 1, 2, 3, 4, 5, 6, 7, y_src });
+    }
+    case 2: {
+        Step s(out, "had_quant_act_i8g");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").pint("group", 128).mirror(p, n_p, "dtype");
+        return s.wire({ y_src, 8, 9 });
     }
     default: return RAD_E_NOTFOUND;
     }

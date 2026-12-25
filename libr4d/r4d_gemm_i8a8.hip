@@ -609,6 +609,7 @@ constexpr uint32_t kpar2_waves(uint32_t kw, uint32_t nt) {
     if (kw >= 24u) return 6u;
     if (kw >= 16u) return nt <= 2u ? 8u : 6u;
     if (kw >= 12u) return nt == 1u ? 9u : 6u;
+    if (kw == 8u && nt == 1u) return 8u;
     return 6u;
 }
 
@@ -1135,14 +1136,17 @@ void gemm_i8_kpar_kernel(R4D_I8KPAR_PARAMS) {
     if constexpr (CH::on) r4d_chain_done();
 }
 
-/* Paired 2-tile-per-wave K-parallel kernel (SB == 128, unchained): each block owns 32 output rows
- * (`rt0 = 2 * blockIdx.x`, `rt0 + 1`) across KW waves (KW >= 8), halving activation L1/L2 traffic
- * and reducing both tiles and up to 2 token tiles per pass in parallel across 2..4 waves. */
-template <uint32_t KW, uint32_t NT>
+/* Paired 2-tile-per-wave K-parallel kernel (SB == 128, chained or unchained): each block owns 32
+ * output rows (`rt0 = 2 * blockIdx.x`, `rt0 + 1`) across KW waves (KW >= 8), halving activation
+ * L1/L2 traffic and reducing both tiles and up to 2 token tiles per pass in parallel across 2..4
+ * waves. A chained launch waits on the chain record and needs no block-index guard or cliff pad. */
+template <uint32_t KW, uint32_t NT, bool SINGLE = false, class CH = R4dUnchained>
 __global__ __launch_bounds__(KW * kWave) R4D_WAVES(kpar2_waves(KW, NT))
 void gemm_i8_kpar2_kernel(R4D_I8KPAR_PARAMS) {
     const uint32_t bx = blockIdx.x;
-    if (bx >= (rows >> 5)) return;
+    if constexpr (!CH::on) {
+        if (bx >= (rows >> 5)) return;
+    }
     constexpr uint32_t kRedT = (NT < 2u) ? NT : 2u;
     __shared__ float4 s_red[KW - 1u][2][kRedT][2][kWave];
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1u);
@@ -1150,8 +1154,8 @@ void gemm_i8_kpar2_kernel(R4D_I8KPAR_PARAMS) {
     const uint32_t rt0 = bx * 2u;
 
     f8v out0[NT], out1[NT];
-    gemm_i8_kpar2_accum<KW, NT, false, R4dUnchained>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld, rt0,
-                                                     wave, lane, out0, out1);
+    gemm_i8_kpar2_accum<KW, NT, SINGLE, CH>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld, rt0,
+                                            wave, lane, out0, out1);
     const uint32_t col = frag_c(lane);
     const uint32_t r0base = rt0 * 16u + acc_row(lane, 0);
 
@@ -1219,6 +1223,7 @@ void gemm_i8_kpar2_kernel(R4D_I8KPAR_PARAMS) {
         reduce_pass(std::integral_constant<uint32_t, kRedT>{},
                     std::integral_constant<uint32_t, NT>{});
     }
+    if constexpr (CH::on) r4d_chain_done();
 }
 #undef R4D_I8KPAR_PARAMS
 
@@ -2369,13 +2374,20 @@ static int gemm_i8a8_nt_m16_emit(long a, long ascale, long wq, long ws, long c,
              * width to 32 WGPs). Wave count is always >= 768 (> chain_room), so launch unchained
              * with cliff padding. */
             const uint32_t nblk2 = (uint32_t)N / 32u;
-#define R4D_I8K2_E(kw_, nt_)                                                                   \
-            emit_rc = R4D_EMIT(stream, (gemm_i8_kpar2_kernel<kw_, nt_>),                       \
-                               dim3(r4d_cliff_rows(nblk2, 1u, kw_)), dim3((kw_) * kWave), 0,   \
+#define R4D_I8K2_C(kw_, nt_, ch_, gr_)                                                         \
+            emit_rc = R4D_EMIT(stream, (gemm_i8_kpar2_kernel<kw_, nt_, false, ch_>),           \
+                               gr_, dim3((kw_) * kWave), 0,                                    \
                                (const uint8_t*)wq, (const uint16_t*)ws,                        \
                                (const int8_t*)a, (const float*)ascale, (uint16_t*)c,           \
                                (uint32_t)N, (uint32_t)K, (uint32_t)M,                          \
                                (uint32_t)a_ld, (uint32_t)sa_ld)
+#define R4D_I8K2_E(kw_, nt_) do {                                                              \
+            if (chain && r4d_chain_rows_ok(M))                                                 \
+                R4D_I8K2_C(kw_, nt_, r4dchain, dim3(nblk2));                                   \
+            else                                                                               \
+                R4D_I8K2_C(kw_, nt_, R4dUnchained,                                             \
+                           dim3(r4d_cliff_rows(nblk2, 1u, kw_)));                              \
+} while (0)
 #define R4D_I8K2_NT(kw_)                                                                       \
             do { if (knt == 1u)      R4D_I8K2_E(kw_, 1u);                                      \
                  else                R4D_I8K2_E(kw_, 2u); } while (0)
@@ -2383,6 +2395,7 @@ static int gemm_i8a8_nt_m16_emit(long a, long ascale, long wq, long ws, long c,
             else                                   R4D_I8K2_NT(8u);
 #undef R4D_I8K2_NT
 #undef R4D_I8K2_E
+#undef R4D_I8K2_C
             if (emit_rc != RAD_OK || hipGetLastError() != hipSuccess) return -6;
             return 0;
         }

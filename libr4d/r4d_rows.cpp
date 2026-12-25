@@ -5951,6 +5951,30 @@ ROW_DEV_NOTUNE("gated_quant_fp8_g32", "gated_quant_fp8", "quant",
     "bf16 in, E4M3 out with an f32 scale per (row, 32 columns) and an optional bf16 out; byte-identical to gated product + quant_act_fp8(group=32)",
     R4D_PRIO_ONLY, cQuantActFp8G32, r4d_rad_gated_quant_fp8, nullptr, nullptr, nullptr, r4d_shape_gated_quant_fp8),
 
+ROW_DEV_NOTUNE("swiglu_clamped_quant_fp8", "swiglu_clamped_quant_fp8", "quant",
+    "asymmetrically clipped SwiGLU and the fp8 activation quantiser in one pass",
+    "positive finite limit; n a multiple of 4; the gated operand is [M][2n], gate then up; group 128; strides in elements; optional live row count",
+    "bf16 in, E4M3 out with an f32 scale per (row, 128 columns) and an optional bf16 out; the codes are taken over the BF16-ROUNDED product",
+    R4D_PRIO_ONLY, cQuantActFp8, r4d_rad_swiglu_clamped_quant_fp8, nullptr, nullptr, nullptr, r4d_shape_gated_quant_fp8, nullptr, r4d_fuse_swiglu_clamped_quant_fp8),
+
+ROW_DEV_NOTUNE("swiglu_clamped_quant_fp8_g32", "swiglu_clamped_quant_fp8", "quant",
+    "swiglu_clamped_quant_fp8 at MXFP's group: one E4M3 scale per 32 columns",
+    "positive finite limit; n a multiple of 32; the gated operand is [M][2n], gate then up; group 32; strides in elements; optional live row count",
+    "bf16 in, E4M3 out with an f32 scale per (row, 32 columns) and an optional bf16 out; byte-identical to swiglu_clamped + quant_act_fp8(group=32)",
+    R4D_PRIO_ONLY, cQuantActFp8G32, r4d_rad_swiglu_clamped_quant_fp8, nullptr, nullptr, nullptr, r4d_shape_gated_quant_fp8, nullptr, r4d_fuse_swiglu_clamped_quant_fp8),
+
+ROW_DEV_NOTUNE("swiglu_clamped_had_quant_i8g", "swiglu_clamped_had_quant_i8g", "quant",
+    "asymmetrically clipped SwiGLU, a 128-wide Hadamard along n, and the per-(row, 128) int8 quantiser in one pass",
+    "positive finite limit; n a multiple of 128; the gated operand is [M][2n], gate then up; group 128; strides in elements; optional live row count",
+    "bf16 in, int8 out with an f32 scale per (row, 128 columns) and an optional unrotated bf16 out; byte-identical to swiglu_clamped + had_quant_act_i8g",
+    R4D_PRIO_ONLY, cHadQuantActFp8, r4d_rad_swiglu_clamped_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_gated_had_quant_i8g),
+
+ROW_DEV_NOTUNE("swiglu_clamped_had_quant_iq8r", "swiglu_clamped_had_quant_i8g", "quant",
+    "swiglu_clamped_had_quant_i8g at IQ8R's group: one int8 scale per 256 columns, each 128-wide half rotated on its own",
+    "positive finite limit; n a multiple of 256 and group 256; otherwise as swiglu_clamped_had_quant_i8g",
+    "bf16 in, int8 out with an f32 scale per (row, 256 columns) and an optional unrotated bf16 out; byte-identical to swiglu_clamped + had_quant_act_i8g",
+    R4D_PRIO_ONLY, cHadQuantActIq8r, r4d_rad_swiglu_clamped_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_gated_had_quant_i8g),
+
 /* The rotated E4M3 twin, used by rotated codebook down projections. */
 ROW_DEV_NOTUNE("gated_had_quant_fp8", "gated_had_quant_fp8", "quant",
     "a bf16-rounded gated product, FWHT128, and the per-group E4M3 activation quantiser",
@@ -7065,7 +7089,7 @@ extern "C" int rad_kernel_chain(int i) {
          * quantisers (the gated one for E4M3 codes too, which the w4 experts read) */
         "hc_write_bf16", "hc_read_bf16", "hc_write_read_bf16",
         "hc_read_e4m3", "hc_write_read_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
-        "gemm_iqr_nt_m64", "gemm_iqr_gated", "gated_had_quant_i8g", "gate_had_quant_i8g", "gated_quant_fp8_g32",
+        "gemm_iqr_nt_m64", "gemm_iqr_gated", "gated_had_quant_i8g", "gate_had_quant_i8g", "gated_quant_fp8_g32", "swiglu_clamped_quant_fp8", "swiglu_clamped_quant_fp8_g32", "swiglu_clamped_had_quant_i8g", "swiglu_clamped_had_quant_iq8r",
                 "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update_had_k128_v128_bf16",
         /* ...and their tree verify forms (TREE instances, the same launch shape) */
         "gdn_conv_recurrent_update_tree_k128_v128_bf16",
