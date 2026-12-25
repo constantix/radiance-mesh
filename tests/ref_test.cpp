@@ -3493,8 +3493,9 @@ TEST(op_vocabulary) {
         "attn_res_mix", "situ_mul", "l2_clip",
         /* Raon-1's multi-stream residual (Raon_mHC). */
         "raon_mhc_route", "raon_mhc_agg", "raon_mhc_mix",
-        /* NemoChonk's wide residual: the read port and the write port with retention. */
-        "wres_read", "wres_write",
+        /* NemoChonk's wide residual: the read port, the write port with retention, and their
+         * fused write/read/RMSNorm junction. */
+        "wres_read", "wres_write", "wres_write_read_rmsnorm",
         /* Fused NemoChonk quantisation ops. */
         "relu2_clamped_quant_fp8", "relu2_clamped_had_quant_i8g",
         "wres_read_had_quant_i8g", "gdp_gate_norm_had_quant_i8g",
@@ -15857,6 +15858,9 @@ std::vector<Geo> geometries() {
         G("wres_read", "M", 3, a.i("M", R).i("n", 8).i("streams", 3).s("dtype", "f32")),
         G("wres_write", "M", 3, a.i("M", R).i("n", 8).i("streams", 3).d("max_forget", 0.1)
                                  .s("dtype", "f32")),
+        G("wres_write_read_rmsnorm", "M", 3, a.i("M", R).i("n", 8).i("streams", 3)
+                                               .d("max_forget", 0.1).d("eps", 1e-6)
+                                               .s("dtype", "f32")),
         G("lili_walk", "M", 2, a.i("M", R).i("steps", 3).i("k", 2).i("n", 8).s("dtype", "f32")
                                 .d("eps", 1e-4).d("scale", 8.0)),
         G("layernorm", "M", 3, a.i("M", R).i("n", 8).d("eps", 1e-6).s("dtype", "f32")),

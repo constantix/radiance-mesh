@@ -676,7 +676,9 @@ int ref_relu2_clamped_had_quant_i8g(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *q = &a->t[1], *s = &a->t[2];
     const RadTensor* ob = t_in(a, 3);
-    if (q->dtype != RAD_I8) return RAD_E_DTYPE;
+    const RadTensor* lv = t_in(a, 4);
+    if (q->dtype != RAD_I8 || (lv && lv->dtype != RAD_I32)) return RAD_E_DTYPE;
+    if (lv && numel(lv) < 1) return RAD_E_SHAPE;
     const int64_t n = p_int(a, "n", 0);
     const float limit = p_f32(a, "limit", 0.0f);
     const bool round = p_int(a, "round", 0) != 0;
@@ -684,9 +686,14 @@ int ref_relu2_clamped_had_quant_i8g(const RadArgs* a, RadStream) {
     if (n <= 0 || !std::isfinite(limit) || !(limit > 0.0f)) return RAD_E_SHAPE;
     if ((g != 128 && g != 256) || n % g != 0) return RAD_E_SHAPE;
     const int64_t ngrp = n / g;
-    const int64_t rows = numel(x) / n;
+    int64_t rows = numel(x) / n;
     if (rows <= 0 || numel(q) < rows * n || numel(s) < rows * ngrp) return RAD_E_SHAPE;
     if (ob && numel(ob) < rows * n) return RAD_E_SHAPE;
+    if (lv) {
+        const int64_t lim = std::max<int64_t>(*(const int32_t*)lv->data, 0);
+        if (rows > lim) rows = lim;
+    }
+    if (rows == 0) return RAD_OK;
 
     REF_PAR_FOR(rows * n * 4)
     for (int64_t r = 0; r < rows; ++r) {
