@@ -2021,11 +2021,13 @@ int Engine::step_loop() {
         if (v && *v) min_seqs = (int)std::strtol(v, nullptr, 10);
         if (!pipelining_) min_seqs = 0;
         sched_.set_lanes(min_seqs);
-        /* Depth 3 (Scheduler::step_next2): the open lane's next step is issued before its commit,
-         * so the first stage runs from one lane into the next without the host. RADIANCE_PP_DEPTH=2
-         * issues only the other lane ahead, as before. */
+        /* Depth 2 issues the other lane ahead. Depth 3 (Scheduler::step_next2) also issues the open
+         * lane's next step before its commit, so the first stage runs from one lane into the next
+         * without the host; measured on Hy4 PP2xTP2 depth 3 is 3-9% slower at 16-64 concurrent
+         * decode sequences, so depth 2 is the default and RADIANCE_PP_DEPTH=3 keeps that
+         * behaviour. */
         const char* dv = std::getenv("RADIANCE_PP_DEPTH");
-        pp_depth_ = (dv && *dv) ? ((int)std::strtol(dv, nullptr, 10) >= 3 ? 3 : 2) : 3;
+        pp_depth_ = (dv && *dv) ? ((int)std::strtol(dv, nullptr, 10) >= 3 ? 3 : 2) : 2;
         if (min_seqs <= 0) pp_depth_ = 2;
         sched_.set_pp_depth(pp_depth_);
         if (min_seqs > 0)
