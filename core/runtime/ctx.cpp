@@ -72,6 +72,7 @@ int Ctx::quiesce() {
 }
 
 void Ctx::shutdown() {
+    async_host_stop();
     if (quiesce() < 0)
         fatal("refusing to free a runtime context whose compute streams did not drain");
     oracle_close();
@@ -86,6 +87,7 @@ void Ctx::shutdown() {
     kvstage_shutdown(this);
     if (stream_) rad_stream_sync(stream_);
     if (lane1_) rad_stream_sync(lane1_);
+    async_host_free();
 
     for (PassTape& t : tapes_) tape_drop(t);
     tapes_.clear();
@@ -127,6 +129,104 @@ void Ctx::shutdown() {
     program_    = nullptr;
 }
 
+int Ctx::async_host_start() {
+    if (profiling_) return RAD_OK;
+    const char* env = std::getenv("RADIANCE_ASYNC_HOST");
+    if (env && *env && std::strcmp(env, "0") == 0) return RAD_OK;
+    for (size_t i = 1; i < program_->ops.size(); ++i)
+        if (program_->ops[i].op == "host_wait") { async_host_op_ = (rad_op)i; break; }
+    if (!async_host_op_) return RAD_OK;
+    const uint32_t cap = 1u << 20;
+    void* p = rad_dev_alloc((int64_t)cap * 4, RAD_MEM_HOST_MAPPED);
+    if (!p) { RAD_WARN("async host ops: could not allocate the flag ring; running host ops synchronously"); return RAD_OK; }
+    async_flags_ = static_cast<int32_t*>(p);
+    std::memset(async_flags_, 0, (size_t)cap * 4);
+    async_flag_cap_ = cap;
+    async_flag_next_.store(0, std::memory_order_relaxed);
+    async_err_.store(RAD_OK, std::memory_order_relaxed);
+    async_stop_ = false;
+    rad_dev_host_wrote();
+    async_thread_ = std::thread(&Ctx::async_host_worker, this);
+    async_host_ = true;
+    if (rank_ == 0)
+        RAD_INFO("async host ops: enabled (wait op %u, %u flag slots)",
+                 (unsigned)async_host_op_, (unsigned)async_flag_cap_);
+    return RAD_OK;
+}
+
+void Ctx::async_host_worker() {
+    (void)rad_dev_set(device_);
+    for (;;) {
+        AsyncHostJob j;
+        {
+            std::unique_lock<std::mutex> lk(async_mu_);
+            async_cv_.wait(lk, [&] { return async_stop_ || !async_q_.empty(); });
+            if (async_q_.empty()) { if (async_stop_) break; continue; }
+            j = std::move(async_q_.front());
+            async_q_.pop_front();
+        }
+        int rc = j.dep ? rad_event_sync(j.dep) : RAD_OK;
+        if (j.dep) { rad_event_destroy(j.dep); j.dep = nullptr; }
+        if (rc >= 0) {
+            rc = j.launch(&j.args, stream_);
+            if (rc >= 0) rad_dev_host_wrote();
+        }
+        if (rc < 0) {
+            int prev = async_err_.load(std::memory_order_relaxed);
+            if (prev == RAD_OK) async_err_.store(rc, std::memory_order_relaxed);
+        }
+        if (j.flag) __atomic_store_n(j.flag, 1, __ATOMIC_RELEASE);
+    }
+}
+
+int32_t* Ctx::async_host_submit(rad_op h, RadLaunchFn launch, const RadArgs& args,
+                                const RadTensor* t, int n_t) {
+    if (!async_host_ || profiling_ || lane_ != 0 || host_touch_pending_[1]) return nullptr;
+    if (async_err_.load(std::memory_order_relaxed) != RAD_OK) return nullptr;
+    const uint32_t slot = async_flag_next_.fetch_add(1, std::memory_order_relaxed);
+    if (slot >= async_flag_cap_) return nullptr;
+    AsyncHostJob j;
+    j.h = h;
+    j.launch = launch;
+    j.args = args;
+    j.t.assign(t, t + n_t);
+    j.args.t = j.t.data();
+    j.args.n_t = n_t;
+    if (args.p && args.n_p > 0) {
+        j.p.assign(args.p, args.p + args.n_p);
+        j.args.p = j.p.data();
+    }
+    j.flag = &async_flags_[slot];
+    RadEvent ev = nullptr;
+    if (rad_event_create(&ev) < 0) return nullptr;
+    if (rad_event_record(ev, cur_stream()) < 0) { rad_event_destroy(ev); return nullptr; }
+    j.dep = ev;
+    int32_t* fp = j.flag;
+    {
+        std::lock_guard<std::mutex> lk(async_mu_);
+        async_q_.push_back(std::move(j));
+    }
+    async_cv_.notify_one();
+    return fp;
+}
+
+void Ctx::async_host_stop() {
+    if (!async_host_) return;
+    {
+        std::lock_guard<std::mutex> lk(async_mu_);
+        async_stop_ = true;
+    }
+    async_cv_.notify_all();
+    if (async_thread_.joinable()) async_thread_.join();
+    async_host_ = false;
+}
+
+void Ctx::async_host_free() {
+    if (async_flags_) { rad_dev_free(async_flags_, RAD_MEM_HOST_MAPPED); async_flags_ = nullptr; }
+    async_flag_cap_ = 0;
+    async_host_op_ = 0;
+}
+
 int Ctx::bind_thread() { return rad_dev_set(device_); }
 
 /* ================================================================== prepare */
@@ -138,6 +238,7 @@ int Ctx::prepare() {
     RAD_TRY(bind_weights());
     RAD_TRY(bind_weight_tables());
     RAD_TRY(bind_ops());
+    RAD_TRY(async_host_start());
     RAD_TRY(bind_routing());
     RAD_TRY(bind_profiling());
     /* Recorded passes need a recording backend, and are off whenever every issue must be seen:
@@ -1451,9 +1552,24 @@ int Ctx::play_pass(PassTape& t) {
              * (a host gather on the previous step's row ids). */
             host_touch_pending_[0] = host_touch_pending_[0] || th.touch[0];
             host_touch_pending_[1] = host_touch_pending_[1] || th.touch[1];
+            th.args.t = th.t;
+            if (async_host_on() && st.lane == 0 && !profiling_ && !th.drain &&
+                !host_touch_pending_[1]) {
+                int32_t* const flag = async_host_submit((rad_op)th.h, th.launch, th.args,
+                                                        th.t, th.args.n_t);
+                if (flag) {
+                    RadOperand fo = RAD_P_T(flag, RAD_I32);
+                    fo.rows = 1;
+                    rad_dev_host_wrote();
+                    rc = issue(async_host_op_, &fo, 1, 1);
+                    lane_ = l0;
+                    if (rc < 0) step_fail_ = fmt("the async host wait op of a recorded pass failed: %s",
+                                                  rad_strerror(rc));
+                    break;
+                }
+            }
             rc = host_join_wait(th.drain);
             if (rc >= 0) {
-                th.args.t = th.t;
                 if (th.rp.n) row_prefetch_run(th.rp, th.t, th.n);
                 rc = th.launch(&th.args, cur_stream());
                 row_prefetch_done();
@@ -1680,6 +1796,9 @@ int Ctx::run_step(const RadBatch* b) {
         if (rf < 0 && step_status_ >= 0) step_status_ = rf;
     }
 
+    if (const int ae = async_err_.load(std::memory_order_relaxed);
+        ae != RAD_OK && step_status_ == RAD_OK)
+        step_status_ = ae;
     if (profiling_) profile_collect();
     flush_issued();
     return step_status_;

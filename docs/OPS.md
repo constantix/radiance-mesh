@@ -289,6 +289,7 @@ Paged decode/prefill attention, MLA, sliding-window/ring/sink attention, KV stor
 | `cu_repeat` | `M`(range) `mult` | `len` → `y` |
 | `int_affine` | `M`(range) `src` `mul` `add` | `x` → `y` |
 | `sub_i32` | `M`(range) | `x`, `s` → `y` |
+| `host_wait` | `M`(range) | `flag` |
 
 ## Video generation
 

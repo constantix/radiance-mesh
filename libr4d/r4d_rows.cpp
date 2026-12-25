@@ -48,6 +48,7 @@ int r4d_rad_router_sigmoid_gemm_topk_scatter_init(const RadParam*, int, int rank
 void r4d_rad_router_sigmoid_gemm_topk_scatter_fini(void*);
 int r4d_rad_router_sigmoid_gemm_topk_scatter(const RadArgs*, RadStream);
 int r4d_shape_router_sigmoid_gemm_topk_scatter(const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_rad_host_wait(const RadArgs*, RadStream);
 }
 
 #include <cstdlib>
@@ -6692,6 +6693,12 @@ ROW_DEV_NOTUNE("conv3d_ndhwc_bf16", "conv3d_ndhwc", "conv",
   ROW(cIdxScore), NOTUNE,
   nullptr, nullptr, r4d_rad_idx_score, nullptr, nullptr, nullptr,
   nullptr },
+{ "host_wait", "host_wait", "misc",
+  "wait until a host-written i32 flag is nonzero before later device ops run",
+  "one i32 word in device-visible host memory", "none",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  nullptr, 0, NOTUNE,
+  nullptr, nullptr, r4d_rad_host_wait },
 { "iota", "iota", "elem",
   "an arithmetic index sequence", "contiguous i32", "i32",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,

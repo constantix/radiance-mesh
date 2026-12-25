@@ -315,3 +315,20 @@ static int p2p_launch(const RadArgs* a, RadStream s, bool send) {
 
 extern "C" int r4d_rad_p2p_send(const RadArgs* a, RadStream s) { return p2p_launch(a, s, true); }
 extern "C" int r4d_rad_p2p_recv(const RadArgs* a, RadStream s) { return p2p_launch(a, s, false); }
+
+// host_wait: one thread waits for a host-written flag in device-visible host memory.
+__global__ __launch_bounds__(32) void host_wait_k(int32_t* flag) {
+  if (threadIdx.x == 0) {
+    const unsigned long long t0 = wall_clock64();
+    while (__hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) == 0) {
+      if (wall_clock64() - t0 > kPeerDeadline) __builtin_trap();
+      __builtin_amdgcn_s_sleep(2);
+    }
+  }
+}
+extern "C" int r4d_rad_host_wait(const RadArgs* a, RadStream s) {
+  if (!a || a->n_t < 1 || !a->t[0].data) return RAD_E_INVAL;
+  hipLaunchKernelGGL(host_wait_k, dim3(1), dim3(32), 0, (hipStream_t)s,
+                     const_cast<int32_t*>(static_cast<const int32_t*>(a->t[0].data)));
+  return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+}

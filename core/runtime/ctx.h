@@ -28,7 +28,10 @@
 #include <atomic>
 #include <memory>
 #include <string>
+#include <condition_variable>
 #include <deque>
+#include <mutex>
+#include <thread>
 #include <vector>
 #include <unordered_map>
 
@@ -1017,6 +1020,37 @@ private:
      * [n_layer][n_expert] (an on-card copy that orders nothing else); the end of the pass copies
      * the touched rows into the step's bank in one transfer and records the bank's event. See
      * route_report. */
+    /* Optional asynchronous host-site ops: a worker submits the host launch after the device
+     * dependencies complete, and a device host_wait op spins until the host has written its
+     * output, so the rank thread returns without blocking on the device. */
+    bool                  async_host_ = false;
+    rad_op                async_host_op_ = 0;
+    int32_t*              async_flags_ = nullptr;
+    uint32_t              async_flag_cap_ = 0;
+    std::atomic<uint32_t> async_flag_next_{0};
+    std::atomic<int>      async_err_{RAD_OK};
+    struct AsyncHostJob {
+        rad_op          h = 0;
+        RadLaunchFn     launch = nullptr;
+        RadArgs         args{};
+        std::vector<RadTensor> t;
+        std::vector<RadParam>  p;
+        int32_t*        flag = nullptr;
+        RadEvent        dep  = nullptr;
+    };
+    std::thread               async_thread_;
+    std::mutex                async_mu_;
+    std::condition_variable   async_cv_;
+    std::deque<AsyncHostJob>  async_q_;
+    bool                      async_stop_ = false;
+    bool async_host_on() const { return async_host_; }
+    int  async_host_start();
+    void async_host_stop();
+    void async_host_free();
+    void async_host_worker();
+    int32_t* async_host_submit(rad_op h, RadLaunchFn launch, const RadArgs& args,
+                               const RadTensor* t, int n_t);
+
     int32_t*               route_pool_     = nullptr;   /* host */
     int32_t*               route_dev_      = nullptr;   /* card */
     /* The card rows are the plugin's buffer (rad_route_table), which the arena owns. */

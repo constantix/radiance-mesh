@@ -132,7 +132,8 @@ struct Model {
     int64_t proj_rank = 1; /* direction GROUPS per layer declared from ctx->cvec (clamped) */
     rad_op op_mm_scatter = 0, op_mm_copy = 0, op_mm_reduce = 0;
     rad_buf tail_meta = 0;
-    rad_op pack_h = 0, pack_post = 0, unpack_hidden = 0;
+    rad_buf host_flag = 0;
+    rad_op pack_h = 0, pack_post = 0, unpack_hidden = 0, op_host_wait = 0;
     Dfly df{};       /* DFly2, the block drafter (hyv4flash_dfly.h) */
     int arm = kArmBf16;   /* the routed arms' activation codes (Ffn::arm) */
     /* --pp (RadBuildCtx::pp_size): this rank's stage, its [lo, hi) layer range and role. */
@@ -1164,6 +1165,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const bool vit_srv = vit_weights && !why_not;
     s.mrope = vit_srv;
     RAD_ARCH_TRY(buffers(b, m));
+    if (rad_op_declared(b, "host_wait")) {
+        m.host_flag = decl_b(b, nm.f("host_wait_flag"), RAD_I32, { 1 }, RAD_BUF_PERSIST,
+                             RAD_DOMAIN_HOST);
+        if (!m.host_flag) return RAD_E_INVAL;
+        m.op_host_wait = mk_opt(b, "host_wait", { RAD_RANGE("M", 1, 1) }, {}, { m.host_flag }, {});
+        if (!m.op_host_wait) return RAD_E_INVAL;
+    }
     m.proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
     m.tgate_row_gates = HcProject::declare_row_gates(b, nm.f("tgate_row_gates"), g, ctx->cvec);
     const int64_t T = g.max_tok, E = s.n_embd;
