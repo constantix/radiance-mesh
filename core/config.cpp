@@ -48,6 +48,7 @@ bool parse_table_placement(const char* v, TablePlacement* out) {
     else if (!std::strcmp(v, "vram")) *out = TablePlacement::Vram;
     else if (!std::strcmp(v, "ram"))  *out = TablePlacement::Ram;
     else if (!std::strcmp(v, "disk")) *out = TablePlacement::Disk;
+    else if (!std::strcmp(v, "ram-fit")) *out = TablePlacement::RamFit;
     else return false;
     return true;
 }
@@ -470,7 +471,7 @@ bool parse_ngram_placement(const char* f, const char* v, Config* c, ParseCtx*) {
         }
         p = TablePlacement::Disk;
     } else if (!parse_table_placement(v, &p)) {
-        RAD_ERR("%s takes auto, vram, ram, ram=DIR, disk or disk=DIR, not '%s'", f, v);
+        RAD_ERR("%s takes auto, vram, ram, ram-fit, ram=DIR, disk or disk=DIR, not '%s'", f, v);
         return false;
     }
     c->ngram_share_dir = share_dir; c->ngram_disk_dir = disk_dir; c->ngram_placement = p;

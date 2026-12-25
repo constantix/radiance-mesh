@@ -40,6 +40,7 @@ const char* table_placement_name(TablePlacement p) {
         case TablePlacement::Vram: return "vram";
         case TablePlacement::Ram:  return "ram";
         case TablePlacement::Disk: return "disk";
+        case TablePlacement::RamFit: return "ram-fit";
     }
     return "?";
 }
@@ -368,7 +369,10 @@ int Planner::pin_mapped(const Program& prog, Plan* p) {
                         "at load";
         } else {
             mu.site = Site::Host;
-            mu.reason = "--ngram-placement disk: the host gather reads it from the container";
+            mu.reason = ng == TablePlacement::RamFit
+                ? "--ngram-placement ram-fit: a locked copy in RAM when it fits, else read from "
+                  "the container"
+                : "--ngram-placement disk: the host gather reads it from the container";
             if (!host_kernel(mu)) {
                 note_unfit(p, mu, "--ngram-placement disk needs a host kernel for its gather, "
                                   "and none was loaded");
@@ -382,6 +386,9 @@ int Planner::pin_mapped(const Program& prog, Plan* p) {
             if (host_only) mu.reason = "--ngram-placement ram: a locked copy in RAM, made at load";
             else           p->ngram_copy_card = true;
             p->ngram_copy_bytes += mu.bytes;
+        } else if (ngram && ng == TablePlacement::RamFit) {
+            mu.reason = "--ngram-placement ram-fit: a locked copy in RAM when it fits, the rest "
+                        "read from the container";
         }
         /* Only a weight stored in the container exactly as its kernel reads it can be read from,
          * or copied out of, the mapping; a load-time relayout or a shard cannot (spec §5.1). */

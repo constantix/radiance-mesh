@@ -1733,6 +1733,54 @@ int Engine::load_weights() {
 
     /* ============================================================== the walk */
     std::unordered_map<std::string, std::pair<const void*, const void*>> shared_towers;
+    ngram_ram_used_ = 0;
+    /* ram-fit: choose whole n-gram tables balanced across pipeline stages (round robin by stage),
+     * as many as the locked-RAM budget allows. */
+    std::set<std::string> ram_fit_pick;
+    if (cfg_.ngram_resolved == TablePlacement::RamFit) {
+        auto base_of = [](const std::string& n) {
+            const size_t p = n.rfind('.');
+            return p == std::string::npos ? n : n.substr(0, p);
+        };
+        const int pps = cfg_.pp > 1 ? cfg_.pp : 1;
+        const size_t per_stage = std::max<size_t>(1, ranks_.size() / (size_t)pps);
+        struct Grp { std::string base; int64_t bytes = 0; };
+        std::vector<std::vector<Grp>> g((size_t)pps);
+        std::set<std::string> seen;
+        for (auto& r : ranks_) {
+            const size_t si = pps > 1
+                ? std::min<size_t>((size_t)r->index / per_stage, (size_t)pps - 1) : 0;
+            for (size_t wi = 0; wi < r->program.weights.size(); ++wi) {
+                const auto& w = r->program.weights[wi];
+                if (w.alias_of > 0 || !is_ngram_table(r->program, (rad_weight)wi)) continue;
+                if (!seen.insert(w.name).second) continue;
+                const std::string b = base_of(w.name);
+                const int64_t nb = align_up(w.stored_bytes, (int64_t)2 << 20);
+                bool found = false;
+                for (auto& q : g[si]) if (q.base == b) { q.bytes += nb; found = true; break; }
+                if (!found) g[si].push_back({b, nb});
+            }
+        }
+        int64_t used = 0;
+        for (size_t idx = 0;; ++idx) {
+            bool any = false;
+            for (auto& q : g) {
+                if (idx >= q.size()) continue;
+                any = true;
+                const int64_t need = q[idx].bytes;
+                if (used + need <= cfg_.ngram_ram_max_bytes) {
+                    ram_fit_pick.insert(q[idx].base);
+                    used += need;
+                }
+            }
+            if (!any) break;
+        }
+        int copied = 0;
+        for (auto& q : g) for (auto& e : q)
+            if (ram_fit_pick.count(e.base)) ++copied;
+        RAD_INFO("placement: ram-fit copies %d n-gram table(s) into locked RAM (%s of %s)",
+                 copied, humanb(used).c_str(), humanb(cfg_.ngram_ram_max_bytes).c_str());
+    }
     for (auto& r : ranks_) {
         LogRank lr(r->index);
         /* Bind before allocating for this rank (as in plan()). */
@@ -1897,14 +1945,33 @@ int Engine::load_weights() {
                  * memory for a device kernel on the zero-copy site, or locked memory for the host
                  * gather. If auto's copy fails, the table stays in the container (a card's gather
                  * moves to the host); if `ram` was asked for, startup fails. */
-                if (cfg_.ngram_resolved == TablePlacement::Ram &&
-                    is_ngram_table(r->program, (rad_weight)i)) {
+                const bool is_ng = is_ngram_table(r->program, (rad_weight)i);
+                bool try_copy = is_ng && (cfg_.ngram_resolved == TablePlacement::Ram ||
+                                          cfg_.ngram_resolved == TablePlacement::RamFit);
+                if (try_copy && cfg_.ngram_resolved == TablePlacement::RamFit) {
+                    const size_t dp = w.name.rfind('.');
+                    const std::string base = dp == std::string::npos ? w.name : w.name.substr(0, dp);
+                    if (!ram_fit_pick.count(base)) try_copy = false;
+                    bool known = false;
+                    for (const auto& c : table_copy_of_)
+                        if (c.first == (const void*)w.ptr) { known = true; break; }
+                    const int64_t need = align_up(n, (int64_t)2 << 20);
+                    if (!known && (cfg_.ngram_ram_max_bytes <= 0 ||
+                                   ngram_ram_used_ + need > cfg_.ngram_ram_max_bytes))
+                        try_copy = false;
+                }
+                if (try_copy) {
                     const bool card = w.site == Site::DeviceZeroCopy;
                     void* copy = nullptr;
                     std::string why;
+                    bool new_copy = true;
+                    for (const auto& c : table_copy_of_)
+                        if (c.first == (const void*)w.ptr) { new_copy = false; break; }
                     const int cs = copy_table((const uint8_t*)w.ptr, n, (int64_t)p0.offset, card,
                                               &copy, &why);
                     if (cs == RAD_OK) {
+                        if (new_copy && cfg_.ngram_resolved == TablePlacement::RamFit)
+                            ngram_ram_used_ += align_up(n, (int64_t)2 << 20);
                         void* on_card = card ? rad_dev_device_ptr(copy) : nullptr;
                         w.ptr = on_card ? on_card : copy;
                         w.host_ptr = copy;
@@ -1916,6 +1983,11 @@ int Engine::load_weights() {
                         RAD_ERR("--ngram-placement ram: '%s' could not be copied into %s memory: "
                                 "%s", w.name.c_str(), into, why.c_str());
                         return cs;
+                    }
+                    if (cfg_.ngram_resolved == TablePlacement::RamFit) {
+                        RAD_WARN("--ngram-placement ram-fit: '%s' could not be copied into %s "
+                                 "memory (%s); it is read from the container", w.name.c_str(),
+                                 into, why.c_str());
                     }
                     if (card && !ngram_gather_to_host()) {
                         RAD_ERR("--ngram-placement auto: '%s' could not be copied into pinned "

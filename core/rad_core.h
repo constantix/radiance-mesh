@@ -146,7 +146,7 @@ enum class Tier { VRAM = 0, HostPinned = 1, HostPageable = 2, SSD = 3, Mapped = 
  *   Auto   the fastest of the three with room once every other weight is placed; n-gram table
  *          only. Engine::plan resolves it into Config so every rank plans from one choice. The
  *          embedding takes Ram or Vram. */
-enum class TablePlacement { Auto = 0, Vram = 1, Ram = 2, Disk = 3 };
+enum class TablePlacement { Auto = 0, Vram = 1, Ram = 2, Disk = 3, RamFit = 4 };
 const char* table_placement_name(TablePlacement p);
 /* --draft-window: how many drafts a step verifies per sequence (core/sched/draft.h).
  *   Fixed     every sequence drafts --num-speculative-tokens.
@@ -1292,6 +1292,9 @@ struct Config {
     std::string    ngram_disk_dir;
     TablePlacement embedding_resolved  = TablePlacement::Vram;
     TablePlacement ngram_resolved      = TablePlacement::Disk;
+    /* --ngram-placement ram-fit: the host bytes the n-gram tables may lock, and how much of it the
+     * load phase has used so far (whole tables only; the rest stay on the disk tier). */
+    int64_t ngram_ram_max_bytes = 0;
     /* Set by the resolver: pinned host MiB per rank for the token embedding when it resolves to
      * Ram, on top of host_pool_mib, so it never takes the experts' share and a dense model with no
      * pool still has room for it. */

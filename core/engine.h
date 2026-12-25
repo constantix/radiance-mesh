@@ -694,6 +694,8 @@ private:
      * copies are freed, because the holder that leaves last deletes the file. */
     std::vector<TableShare> table_shares_;
     std::vector<std::pair<const void*, void*>> table_copy_of_;
+    /* ram-fit: bytes of whole n-gram tables copied into locked RAM so far. */
+    int64_t ngram_ram_used_ = 0;
     /* --ngram-placement disk=DIR: the table's own file, mapped read-only in place of the
      * container's range (table_file_map); unmapped in ~Engine. */
     std::vector<TableCopy> table_files_;

@@ -802,6 +802,23 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
             return RAD_E_INVAL;
         }
         ng_why = "as asked";
+    } else if (ng == TablePlacement::RamFit) {
+        if (!ngram_host) {
+            RAD_ERR("--ngram-placement ram-fit: no loaded kernel plugin gathers an n-gram table "
+                    "on the host, which is what reads the tables left on the disk tier. Use ram, "
+                    "disk or auto.");
+            return RAD_E_INVAL;
+        }
+        std::string lim;
+        const int64_t room = lockable_bytes(still, host_margin_bytes(), &lim);
+        if (room <= 0) {
+            RAD_ERR("--ngram-placement ram-fit: no host memory is left for any n-gram table: %s",
+                    lim.c_str());
+            return RAD_E_NOMEM;
+        }
+        cfg_.ngram_ram_max_bytes = room;
+        ng_why = fmt("as much of the %s as fits in locked RAM (%s; %s)",
+                     humanb(ngram_bytes).c_str(), humanb(room).c_str(), lim.c_str());
     } else {
         std::string card_why, ram_why;
         const bool card = ng == TablePlacement::Auto && ngram_device && card_holds(&card_why);
