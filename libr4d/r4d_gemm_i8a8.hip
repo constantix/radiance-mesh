@@ -1150,23 +1150,27 @@ void gemm_i8_kpar_kernel(R4D_I8KPAR_PARAMS) {
 template <uint32_t SB, uint32_t NT, uint32_t WPB, class CH>
 __global__ __launch_bounds__(WPB * kWave) R4D_WAVES(8)
 void gemm_i8_kpar_pack_kernel(R4D_I8KPAR_PARAMS) {
+    const uint32_t nb_tiles = rows >> 4;
+    const uint32_t nb_blocks = (nb_tiles + WPB - 1u) / WPB;
     if constexpr (!CH::on) {
-        if (blockIdx.x >= (((rows >> 4) + WPB - 1u) / WPB)) return;
+        if (blockIdx.x >= nb_blocks) return;
     }
     const uint32_t wave = __builtin_amdgcn_readfirstlane(threadIdx.x / kWave);
     const uint32_t lane = threadIdx.x & (kWave - 1u);
     const uint32_t rt = blockIdx.x * WPB + wave;
-    f8v out[NT];
-    gemm_i8_kpar_accum<1u, SB, NT, false, CH>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld, rt, 0u,
-                                              lane, out);
-    const uint32_t col = frag_c(lane);
+    if (rt < nb_tiles) {
+        f8v out[NT];
+        gemm_i8_kpar_accum<1u, SB, NT, false, CH>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld, rt, 0u,
+                                                  lane, out);
+        const uint32_t col = frag_c(lane);
 #pragma unroll
-    for (uint32_t j = 0u; j < NT; ++j) {
-        const uint32_t tok = j * 16u + col;
-        if (tok < M)
-            *(uint4*)(C + (size_t)tok * rows + rt * 16u + acc_row(lane, 0)) =
-                make_uint4(bf16x2_rne(out[j][0], out[j][1]), bf16x2_rne(out[j][2], out[j][3]),
-                           bf16x2_rne(out[j][4], out[j][5]), bf16x2_rne(out[j][6], out[j][7]));
+        for (uint32_t j = 0u; j < NT; ++j) {
+            const uint32_t tok = j * 16u + col;
+            if (tok < M)
+                *(uint4*)(C + (size_t)tok * rows + rt * 16u + acc_row(lane, 0)) =
+                    make_uint4(bf16x2_rne(out[j][0], out[j][1]), bf16x2_rne(out[j][2], out[j][3]),
+                               bf16x2_rne(out[j][4], out[j][5]), bf16x2_rne(out[j][6], out[j][7]));
+        }
     }
     if constexpr (CH::on) r4d_chain_done();
 }
