@@ -49,3 +49,24 @@
 |---|---|---|---|---|---|
 | nemochonk-flash-pp2 | `2.12.1+mesh` | 0.99s (3.35s) | 1.84s (3.38s) | 0.89s (1.62s) | yes |
 | nemochonk-flash-pp2 | `2.12.1+mesh-v2` | 1.05s (3.30s) | 1.86s (3.37s) | 0.95s (1.69s) | yes |
+
+## hy41-flash-pp2
+
+| Version | 32K prefill | 64K prefill | 128K prefill | C=1 prose | C=1 code | 32K-depth dec | 64K-depth dec | conc agg |
+|---|---|---|---|---|---|---|---|---|
+| `cf2513621` | - | 6473 t/s (10.11s) | - | 90.1 t/s (24.51ms) | 99.8 t/s (24.61ms) | - | - | C16: 563.1 / C32: 951.6 / C64: 1285.7 *(earlier)* |
+| `V3` | - | 6707 t/s (9.76s) | - | 97.8 t/s (22.59ms) | 108.0 t/s (22.74ms) | - | - | C16: 694.0 (28.65ms) / C32: 1174.8 (32.59ms) / C64: 1644.1 (46.14ms) |
+
+## hy41-flash-tp4
+
+| Version | 32K prefill | 64K prefill | 128K prefill | C=1 prose | C=1 code | 32K-depth dec | 64K-depth dec | conc agg |
+|---|---|---|---|---|---|---|---|---|
+| `cf2513621` | - | 4785 t/s (13.68s) | - | 128.1 t/s (17.45ms) | 142.6 t/s (17.43ms) | - | - | C32: 1078.4 / C64: 1579.4 *(earlier)* |
+| `V3` | - | 5421 t/s (12.07s) | - | 142.5 t/s (15.70ms) | 157.4 t/s (15.79ms) | - | - | C32: 1414.8 (50.79ms) / C64: 1922.4 (74.76ms) |
+
+## hy41-flash-tp2
+
+| Version | 32K prefill | 64K prefill | 128K prefill | C=1 prose | C=1 code | 32K-depth dec | 64K-depth dec | conc agg |
+|---|---|---|---|---|---|---|---|---|
+| `cf2513621` | - | 1136 t/s (57.59s) | - | 53.2 t/s (41.55ms) | 53.1 t/s (46.24ms) | - | - | - |
+| `V3` | - | 1144 t/s (57.22s) | - | 58.5 t/s (37.77ms) | 58.0 t/s (42.39ms) | - | - | - |

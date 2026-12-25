@@ -1,0 +1,83 @@
+{
+  "version": "V3",
+  "model": "hy41-flash-pp2",
+  "served_name": "hy4.1-flash-cand-d-best",
+  "commit": "bd21971c1",
+  "build_dir": "/mnt/gostar_data/radiance-builds/ml5-pp2",
+  "flags": {
+    "pp_split": "21,21",
+    "spec": 4,
+    "max_batched_tokens": 2048,
+    "ngram_placement": "ram-fit",
+    "kv_wire": "bf16_exact",
+    "warmup_requests": 2
+  },
+  "memory": {
+    "arena_gib": 1.47,
+    "pinned_gib": 4.13,
+    "conc_arena_gib": 1.49,
+    "conc_pinned_gib": 15.37
+  },
+  "prefill": {
+    "64k": {
+      "prompt_tokens": 65446,
+      "step_s": 9.758,
+      "step_tps": 6706.9,
+      "wall_s": 9.798
+    }
+  },
+  "decode_c1": {
+    "prose": {
+      "gen_tokens": 4096,
+      "decode_s": 41.866,
+      "tps": 97.8,
+      "steps": 1853,
+      "ms_step": 22.59,
+      "wall_s": 41.952,
+      "sha": "0a4be7345816a14e"
+    },
+    "code": {
+      "gen_tokens": 4096,
+      "decode_s": 37.926,
+      "tps": 108.0,
+      "steps": 1668,
+      "ms_step": 22.74,
+      "wall_s": 37.995,
+      "sha": "53e0a72319cc05f1"
+    },
+    "mean_tps": 102.9,
+    "mean_ms_step": 22.67
+  },
+  "decode_conc": {
+    "C16": {
+      "gen_tokens": 128,
+      "total_tokens": 2048,
+      "agg_tps": 694.0,
+      "steps": 103,
+      "ms_step": 28.65,
+      "decode_s": 2.951,
+      "wall_s": 3.17,
+      "errs": 0
+    },
+    "C32": {
+      "gen_tokens": 128,
+      "total_tokens": 4096,
+      "agg_tps": 1174.8,
+      "steps": 107,
+      "ms_step": 32.59,
+      "decode_s": 3.487,
+      "wall_s": 3.74,
+      "errs": 0
+    },
+    "C64": {
+      "gen_tokens": 128,
+      "total_tokens": 8192,
+      "agg_tps": 1644.1,
+      "steps": 108,
+      "ms_step": 46.14,
+      "decode_s": 4.983,
+      "wall_s": 5.52,
+      "errs": 0
+    }
+  }
+}
