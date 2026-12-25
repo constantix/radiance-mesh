@@ -903,13 +903,15 @@ const std::vector<ConfigOpt>& config_opts() {
                 },
                 [](const Config& c) { return std::string(table_placement_name(c.tower_placement)); }),
         opt_custom("--ngram-placement", "WHERE",
-                "auto (default) | vram | ram | disk: where an n-gram\n"
+                "auto (default) | vram | ram | ram-fit | disk: where an n-gram\n"
                 "                                    embedding table lives (Qwen3.8-Flash-Next: 47.7 GiB).\n"
                 "                                    vram puts all of it on every card; ram copies it into\n"
                 "                                    host memory at load, pinned for the cards to read\n"
                 "                                    (locked, where only a host kernel reads it); disk reads\n"
                 "                                    its rows from the container on the host. auto takes the\n"
-                "                                    first of the three that holds it. ram=DIR makes the\n"
+                "                                    first of the three that holds it. ram-fit locks whole\n"
+                "                                    tables in RAM, round-robin over pipeline stages, as\n"
+                "                                    many as fit and leaves the rest on disk. ram=DIR makes the\n"
                 "                                    pinned copy a file in DIR (a tmpfs) mapped shared, so\n"
                 "                                    two engines on separate cards hold one table: the\n"
                 "                                    first fills it, the last to exit deletes it",

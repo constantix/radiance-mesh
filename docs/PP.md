@@ -319,7 +319,7 @@ prompt and C = 4 decode. Qwen4-35B unless marked; QFN is Flash-Next.
 | Area | Options |
 |---|---|
 | Placement | `--placement` tiered / all-VRAM / with a host pool, layer offload, `--embedding-placement vram`, `--weights-disk-tier` (with `--host-pool-mib`) |
-| Tables | `--ngram-placement ram`, `disk`, `auto` (also on QFN); `--vision-tower-placement vram`, `ram`, `auto` (also on QFN; with media, see "Media") |
+| Tables | `--ngram-placement ram`, `ram-fit`, `disk`, `auto` (also on QFN); `--vision-tower-placement vram`, `ram`, `auto` (also on QFN; with media, see "Media") |
 | Prefix and prefill | `--prefix-cache-mib`, `--prefix-resume nearest`, `--prefill-room-gate`, `--prefill-span` / `-pass` / `-first` |
 | Checkpoints | `--checkpoint-policy`, `--checkpoint-tip` |
 | Drafters | MTP with suffix, traversal and hybrid drafts; `--num-speculative-tokens auto`; block verify with a fixed `--draft-window` (QFN MTP too) |
