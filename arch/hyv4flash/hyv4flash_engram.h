@@ -505,11 +505,29 @@ struct Engram {
         return RAD_OK;
     }
 
-    /* The step's ids, the decode half with num_accepted (its window read where the last verify
+    /* The prompt after the last prefill chunk that the host gather reads, or 0 when this pass
+     * has none or the gather is on the card. Same rule as the ids hash below. */
+    int64_t ahead_rows(RadCtx* c, const RadBatch* batch) const {
+        int64_t D = 0, DT = 0;
+        batch_split(batch, &D, &DT);
+        if (batch->n_seq - D <= 0) return 0;
+        bool host = false;
+        if (!w.multi) {
+            host = rad_op_domain(c, op_gather) == RAD_DOMAIN_HOST;
+        } else if (w.all) {
+            for (const Engram* eg : *w.all)
+                if (rad_op_domain(c, eg->op_gather) == RAD_DOMAIN_HOST) { host = true; break; }
+        }
+        return host ? std::min<int64_t>(batch->n_ahead, EngramWire::kAheadChunks * g.max_tok) : 0;
+    }
+
+    /* The step's ids: the decode half with num_accepted (its window read where the last verify
      * left it), the prefill half without (each chunk's tail lands at offset zero): ple_conv's two
-     * layouts, as rad_block_ple.h issues ngram_ids. */
-    bool step(RadCtx* c, const RadBatch* batch) const {
-        const int64_t T = batch->n_tok, S = batch->n_seq, H = s.engram_heads;
+     * layouts, as rad_block_ple.h issues ngram_ids. Issued at the start of the step (hyv4flash.cpp
+     * step) so the host gather behind them sees its ids early; a no-op for the later Engram layers
+     * when the coalesced form hashes every layer at `hist_layer`. */
+    bool hash_ids(RadCtx* c, const RadBatch* batch) const {
+        const int64_t T = batch->n_tok, S = batch->n_seq;
         const RadKVGroupBatch* hb = kv_batch(batch, hist);
         const int32_t* sidx = hb ? hb->state_index : nullptr;
         const int64_t pitch = hb && hb->state_index_pitch > 0 ? hb->state_index_pitch : 1;
@@ -532,22 +550,7 @@ struct Engram {
         const int64_t P = S - D;
         const RadOperand tok = praw(batch->token_ids, RAD_I32, T);
         const RadOperand pos = praw(batch->positions, RAD_I32, T);
-        /* The prompt after the last prefill chunk (RadBatch::n_ahead, stored in token_ids past the
-         * step's), hashed by the same launch as a continuation of that sequence. Only the host
-         * gather's reader thread reads those ids, so the hashing runs only when the gather goes to
-         * the host domain (the table on disk, or a RAM copy the card cannot read zero-copy); a
-         * device gather ignores them. */
-        auto any_host_gather = [&]() -> bool {
-            if (!w.multi) return rad_op_domain(c, op_gather) == RAD_DOMAIN_HOST;
-            if (w.all)
-                for (const Engram* eg : *w.all)
-                    if (rad_op_domain(c, eg->op_gather) == RAD_DOMAIN_HOST) return true;
-            return false;
-        };
-        const int64_t A =
-            P > 0 && any_host_gather()
-                ? std::min<int64_t>(batch->n_ahead, EngramWire::kAheadChunks * g.max_tok)
-                : 0;
+        const int64_t A = ahead_rows(c, batch);
         if (w.multi) {
             if (layer == hist_layer) {
                 /* cache_idx: column 0 of each sequence's state slots. */
@@ -593,6 +596,13 @@ struct Engram {
                             A > 0 ? brows(w.ahead, A) : RAD_NONE);
             }
         }
+        return true;
+    }
+
+    /* The gather and the rest of the layer, after hash_ids() has issued this step's ids. */
+    bool step(RadCtx* c, const RadBatch* batch) const {
+        const int64_t T = batch->n_tok, H = s.engram_heads;
+        const int64_t A = ahead_rows(c, batch);
         const RadOperand ids_k = w.multi ? brow_slice(w.ids, (int64_t)idx * T, T, H) : brows(w.ids, T);
         const bool want_ah = A > 0 && rad_op_domain(c, op_gather) == RAD_DOMAIN_HOST;
         const RadOperand ah_k =

@@ -1110,7 +1110,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
      * host's writes visible to later kernels. */
     const bool touch0[2] = { host_touch_pending_[0], host_touch_pending_[1] };
     if (dom == RAD_DOMAIN_HOST && async_host_on() && !rec_ && !profiling_ && lane_ == 0 &&
-        !host_join_drains(opd, n_opd) && ip.args.scratch_bytes == 0) {
+        !host_join_drains(opd, n_opd) && ip.args.scratch_bytes == 0 && !host_touch_pending_[0]) {
         int32_t* const flag = async_host_submit(h, ip.launch, ip.args, t, ip.args.n_t);
         if (flag) {
             RadOperand fo = RAD_P_T(flag, RAD_I32);

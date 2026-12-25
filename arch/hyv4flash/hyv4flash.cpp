@@ -1509,6 +1509,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     brows(m.cu_prefill, p.P + 1));
     }
 
+    /* The Engram ids depend only on the step's token ids and history window, not on a hidden
+     * state; issue them before the first layer so the host gathers read their ids while the card
+     * runs the layers ahead of them. */
+    for (const Layer& l : m.layers)
+        if (l.engram >= 0 && !m.engrams[(size_t)l.engram].hash_ids(c, batch)) return;
+
     /* A junction runs the chain from a block's reduction to the next block's input norm
      * in one launch; the taps behind it read what the chain would have left. */
     RadBatch compact{};

@@ -1554,7 +1554,7 @@ int Ctx::play_pass(PassTape& t) {
             host_touch_pending_[1] = host_touch_pending_[1] || th.touch[1];
             th.args.t = th.t;
             if (async_host_on() && st.lane == 0 && !profiling_ && !th.drain &&
-                !host_touch_pending_[1]) {
+                !host_touch_pending_[0] && !host_touch_pending_[1]) {
                 int32_t* const flag = async_host_submit((rad_op)th.h, th.launch, th.args,
                                                         th.t, th.args.n_t);
                 if (flag) {
