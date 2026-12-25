@@ -188,26 +188,31 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
     uint32_t nflush = 0;
     typename D::Raw cur = D::fetch(c, rt, kph, lane, kph < c.nkb), nxt;
     uint32_t xc[NR], xn[NR];
+    float xsc[NR], xsn[NR];
 #pragma unroll
-    for (uint32_t m = 0; m < NR; ++m)
-        xc[m] = kph < c.nkb ? *(const uint32_t*)(xrow[m] + kph * kBlock + 4u * lane) : 0u;
+    for (uint32_t m = 0; m < NR; ++m) {
+        xc[m]  = kph < c.nkb ? *(const uint32_t*)(xrow[m] + kph * kBlock + 4u * lane) : 0u;
+        xsc[m] = kph < c.nkb ? xsr[m][kph >> ash] : 0.0f;
+    }
     for (uint32_t kb = kph; kb < c.nkb; kb += KW) {
+        const float fb = cf[kb];
         if (kb + KW < c.nkb) {
             nxt = D::fetch(c, rt, kb + KW, lane, true);
 #pragma unroll
-            for (uint32_t m = 0; m < NR; ++m)
-                xn[m] = *(const uint32_t*)(xrow[m] + (kb + KW) * kBlock + 4u * lane);
+            for (uint32_t m = 0; m < NR; ++m) {
+                xn[m]  = *(const uint32_t*)(xrow[m] + (kb + KW) * kBlock + 4u * lane);
+                xsn[m] = xsr[m][(kb + KW) >> ash];
+            }
         }
         uint32_t xs[NR][4];
         float s[NR];
         int b0[NR];
-        const float fb = cf[kb];
 #pragma unroll
         for (uint32_t m = 0; m < NR; ++m) {
 #pragma unroll
             for (uint32_t e = 0; e < 4; ++e)
                 xs[m][e] = __builtin_amdgcn_perm(0u, xc[m], e * 0x01010101u);
-            s[m] = fb * xsr[m][kb >> ash];
+            s[m] = fb * xsc[m];
             fsum[m] += s[m];
             b0[m] = kRbBias -
                     __builtin_amdgcn_sudot4(true, (int)xc[m], false, 0x7E7E7E7E, 0, false);
@@ -244,7 +249,10 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
         }
         cur = nxt;
 #pragma unroll
-        for (uint32_t m = 0; m < NR; ++m) xc[m] = xn[m];
+        for (uint32_t m = 0; m < NR; ++m) {
+            xc[m]  = xn[m];
+            xsc[m] = xsn[m];
+        }
     }
 #pragma unroll
     for (uint32_t m = 0; m < NR; ++m) {
@@ -584,10 +592,14 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
         };
         /* For packed prefill (XO: NT > 4), omit the 16-VGPR bn[8] prefetch buffer and issue
          * bq[0] just before rows_mad + frag (~250 cycles of pure VALU/LDS hide L2 latency),
-         * freeing 16 VGPRs so 3..6-bit NT=8/12 run spill-free. */
+         * freeing 16 VGPRs so 3..6-bit NT=8/12 run spill-free.
+         * For NT == 4 packed-map prefill (F::L == 16, B >= 4) the same one-buffer schedule is
+         * used: the next activation tile is needed only after the current WMMA accumulations
+         * retire, so it is issued at the end of the iteration (LateActivation). */
+        constexpr bool LateActivation = !XO && MAP && NT == 4u && F::L == 16u && F::B >= 4u;
         typename D::Raw cur = D::fetch(c, rt, kph, lane, kph < c.nkb), nxt;
         i2v bq[2][8];
-        [[maybe_unused]] i2v bn[XO ? 1 : 8];
+        [[maybe_unused]] i2v bn[(XO || LateActivation) ? 1 : 8];
         float xsv_q[2];
         [[maybe_unused]] float xsv_n = 0.0f;
         if constexpr (!XO) {
@@ -596,7 +608,7 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
         for (uint32_t kb = kph; kb < c.nkb; kb += KW) {
             if (kb + KW < c.nkb) {
                 nxt = D::fetch(c, rt, kb + KW, lane, true);
-                if constexpr (!XO) bload(0u, kb + KW, bn, xsv_n);
+                if constexpr (!XO && !LateActivation) bload(0u, kb + KW, bn, xsv_n);
             }
             if constexpr (XO) bload(0u, kb, bq[0], xsv_q[0]);
             uint32_t w[16];
@@ -631,7 +643,9 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
                 nflush = 0;
             }
             cur = nxt;
-            if constexpr (!XO) {
+            if constexpr (LateActivation) {
+                if (kb + KW < c.nkb) bload(0u, kb + KW, bq[0], xsv_q[0]);
+            } else if constexpr (!XO) {
 #pragma unroll
                 for (uint32_t ks = 0; ks < 8; ++ks) bq[0][ks] = bn[ks];
                 xsv_q[0] = xsv_n;
