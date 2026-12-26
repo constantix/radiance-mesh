@@ -1353,6 +1353,28 @@ TEST(none_stays_the_thinking_switch_where_the_template_reads_it) {
     dflt.tmpl.reads_enable_thinking = false;
     dflt.srv->probe_reasoning_efforts();
     CHECK(dflt.srv->template_off_efforts().empty());
+
+    /* No switch, and "no_think" is the template's off level (Hy4-style): "none", "minimal",
+     * "off", and enable_thinking=false all map to "no_think", while explicit "high" wins. */
+    Fixture nt;
+    nt.tmpl.efforts = { "\"no_think\"", "\"high\"" };
+    nt.tmpl.default_effort = "\"high\"";
+    nt.tmpl.reads_enable_thinking = false;
+    nt.srv->probe_reasoning_efforts();
+    REQUIRE_EQ(nt.srv->template_off_efforts().size(), 1u);
+    CHECK_EQ(nt.srv->template_off_efforts()[0], std::string("no_think"));
+    CHECK(has(off_efforts_note(nt.srv->template_off_efforts()), "map to 'no_think'"));
+    OaiLimits nt_lim = nt.limits();
+    nt_lim.template_off_efforts = nt.srv->template_off_efforts();
+    for (const char* body : { R"("reasoning_effort":"none")", R"("reasoning_effort":"minimal")",
+                              R"("reasoning_effort":"off")", R"("enable_thinking":false)",
+                              R"("chat_template_kwargs":{"enable_thinking":false})" }) {
+        chat_with(nt, nt_lim, body);
+        REQUIRE(nt.tmpl.last_opt.template_kwargs.count("reasoning_effort"));
+        CHECK_EQ(nt.tmpl.last_opt.template_kwargs["reasoning_effort"], std::string("\"no_think\""));
+    }
+    chat_with(nt, nt_lim, R"("enable_thinking":false,"reasoning_effort":"high")");
+    CHECK_EQ(nt.tmpl.last_opt.template_kwargs["reasoning_effort"], std::string("\"high\""));
 }
 
 /* --reasoning-effort-map: the deployment's word replaces the request's before the template sees

@@ -852,6 +852,42 @@ TEST(a_ladder_template_is_probed_to_take_none_as_a_level) {
     CHECK(render("minimal").find("Thinking effort level: 0.1") != std::string::npos);
 }
 
+static const char* const kNoThinkJinja =
+    "{%- if not reasoning_effort is defined -%}{%- set reasoning_effort = 'high' -%}"
+    "{%- elif reasoning_effort not in ['no_think', 'high'] -%}"
+    "{{- raise_exception('reasoning_effort error : ' + reasoning_effort + ', should be no_think/high') -}}"
+    "{%- endif -%}"
+    "{%- for m in messages -%}{{- '<' ~ m.role ~ '>' ~ m.content -}}{%- endfor -%}"
+    "{%- if add_generation_prompt -%}"
+    "{%- if reasoning_effort == 'no_think' -%}{{- '<assistant><think></think>' -}}"
+    "{%- else -%}{{- '<assistant><think>' -}}{%- endif -%}{%- endif -%}";
+
+TEST(a_no_think_template_maps_none_and_minimal_to_no_think) {
+    ChatTemplate t;
+    REQUIRE(t.load(kNoThinkJinja, "", "") >= 0);
+    const ProbedTemplate pt(&t);
+    const std::vector<std::string> off = server::probe_off_efforts(pt);
+    REQUIRE_EQ(off.size(), 1u);
+    CHECK_EQ(off[0], std::string("no_think"));
+
+    auto render = [&](const char* word) {
+        server::ChatRenderOptions opt;
+        if (word) server::apply_off_effort(off, word, /*replace=*/false, &opt);
+        CHECK(opt.enable_thinking);
+        server::ChatRender r;
+        std::string why;
+        CHECK_OK(pt.apply(json::array({ { { "role", "user" }, { "content", "Hello" } } }),
+                          json::array(), opt, &r, &why));
+        return r.prompt;
+    };
+    CHECK(render(nullptr).find("<assistant><think>") != std::string::npos);
+    CHECK(render(nullptr).find("<think></think>") == std::string::npos);
+    CHECK(render("none").find("<think></think>") != std::string::npos);
+    CHECK(render("minimal").find("<think></think>") != std::string::npos);
+    CHECK(render("off").find("<think></think>") != std::string::npos);
+    CHECK(render("no_think").find("<think></think>") != std::string::npos);
+}
+
 TEST(no_shipped_template_takes_none_as_a_level) {
     for (const char* rel : { "qwen3.8/chat_template.jinja", "qwen3.6/chat_template.jinja",
                              "glm53/chat_template.jinja", "gemma4/chat_template.jinja",

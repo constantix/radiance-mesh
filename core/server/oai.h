@@ -237,13 +237,14 @@ struct OaiLimits {
      * template's traceback (template_refusal). */
     std::vector<std::string> reasoning_efforts;
 
-    /* Which of "none" and "minimal" the template takes as `reasoning_effort` levels of its own
-     * (probe_off_efforts). The server reads the two words as enable_thinking = false, which is how
-     * most templates turn thinking off; a template that never reads enable_thinking and has the
-     * words on its own ladder (Inkling 2's maps none to 0 and minimal to 0.1) would otherwise
-     * render its default level for a caller who asked for none. A word listed here goes to the
-     * template as the effort and leaves enable_thinking alone. Empty for every template that
-     * reads enable_thinking, which renders as it always has. */
+    /* Which of "none", "minimal" and "no_think" the template takes as `reasoning_effort` levels
+     * of its own (probe_off_efforts). The server reads the off words as enable_thinking = false,
+     * which is how most templates turn thinking off; a template that never reads enable_thinking
+     * and has one of these words on its own ladder (Inkling 2's maps none to 0 and minimal to 0.1;
+     * Hy4's uses no_think) would otherwise render its default level for a caller who asked for
+     * none. A word listed here goes to the template as the effort (with "none"/"minimal"/"off"
+     * mapping to "no_think" when only "no_think" is present) and leaves enable_thinking alone.
+     * Empty for every template that reads enable_thinking, which renders as it always has. */
     std::vector<std::string> template_off_efforts;
 
     /* --reasoning-effort-map: a request's effort word replaced by the deployment's before the

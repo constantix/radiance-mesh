@@ -1159,7 +1159,7 @@ std::vector<std::string> probe_off_efforts(const IChatTemplate& chat) {
     if (!render(true, nullptr, &plain) || !render(false, nullptr, &off) || !same(plain, off))
         return {};
     std::vector<std::string> out;
-    for (const char* w : { "none", "minimal" }) {
+    for (const char* w : { "none", "minimal", "no_think" }) {
         ChatRender r;
         /* A word that renders as no word does is not shown to mean anything to the template. */
         if (render(true, w, &r) && r.prompt != plain.prompt) out.push_back(w);
@@ -1170,30 +1170,41 @@ std::vector<std::string> probe_off_efforts(const IChatTemplate& chat) {
 void apply_off_effort(const std::vector<std::string>& template_off, const std::string& word,
                       bool replace, ChatRenderOptions* opt) {
     /* "off" is a client alias of "none", so it follows "none" on templates whose own ladder names
-     * "none" rather than reading enable_thinking. */
+     * "none" rather than reading enable_thinking. Templates that use "no_think" instead of
+     * "none"/"minimal" get "no_think" for those off words. */
     const std::string eff = word == "off" ? std::string("none") : word;
-    if (std::find(template_off.begin(), template_off.end(), eff) == template_off.end()) {
+    const bool has_eff =
+        std::find(template_off.begin(), template_off.end(), eff) != template_off.end();
+    const bool has_no_think =
+        std::find(template_off.begin(), template_off.end(), "no_think") != template_off.end();
+    if (!has_eff && !has_no_think) {
         opt->enable_thinking = false;
         return;
     }
+    const std::string& chosen = has_eff ? eff : std::string("no_think");
     /* enable_thinking is left alone: the template does not read it, and a level such as
      * "minimal" may still reason, which the reply parser must go on expecting. */
-    if (replace) opt->template_kwargs["reasoning_effort"] = json(eff).dump();
-    else opt->template_kwargs.emplace("reasoning_effort", json(eff).dump());
+    if (replace) opt->template_kwargs["reasoning_effort"] = json(chosen).dump();
+    else opt->template_kwargs.emplace("reasoning_effort", json(chosen).dump());
 }
 
 std::string off_efforts_note(const std::vector<std::string>& template_off) {
     auto has = [&](const char* w) {
         return std::find(template_off.begin(), template_off.end(), w) != template_off.end();
     };
-    const bool none = has("none"), minimal = has("minimal");
+    const bool none = has("none"), minimal = has("minimal"), no_think = has("no_think");
     if (none && minimal) return "'none' and 'minimal' are passed to it as levels of its own";
-    if (!none && !minimal) return "'none' and 'minimal' turn thinking off";
-    /* One word on the template's ladder and one not: the other can only set enable_thinking,
-     * which this template was probed not to read. Say so instead of promising it turns thinking
-     * off. */
+    if (!none && !minimal) {
+        if (no_think) return "'none' and 'minimal' map to 'no_think'";
+        return "'none' and 'minimal' turn thinking off";
+    }
+    /* One word on the template's ladder and one not: map the other to 'no_think' if present,
+     * otherwise it can only set enable_thinking, which this template was probed not to read. */
     const char* in = none ? "none" : "minimal";
     const char* outw = none ? "minimal" : "none";
+    if (no_think)
+        return std::string("'") + in + "' is passed to it as a level of its own; '" + outw +
+               "' maps to 'no_think'";
     return std::string("'") + in + "' is passed to it as a level of its own; '" + outw +
            "' sets enable_thinking false, which this template does not read";
 }
@@ -1357,6 +1368,13 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
         if (is_off_effort(effort))
             apply_off_effort(lim.template_off_efforts, effort, /*replace=*/false, opt);
         else opt->template_kwargs.emplace("reasoning_effort", json(effort).dump());
+    } else if (!opt->enable_thinking && !says.effort &&
+               std::find(lim.template_off_efforts.begin(), lim.template_off_efforts.end(),
+                         "no_think") != lim.template_off_efforts.end()) {
+        /* A caller that only sent enable_thinking=false (or thinking.type=disabled /
+         * reasoning.enabled=false) against a template probed to ignore enable_thinking and use
+         * "no_think" still gets "no_think". */
+        opt->template_kwargs.emplace("reasoning_effort", json("no_think").dump());
     }
     effective_effort->clear();
     if (auto it = opt->template_kwargs.find("reasoning_effort"); it != opt->template_kwargs.end()) {
