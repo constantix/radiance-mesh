@@ -72,7 +72,8 @@ target_include_directories(rad_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_SOURCE_DIR}/abi
   ${CMAKE_SOURCE_DIR}/vendor)
-target_include_directories(rad_core PRIVATE ${CMAKE_SOURCE_DIR}/libquant)
+target_include_directories(rad_core PRIVATE ${CMAKE_SOURCE_DIR}/libquant
+                                            ${CMAKE_SOURCE_DIR}/kernelcommon)
 
 if(TARGET rad_vendor)
   target_link_libraries(rad_core PUBLIC rad_vendor)

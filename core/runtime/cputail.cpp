@@ -4,6 +4,7 @@
 #include "rad_internal.h"
 #include "rad_plugin.h"
 #include "wtab.h"
+#include "rad_gpu_iqr.h"
 
 #include <algorithm>
 #include <atomic>
@@ -32,7 +33,7 @@ extern "C" int rad_ct_pci_bus_id(int, char*, int) { return -1; }
 extern "C" int rad_ct_post_launch(int32_t*, int32_t*, int, int, void* const*, rad::CtPools,
                                   const int8_t*, const float*, int, int, int, int, int, int,
                                   rad::CtBox*, const uint32_t*, rad::CtCtl*, int, int, int, int,
-                                  void*) {
+                                  int32_t*, const uint32_t*, float, void*) {
     return -1;
 }
 extern "C" int rad_ct_merge_launch(rad::CtCtl*, const uint32_t*, const uint16_t*, uint16_t*, int,
@@ -43,6 +44,12 @@ extern "C" int rad_ct_merge_launch(rad::CtCtl*, const uint32_t*, const uint16_t*
 #endif
 
 namespace rad {
+
+#if defined(__GNUC__) || defined(__clang__)
+#define CT_UNINIT __attribute__((uninitialized))
+#else
+#define CT_UNINIT
+#endif
 
 namespace {
 
@@ -156,16 +163,16 @@ __attribute__((target("avx512f,avx512bw,avx512vnni"))) void prep_row(const int8_
  * precomputed per-lane 128*sum(a_r), exact across the full [-128, 127] x [-128, 127] range. */
 template <int R>
 __attribute__((target("avx512f,avx512bw,avx512vnni"))) inline void dot_rows(
-    const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* aq,
+    const int8_t* w, const float* wf, int nb, const int8_t* const* aq,
     const int32_t* const* abias, const float* const* asc, int ash, float* out) {
-    __m512 f[R];
+    __m512 f[R] CT_UNINIT;
     for (int r = 0; r < R; ++r) f[r] = _mm512_setzero_ps();
     const __m512i z = _mm512_setzero_si512();
     const __m512i c80 = _mm512_set1_epi8((char)0x80);
     for (int b = 0; b < nb; ++b) {
         const __m512i w0 = _mm512_xor_si512(_mm512_loadu_si512((const void*)(w + b * 128)), c80);
         const __m512i w1 = _mm512_xor_si512(_mm512_loadu_si512((const void*)(w + b * 128 + 64)), c80);
-        const float wsc = rad_bf16_to_f32(ws[b]);
+        const float wsc = wf[b];
         for (int r = 0; r < R; ++r) {
             const __m512i a0 = _mm512_loadu_si512((const void*)(aq[r] + b * 128));
             const __m512i a1 = _mm512_loadu_si512((const void*)(aq[r] + b * 128 + 64));
@@ -182,14 +189,14 @@ __attribute__((target("avx512f,avx512bw,avx512vnni"))) inline void dot_rows(
 
 /* dot_rows over any number of rows, four at a time. */
 __attribute__((target("avx512f,avx512bw,avx512vnni"))) void dot_any(
-    const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* aq,
+    const int8_t* w, const float* wf, int nb, const int8_t* const* aq,
     const int32_t* const* abias, const float* const* asc, int ash, int nr, float* out) {
     int r = 0;
-    for (; r + 4 <= nr; r += 4) dot_rows<4>(w, ws, nb, aq + r, abias + r, asc + r, ash, out + r);
+    for (; r + 4 <= nr; r += 4) dot_rows<4>(w, wf, nb, aq + r, abias + r, asc + r, ash, out + r);
     switch (nr - r) {
-    case 3: dot_rows<3>(w, ws, nb, aq + r, abias + r, asc + r, ash, out + r); break;
-    case 2: dot_rows<2>(w, ws, nb, aq + r, abias + r, asc + r, ash, out + r); break;
-    case 1: dot_rows<1>(w, ws, nb, aq + r, abias + r, asc + r, ash, out + r); break;
+    case 3: dot_rows<3>(w, wf, nb, aq + r, abias + r, asc + r, ash, out + r); break;
+    case 2: dot_rows<2>(w, wf, nb, aq + r, abias + r, asc + r, ash, out + r); break;
+    case 1: dot_rows<1>(w, wf, nb, aq + r, abias + r, asc + r, ash, out + r); break;
     default: break;
     }
 }
@@ -221,16 +228,16 @@ __attribute__((target("avx2,fma"))) inline float hsum_256(__m256 v) {
 
 template <int R>
 __attribute__((target("avx2,fma,avxvnni"))) inline void dot_rows_256(
-    const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* aq,
+    const int8_t* w, const float* wf, int nb, const int8_t* const* aq,
     const int32_t* const* abias, const float* const* asc, int ash, float* out) {
-    __m256 f[R];
+    __m256 f[R] CT_UNINIT;
     for (int r = 0; r < R; ++r) f[r] = _mm256_setzero_ps();
     const __m256i c80 = _mm256_set1_epi8((char)0x80);
     for (int b = 0; b < nb; ++b) {
-        __m256i wv[4];
+        __m256i wv[4] CT_UNINIT;
         for (int k = 0; k < 4; ++k)
             wv[k] = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(w + b * 128 + 32 * k)), c80);
-        const float wsc = rad_bf16_to_f32(ws[b]);
+        const float wsc = wf[b];
         for (int r = 0; r < R; ++r) {
             __m256i acc = _mm256_setzero_si256();
             for (int k = 0; k < 4; ++k)
@@ -245,14 +252,14 @@ __attribute__((target("avx2,fma,avxvnni"))) inline void dot_rows_256(
 }
 
 __attribute__((target("avx2,fma,avxvnni"))) void dot_any_256(
-    const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* aq,
+    const int8_t* w, const float* wf, int nb, const int8_t* const* aq,
     const int32_t* const* abias, const float* const* asc, int ash, int nr, float* out) {
     int r = 0;
-    for (; r + 4 <= nr; r += 4) dot_rows_256<4>(w, ws, nb, aq + r, abias + r, asc + r, ash, out + r);
+    for (; r + 4 <= nr; r += 4) dot_rows_256<4>(w, wf, nb, aq + r, abias + r, asc + r, ash, out + r);
     switch (nr - r) {
-    case 3: dot_rows_256<3>(w, ws, nb, aq + r, abias + r, asc + r, ash, out + r); break;
-    case 2: dot_rows_256<2>(w, ws, nb, aq + r, abias + r, asc + r, ash, out + r); break;
-    case 1: dot_rows_256<1>(w, ws, nb, aq + r, abias + r, asc + r, ash, out + r); break;
+    case 3: dot_rows_256<3>(w, wf, nb, aq + r, abias + r, asc + r, ash, out + r); break;
+    case 2: dot_rows_256<2>(w, wf, nb, aq + r, abias + r, asc + r, ash, out + r); break;
+    case 1: dot_rows_256<1>(w, wf, nb, aq + r, abias + r, asc + r, ash, out + r); break;
     default: break;
     }
 }
@@ -268,15 +275,15 @@ __attribute__((target("avx2,fma"))) void prep_row_avx2(const int8_t* q, int n, i
 
 template <int R>
 __attribute__((target("avx2,fma"))) inline void dot_rows_avx2(
-    const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* aq, const float* const* asc,
+    const int8_t* w, const float* wf, int nb, const int8_t* const* aq, const float* const* asc,
     int ash, float* out) {
-    __m256 f[R];
+    __m256 f[R] CT_UNINIT;
     for (int r = 0; r < R; ++r) f[r] = _mm256_setzero_ps();
     for (int b = 0; b < nb; ++b) {
-        __m256i wv[8];
+        __m256i wv[8] CT_UNINIT;
         for (int k = 0; k < 8; ++k)
             wv[k] = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(w + b * 128 + 16 * k)));
-        const float wsc = rad_bf16_to_f32(ws[b]);
+        const float wsc = wf[b];
         for (int r = 0; r < R; ++r) {
             __m256i acc = _mm256_setzero_si256();
             for (int k = 0; k < 8; ++k) {
@@ -292,14 +299,14 @@ __attribute__((target("avx2,fma"))) inline void dot_rows_avx2(
 }
 
 __attribute__((target("avx2,fma"))) void dot_any_avx2(
-    const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* aq, const float* const* asc,
+    const int8_t* w, const float* wf, int nb, const int8_t* const* aq, const float* const* asc,
     int ash, int nr, float* out) {
     int r = 0;
-    for (; r + 4 <= nr; r += 4) dot_rows_avx2<4>(w, ws, nb, aq + r, asc + r, ash, out + r);
+    for (; r + 4 <= nr; r += 4) dot_rows_avx2<4>(w, wf, nb, aq + r, asc + r, ash, out + r);
     switch (nr - r) {
-    case 3: dot_rows_avx2<3>(w, ws, nb, aq + r, asc + r, ash, out + r); break;
-    case 2: dot_rows_avx2<2>(w, ws, nb, aq + r, asc + r, ash, out + r); break;
-    case 1: dot_rows_avx2<1>(w, ws, nb, aq + r, asc + r, ash, out + r); break;
+    case 3: dot_rows_avx2<3>(w, wf, nb, aq + r, asc + r, ash, out + r); break;
+    case 2: dot_rows_avx2<2>(w, wf, nb, aq + r, asc + r, ash, out + r); break;
+    case 1: dot_rows_avx2<1>(w, wf, nb, aq + r, asc + r, ash, out + r); break;
     default: break;
     }
 }
@@ -310,12 +317,611 @@ inline void prep_sel(int isa, const int8_t* q, int n, int8_t* dst_q, int32_t* bi
     else if (isa == 3) prep_row_avx2(q, n, dst_q);
     else prep_row_256(q, n, dst_q, bias);
 }
-inline void dot_sel(int isa, const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* aq,
+inline void dot_sel(int isa, const int8_t* w, const float* wf, int nb, const int8_t* const* aq,
                     const int32_t* const* abias, const float* const* asc, int ash, int nr,
                     float* out) {
-    if (isa == 2) dot_any(w, ws, nb, aq, abias, asc, ash, nr, out);
-    else if (isa == 3) dot_any_avx2(w, ws, nb, aq, asc, ash, nr, out);
-    else dot_any_256(w, ws, nb, aq, abias, asc, ash, nr, out);
+    if (isa == 2) dot_any(w, wf, nb, aq, abias, asc, ash, nr, out);
+    else if (isa == 3) dot_any_avx2(w, wf, nb, aq, asc, ash, nr, out);
+    else dot_any_256(w, wf, nb, aq, abias, asc, ash, nr, out);
+}
+
+
+/* ---- IQR trellis decode (r4d.iqr.w, kTrellisMad, L=16, lrb 0, kRowF32) -----------------------
+ * A 16-row x 128-K unit is 32 lane segments of 8*B bytes; column e (0..3) of a lane holds the
+ * tile's 16 B-bit codes bottom-up, and a state window that runs past its column continues at
+ * the same column of the run's previous tile (tail-biting over lrun rows). MAD arithmetic matches
+ * libr4d/r4d_iqr_dec.h rows_mad: h = (state*A+B) & 0x3f3f3f3f, value = sum(h bytes) - 126,
+ * stream row q written to output row 15-q. The AVX2 path processes 8 lanes at a time and
+ * transposes the 4 columns into row-major 128-K panels for dot_sel. */
+struct CtTr {
+    uint32_t word = 0, A = 0, Bc = 0, run_tiles = 0, bits = 0, ub = 0;
+    const uint8_t* W = nullptr;
+    const float* rs = nullptr;
+    const float* cf = nullptr;
+    int64_t N = 0, K = 0;
+    int nkb = 0;
+};
+
+inline bool ct_tr_init(CtTr& t, uint64_t wp, uint64_t sp, uint32_t word, int64_t N, int64_t K) {
+    const rad_gpu_iqr::Form f = rad_gpu_iqr::form(word);
+    if (f.kind != rad_gpu_iqr::kTrellisMad || f.L != 16 || f.lrb != 0 ||
+        f.scale != rad_gpu_iqr::kRowF32 || f.bits < 4 || f.bits > 6 || f.lrun < 4 ||
+        N <= 0 || K <= 0 || (N & 15) || (K & 127) ||
+        (N % ((int64_t)1 << f.lrun)) != 0 || (word >> 27) != 0)
+        return false;
+    t.word = word; t.bits = f.bits; t.ub = 256u * f.bits;
+    t.W = (const uint8_t*)(uintptr_t)wp;
+    const int64_t ao = rad_gpu_iqr::aux_off(f, N, K);
+    std::memcpy(&t.A, t.W + ao, 4);
+    std::memcpy(&t.Bc, t.W + ao + 4, 4);
+    t.A &= 0xffffffu;
+    const uint8_t* S = (const uint8_t*)(uintptr_t)sp;
+    t.rs = (const float*)S;
+    t.cf = (const float*)(S + rad_gpu_iqr::cf_off(f, N, K));
+    t.N = N; t.K = K; t.nkb = (int)(K / 128);
+    t.run_tiles = (1u << f.lrun) / 16u;
+    return true;
+}
+
+__attribute__((target("avx2,fma"))) inline void ct_tr_transpose(const int8_t cbuf[16][4][32],
+                                                                int8_t panel[16][128]) {
+    for (int row = 0; row < 16; ++row) {
+        const __m256i a = _mm256_loadu_si256((const __m256i*)cbuf[row][0]);
+        const __m256i b = _mm256_loadu_si256((const __m256i*)cbuf[row][1]);
+        const __m256i c = _mm256_loadu_si256((const __m256i*)cbuf[row][2]);
+        const __m256i d = _mm256_loadu_si256((const __m256i*)cbuf[row][3]);
+        const __m256i ab_lo = _mm256_unpacklo_epi8(a, b), ab_hi = _mm256_unpackhi_epi8(a, b);
+        const __m256i cd_lo = _mm256_unpacklo_epi8(c, d), cd_hi = _mm256_unpackhi_epi8(c, d);
+        const __m256i l0 = _mm256_unpacklo_epi16(ab_lo, cd_lo);
+        const __m256i h0 = _mm256_unpackhi_epi16(ab_lo, cd_lo);
+        const __m256i l1 = _mm256_unpacklo_epi16(ab_hi, cd_hi);
+        const __m256i h1 = _mm256_unpackhi_epi16(ab_hi, cd_hi);
+        _mm256_storeu_si256((__m256i*)(panel[row] + 0), _mm256_permute2x128_si256(l0, h0, 0x20));
+        _mm256_storeu_si256((__m256i*)(panel[row] + 32), _mm256_permute2x128_si256(l1, h1, 0x20));
+        _mm256_storeu_si256((__m256i*)(panel[row] + 64), _mm256_permute2x128_si256(l0, h0, 0x31));
+        _mm256_storeu_si256((__m256i*)(panel[row] + 96), _mm256_permute2x128_si256(l1, h1, 0x31));
+    }
+}
+
+__attribute__((target("avx2,fma"))) inline void ct_tr_transpose8(
+    __m256i r0, __m256i r1, __m256i r2, __m256i r3, __m256i r4, __m256i r5,
+    __m256i r6, __m256i r7, __m256i out[8]) {
+    const __m256i t0 = _mm256_unpacklo_epi32(r0, r1), t1 = _mm256_unpackhi_epi32(r0, r1);
+    const __m256i t2 = _mm256_unpacklo_epi32(r2, r3), t3 = _mm256_unpackhi_epi32(r2, r3);
+    const __m256i t4 = _mm256_unpacklo_epi32(r4, r5), t5 = _mm256_unpackhi_epi32(r4, r5);
+    const __m256i t6 = _mm256_unpacklo_epi32(r6, r7), t7 = _mm256_unpackhi_epi32(r6, r7);
+    const __m256i u0 = _mm256_unpacklo_epi64(t0, t2), u1 = _mm256_unpackhi_epi64(t0, t2);
+    const __m256i u2 = _mm256_unpacklo_epi64(t1, t3), u3 = _mm256_unpackhi_epi64(t1, t3);
+    const __m256i u4 = _mm256_unpacklo_epi64(t4, t6), u5 = _mm256_unpackhi_epi64(t4, t6);
+    const __m256i u6 = _mm256_unpacklo_epi64(t5, t7), u7 = _mm256_unpackhi_epi64(t5, t7);
+    out[0] = _mm256_permute2x128_si256(u0, u4, 0x20);
+    out[1] = _mm256_permute2x128_si256(u1, u5, 0x20);
+    out[2] = _mm256_permute2x128_si256(u2, u6, 0x20);
+    out[3] = _mm256_permute2x128_si256(u3, u7, 0x20);
+    out[4] = _mm256_permute2x128_si256(u0, u4, 0x31);
+    out[5] = _mm256_permute2x128_si256(u1, u5, 0x31);
+    out[6] = _mm256_permute2x128_si256(u2, u6, 0x31);
+    out[7] = _mm256_permute2x128_si256(u3, u7, 0x31);
+}
+
+/* The scalar oracle: r4d_iqr_dec.h's Dec::columns/mids/state exactly, with __umul24's low-24-bit
+ * multiply on A (Bc stays full 32-bit) and the -126 sudot4 bias. */
+inline uint32_t ct_tr_rotr(uint32_t lo, uint32_t hi, uint32_t s) {
+    return s ? ((lo >> s) | (hi << (32u - s))) : lo;
+}
+template <int B>
+void ct_tr_unit_scalar(const uint8_t* unit, const uint8_t* prev, uint32_t A, uint32_t Bc,
+                       int8_t panel[16][128]) {
+    constexpr uint32_t LB = 8u * B, ND = LB / 4u, CB = 16u * B;
+    constexpr uint32_t NW = (15u * B + 16u + 31u) / 32u;
+    const uint32_t A24 = A & 0xffffffu;
+    for (int l = 0; l < 32; ++l) {
+        uint32_t d[ND] CT_UNINIT, p[4] CT_UNINIT;
+        std::memcpy(d, unit + (size_t)l * LB, LB);
+        for (int e = 0; e < 4; ++e)
+            std::memcpy(&p[e], prev + (size_t)l * LB + ((uint32_t)e * CB >> 5) * 4u, 4);
+        uint32_t cw[4][NW] CT_UNINIT, mw[4][NW] CT_UNINIT;
+        for (int e = 0; e < 4; ++e) {
+            for (uint32_t i = 0; i < NW; ++i) {
+                const uint32_t a = (uint32_t)e * CB + 32u * i, oe = (uint32_t)e * CB + CB;
+                const uint32_t q = a >> 5, sh = a & 31u;
+                uint32_t v;
+                if (a + 32u <= oe) {
+                    if (sh == 0u) v = d[q];
+                    else {
+                        const uint32_t hi = q + 1u < ND ? d[q + 1u] : 0u;
+                        v = ct_tr_rotr(d[q], hi, sh);
+                    }
+                } else if (a >= oe) {
+                    const uint32_t sb = (((uint32_t)e * CB) & 31u) + (a - oe);
+                    v = sb < 32u ? (p[e] >> sb) : 0u;
+                } else {
+                    const uint32_t n0 = oe - a;
+                    const uint32_t m = n0 == 32u ? ~0u : ((1u << n0) - 1u);
+                    uint32_t fld = (d[q] >> sh) & m;
+                    if (sh + n0 > 32u) {
+                        const uint32_t hi = q + 1u < ND ? d[q + 1u] : 0u;
+                        fld = ct_tr_rotr(d[q], hi, sh) & m;
+                    }
+                    v = fld | ((p[e] >> (((uint32_t)e * CB) & 31u)) << n0);
+                }
+                cw[e][i] = v;
+            }
+        }
+        for (int e = 0; e < 4; ++e)
+            for (uint32_t i = 0; i < NW; ++i)
+                mw[e][i] = i + 1u < NW ? ct_tr_rotr(cw[e][i], cw[e][i + 1u], 16u) : 0u;
+        for (int e = 0; e < 4; ++e)
+            for (int q = 0; q < 16; ++q) {
+                const uint32_t o = (uint32_t)q * B, i = o >> 5, sh = o & 31u;
+                uint32_t st;
+                if (sh + 16u <= 32u) st = (cw[e][i] >> sh) & 0xffffu;
+                else if ((sh & 7u) == 0u)
+                    st = ct_tr_rotr(cw[e][i], i + 1u < NW ? cw[e][i + 1u] : 0u, sh) & 0xffffu;
+                else st = (mw[e][i] >> (sh - 16u)) & 0xffffu;
+                const uint32_t h = (st * A24 + Bc) & 0x3f3f3f3fu;
+                const int v = (int)(h & 255u) + (int)((h >> 8) & 255u) +
+                              (int)((h >> 16) & 255u) + (int)(h >> 24) - 126;
+                panel[15 - q][4 * l + e] = (int8_t)v;
+            }
+    }
+}
+
+/* AVX-VNNI hot path: loads each 8-lane segment contiguously, transposes its dwords with AVX2
+ * unpack/permute (zero vpgatherdd), hashes 8 states at a time, folds the -126 sudot4 bias into
+ * the VPDPBUSD accumulator (A masked to 24 bits, Bc full 32) and transposes the four columns into
+ * the row-major panel. */
+template <int B>
+__attribute__((target("avx2,fma,avxvnni"))) void ct_tr_unit_vnni(const uint8_t* unit,
+                                                                  const uint8_t* prev,
+                                                                  uint32_t A, uint32_t Bc,
+                                                                  int8_t panel[16][128]) {
+    constexpr uint32_t LB = 8u * B, CB = 16u * B, ND = LB / 4u;
+    alignas(32) int8_t cbuf[16][4][32] CT_UNINIT;
+    const __m256i Avec = _mm256_set1_epi32((int)(A & 0xffffffu));
+    const __m256i Bvec = _mm256_set1_epi32((int)Bc);
+    const __m256i mask3 = _mm256_set1_epi32(0x3f3f3f3f);
+    const __m256i ones8 = _mm256_set1_epi8(1);
+    const __m256i cneg = _mm256_set1_epi32(-126);
+    const __m256i z = _mm256_setzero_si256();
+    for (int g = 0; g < 4; ++g) {
+        __m256i dc[16] CT_UNINIT, dp[16] CT_UNINIT;
+        const uint8_t* ub = unit + (size_t)g * 8 * LB;
+        const uint8_t* pb = prev + (size_t)g * 8 * LB;
+        if constexpr (B == 4) {
+            __m256i r[8] CT_UNINIT;
+            for (int i = 0; i < 8; ++i) r[i] = _mm256_loadu_si256((const __m256i*)(ub + i * 32));
+            ct_tr_transpose8(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], dc);
+            for (int i = 0; i < 8; ++i) r[i] = _mm256_loadu_si256((const __m256i*)(pb + i * 32));
+            ct_tr_transpose8(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], dp);
+        } else {
+            /* Only the current unit is transposed; the previous tile's continuation is one
+             * 4-byte word per lane (column start) and is loaded directly, saving its transpose. */
+            alignas(32) uint32_t tc[8][16] CT_UNINIT;
+            for (int i = 0; i < 8; ++i) std::memcpy(tc[i], ub + i * LB, LB);
+            __m256i r[8] CT_UNINIT;
+            for (int i = 0; i < 8; ++i) r[i] = _mm256_load_si256((const __m256i*)tc[i]);
+            ct_tr_transpose8(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], dc);
+            for (int i = 0; i < 8; ++i) r[i] = _mm256_load_si256((const __m256i*)(tc[i] + 8));
+            ct_tr_transpose8(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], dc + 8);
+        }
+        for (uint32_t t = ND; t < 16u; ++t) dc[t] = z;
+        if constexpr (B == 4) for (uint32_t t = ND; t < 16u; ++t) dp[t] = z;
+        for (int e = 0; e < 4; ++e) {
+            const uint32_t cbyte = (uint32_t)e * (CB / 8u);
+            const uint32_t idx = cbyte >> 2, sh = (cbyte & 3u) * 8u;
+            __m256i d[3] CT_UNINIT, pc;
+            for (int t = 0; t < 3; ++t) {
+                if (sh == 0u) d[t] = idx + (uint32_t)t < ND ? dc[idx + t] : z;
+                else {
+                    const __m256i lo = idx + (uint32_t)t < ND ? dc[idx + t] : z;
+                    const __m256i hi = idx + (uint32_t)t + 1u < ND ? dc[idx + t + 1u] : z;
+                    d[t] = _mm256_or_si256(_mm256_srli_epi32(lo, (int)sh),
+                                           _mm256_slli_epi32(hi, (int)(32u - sh)));
+                }
+            }
+            if constexpr (B == 4) {
+                if (sh == 0u) pc = idx < ND ? dp[idx] : z;
+                else {
+                    const __m256i lo = idx < ND ? dp[idx] : z;
+                    const __m256i hi = idx + 1u < ND ? dp[idx + 1u] : z;
+                    pc = _mm256_or_si256(_mm256_srli_epi32(lo, (int)sh),
+                                         _mm256_slli_epi32(hi, (int)(32u - sh)));
+                }
+            } else {
+                (void)idx; (void)sh;
+                alignas(32) uint32_t pcs[8] CT_UNINIT;
+                for (int i = 0; i < 8; ++i)
+                    std::memcpy(&pcs[i], pb + (size_t)i * LB + cbyte, 4);
+                pc = _mm256_load_si256((const __m256i*)pcs);
+            }
+#pragma GCC unroll 16
+            for (int q = 0; q < 16; ++q) {
+                const uint32_t pos = (uint32_t)q * B, own = CB - pos;
+                __m256i st;
+                if (own >= 16u) {
+                    const uint32_t wi = pos >> 5, ss = pos & 31u;
+                    if (ss == 0u) st = d[wi];
+                    else {
+                        const __m256i hi = wi + 1u < 3u ? d[wi + 1u] : z;
+                        st = _mm256_or_si256(_mm256_srli_epi32(d[wi], (int)ss),
+                                             _mm256_slli_epi32(hi, (int)(32u - ss)));
+                    }
+                    st = _mm256_and_si256(st, _mm256_set1_epi32(0xffff));
+                } else {
+                    const uint32_t wi = pos >> 5, ss = pos & 31u;
+                    st = ss ? _mm256_srli_epi32(d[wi], (int)ss) : d[wi];
+                    st = _mm256_and_si256(st, _mm256_set1_epi32((int)((1u << own) - 1u)));
+                    st = _mm256_or_si256(st, _mm256_slli_epi32(pc, (int)own));
+                    st = _mm256_and_si256(st, _mm256_set1_epi32(0xffff));
+                }
+                const __m256i h = _mm256_and_si256(
+                    _mm256_add_epi32(_mm256_mullo_epi32(st, Avec), Bvec), mask3);
+                const __m256i p32 = _mm256_dpbusd_avx_epi32(cneg, h, ones8);
+                const __m128i lo = _mm256_castsi256_si128(p32);
+                const __m128i hi = _mm256_extracti128_si256(p32, 1);
+                const __m128i q16 = _mm_packs_epi32(lo, hi);
+                _mm_storel_epi64((__m128i*)(cbuf[15 - q][e] + g * 8),
+                                 _mm_packs_epi16(q16, q16));
+            }
+        }
+    }
+    ct_tr_transpose(cbuf, panel);
+}
+
+/* Safe AVX2 fallback for hosts without AVX-VNNI (or RADIANCE_CPU_TAIL_ISA=avx2-plain): the
+ * earlier gather decoder. It is exact too, just slower. */
+template <int B>
+__attribute__((target("avx2,fma"))) void ct_tr_unit_avx2(const uint8_t* unit, const uint8_t* prev,
+                                                          uint32_t A, uint32_t Bc,
+                                                          int8_t panel[16][128]) {
+    constexpr uint32_t LB = 8u * B, CB = 16u * B;
+    alignas(32) int8_t cbuf[16][4][32] CT_UNINIT;
+    const __m256i offv = _mm256_mullo_epi32(_mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
+                                            _mm256_set1_epi32((int)LB));
+    const __m256i Avec = _mm256_set1_epi32((int)(A & 0xffffffu));
+    const __m256i Bvec = _mm256_set1_epi32((int)Bc);
+    const __m256i mask3 = _mm256_set1_epi32(0x3f3f3f3f);
+    const __m256i ones8 = _mm256_set1_epi8(1), ones16 = _mm256_set1_epi16(1);
+    const __m256i c126 = _mm256_set1_epi32(126);
+    for (int g = 0; g < 4; ++g) {
+        const uint8_t* ub = unit + (size_t)g * 8 * LB;
+        const uint8_t* pb = prev + (size_t)g * 8 * LB;
+        for (int e = 0; e < 4; ++e) {
+            const uint32_t cbyte = (uint32_t)e * (CB / 8u);
+            __m256i d[3] CT_UNINIT;
+            for (int t = 0; t < 3; ++t)
+                d[t] = _mm256_i32gather_epi32((const int*)(ub + cbyte + 4 * t), offv, 1);
+            const uint32_t e0 = (uint32_t)e * CB, pdw = e0 >> 5, pbit = e0 & 31u;
+            __m256i pc = _mm256_i32gather_epi32((const int*)(pb + pdw * 4), offv, 1);
+            pc = _mm256_srlv_epi32(pc, _mm256_set1_epi32((int)pbit));
+            for (int q = 0; q < 16; ++q) {
+                const uint32_t pos = (uint32_t)q * B, own = CB - pos;
+                __m256i st;
+                if (own >= 16u) {
+                    const uint32_t wi = pos >> 5, sh = pos & 31u;
+                    if (sh == 0u) st = d[wi];
+                    else {
+                        const __m256i hi = wi + 1u < 3u ? d[wi + 1u] : _mm256_setzero_si256();
+                        st = _mm256_or_si256(_mm256_srli_epi32(d[wi], (int)sh),
+                                             _mm256_slli_epi32(hi, (int)(32u - sh)));
+                    }
+                    st = _mm256_and_si256(st, _mm256_set1_epi32(0xffff));
+                } else {
+                    const uint32_t wi = pos >> 5, sh = pos & 31u;
+                    st = sh ? _mm256_srli_epi32(d[wi], (int)sh) : d[wi];
+                    st = _mm256_and_si256(st, _mm256_set1_epi32((int)((1u << own) - 1u)));
+                    st = _mm256_or_si256(st, _mm256_slli_epi32(pc, (int)own));
+                    st = _mm256_and_si256(st, _mm256_set1_epi32(0xffff));
+                }
+                const __m256i h = _mm256_and_si256(
+                    _mm256_add_epi32(_mm256_mullo_epi32(st, Avec), Bvec), mask3);
+                const __m256i p16 = _mm256_maddubs_epi16(h, ones8);
+                const __m256i p32 = _mm256_sub_epi32(_mm256_madd_epi16(p16, ones16), c126);
+                const __m128i lo = _mm256_castsi256_si128(p32);
+                const __m128i hi = _mm256_extracti128_si256(p32, 1);
+                const __m128i q16 = _mm_packs_epi32(lo, hi);
+                _mm_storel_epi64((__m128i*)(cbuf[15 - q][e] + g * 8),
+                                 _mm_packs_epi16(q16, q16));
+            }
+        }
+    }
+    ct_tr_transpose(cbuf, panel);
+}
+
+inline bool ct_tr_vnni_ok() {
+    static const bool v = [] {
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
+               __get_cpuid_count(7, 1, &a, &b, &c, &d) && ((a >> 4) & 1u);
+    }();
+    return v;
+}
+inline bool ct_tr_avx2_ok() {
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+}
+
+__attribute__((target("avx2,fma,avxvnni"))) void ct_tr_unit_vnni_dispatch(
+    int bits, const uint8_t* unit, const uint8_t* prev, uint32_t A, uint32_t Bc,
+    int8_t panel[16][128]) {
+    if (bits == 4) ct_tr_unit_vnni<4>(unit, prev, A, Bc, panel);
+    else if (bits == 5) ct_tr_unit_vnni<5>(unit, prev, A, Bc, panel);
+    else ct_tr_unit_vnni<6>(unit, prev, A, Bc, panel);
+}
+__attribute__((target("avx2,fma"))) void ct_tr_unit_avx2_dispatch(
+    int bits, const uint8_t* unit, const uint8_t* prev, uint32_t A, uint32_t Bc,
+    int8_t panel[16][128]) {
+    if (bits == 4) ct_tr_unit_avx2<4>(unit, prev, A, Bc, panel);
+    else if (bits == 5) ct_tr_unit_avx2<5>(unit, prev, A, Bc, panel);
+    else ct_tr_unit_avx2<6>(unit, prev, A, Bc, panel);
+}
+void ct_tr_unit_scalar_dispatch(int bits, const uint8_t* unit, const uint8_t* prev,
+                                uint32_t A, uint32_t Bc, int8_t panel[16][128]) {
+    if (bits == 4) ct_tr_unit_scalar<4>(unit, prev, A, Bc, panel);
+    else if (bits == 5) ct_tr_unit_scalar<5>(unit, prev, A, Bc, panel);
+    else ct_tr_unit_scalar<6>(unit, prev, A, Bc, panel);
+}
+
+void ct_tr_decode_unit(const CtTr& t, int rt, int kb, int8_t panel[16][128], int isa) {
+    const int rp = (rt % (int)t.run_tiles) == 0 ? rt + (int)t.run_tiles - 1 : rt - 1;
+    const uint8_t* unit = t.W + ((size_t)rt * (size_t)t.nkb + (size_t)kb) * t.ub;
+    const uint8_t* prev = t.W + ((size_t)rp * (size_t)t.nkb + (size_t)kb) * t.ub;
+    if (isa == 0) ct_tr_unit_scalar_dispatch((int)t.bits, unit, prev, t.A, t.Bc, panel);
+    else if (isa != 3 && ct_tr_vnni_ok()) ct_tr_unit_vnni_dispatch((int)t.bits, unit, prev, t.A, t.Bc, panel);
+    else if (ct_tr_avx2_ok()) ct_tr_unit_avx2_dispatch((int)t.bits, unit, prev, t.A, t.Bc, panel);
+    else ct_tr_unit_scalar_dispatch((int)t.bits, unit, prev, t.A, t.Bc, panel);
+}
+
+/* GPU-parity dot products for TrellisMad.  The card's moe_iqr dot_run and WMMA tile paths do
+ * not sum unbiased int32 dots: they start each 128-K dot at kRbBias (0x4B400000 = 12582912.0f),
+ * bitcast it to f32, fma its block factor into a large biased accumulator, flush the bias every
+ * kRbFlush=8 blocks, and dot_run then reduces 32 lanes (4 contiguous columns a lane) through
+ * red16's xor-1/2/4/8/16 butterfly.  That biased fma loses low bits of every block's product
+ * (up to ~1e-2 relative on Hy4.1-flash's trellis scales), so an exact unbiased CPU dot can differ
+ * by about one bf16 ULP almost everywhere.  These helpers reproduce the card's arithmetic:
+ * nr <= 2 is dot_run (32 lanes), nr > 2 is the WMMA tile path (one int32 dot a block, kRbBias,
+ * fma, flush); both then multiply row_scale and round bf16 at the caller, as the card does. */
+__attribute__((target("avx2,fma"))) inline __m256 ct_tr_red8_ps(__m256 v) {
+    const __m256 t1 = _mm256_add_ps(v, _mm256_permute_ps(v, 0xB1));
+    const __m256 t2 = _mm256_add_ps(t1, _mm256_permute_ps(t1, 0x4E));
+    return _mm256_add_ps(t2, _mm256_permute2f128_ps(t2, t2, 0x01));
+}
+__attribute__((target("avx2,fma,avxvnni"))) void ct_tr_gpu_dot_vnni(
+    const CtTr& t, const int8_t* panels, const int8_t* const* aq, const float* const* asc,
+    int ash, int nr, float out[kCtMaxRows][16]) {
+    const __m256i kRb = _mm256_set1_epi32((int)0x4B400000);
+    const __m256i c80 = _mm256_set1_epi8((char)0x80);
+    const __m256i ones8 = _mm256_set1_epi8(1), ones16 = _mm256_set1_epi16(1);
+    const __m256i z = _mm256_setzero_si256();
+    const float kRbF = 12582912.0f;
+    const int nkb = t.nkb;
+    auto red8 = ct_tr_red8_ps;
+    for (int r = 0; r < nr; ++r) {
+        const int8_t* const a = aq[r];
+        if (nr <= 2) {
+            alignas(32) __m256i binit[32][4] CT_UNINIT;
+            for (int kb = 0; kb < nkb; ++kb)
+                for (int c = 0; c < 4; ++c) {
+                    const __m256i av = _mm256_loadu_si256((const __m256i*)(a + kb * 128 + 32 * c));
+                    binit[kb][c] = _mm256_sub_epi32(kRb, _mm256_dpbusd_avx_epi32(z, c80, av));
+                }
+            for (int q = 0; q < 16; ++q) {
+                __m256 acc[4] CT_UNINIT;
+                for (int c = 0; c < 4; ++c) acc[c] = _mm256_setzero_ps();
+                float fsum = 0.f;
+                int nflush = 0;
+                for (int kb = 0; kb < nkb; ++kb) {
+                    const float s = t.cf[kb] * asc[r][kb >> ash];
+                    fsum += s;
+                    const __m256 sv = _mm256_set1_ps(s);
+                    const int8_t* const wq = panels + (size_t)kb * 2048 + (size_t)q * 128;
+                    for (int c = 0; c < 4; ++c) {
+                        const __m256i wu = _mm256_xor_si256(
+                            _mm256_loadu_si256((const __m256i*)(wq + 32 * c)), c80);
+                        const __m256i av = _mm256_loadu_si256((const __m256i*)(a + kb * 128 + 32 * c));
+                        const __m256i d4 = _mm256_dpbusd_avx_epi32(binit[kb][c], wu, av);
+                        acc[c] = _mm256_fmadd_ps(_mm256_castsi256_ps(d4), sv, acc[c]);
+                    }
+                    if (++nflush == 8) {
+                        const __m256 nb = _mm256_set1_ps(-kRbF), fs = _mm256_set1_ps(fsum);
+                        for (int c = 0; c < 4; ++c) acc[c] = _mm256_fmadd_ps(nb, fs, acc[c]);
+                        fsum = 0.f;
+                        nflush = 0;
+                    }
+                }
+                const __m256 nb = _mm256_set1_ps(-kRbF), fs = _mm256_set1_ps(fsum);
+                for (int c = 0; c < 4; ++c) acc[c] = _mm256_fmadd_ps(nb, fs, acc[c]);
+                const float g0 = _mm_cvtss_f32(_mm256_castps256_ps128(red8(acc[0])));
+                const float g1 = _mm_cvtss_f32(_mm256_castps256_ps128(red8(acc[1])));
+                const float g2 = _mm_cvtss_f32(_mm256_castps256_ps128(red8(acc[2])));
+                const float g3 = _mm_cvtss_f32(_mm256_castps256_ps128(red8(acc[3])));
+                out[r][q] = (g0 + g1) + (g2 + g3);
+            }
+        } else {
+            int32_t bsum[32] CT_UNINIT;
+            for (int kb = 0; kb < nkb; ++kb) {
+                __m256i sv = z;
+                for (int c = 0; c < 4; ++c) {
+                    const __m256i av = _mm256_loadu_si256((const __m256i*)(a + kb * 128 + 32 * c));
+                    const __m256i p16 = _mm256_maddubs_epi16(ones8, av);
+                    sv = _mm256_add_epi32(sv, _mm256_madd_epi16(p16, ones16));
+                }
+                alignas(32) int32_t tmp[8];
+                _mm256_store_si256((__m256i*)tmp, sv);
+                int32_t sum = 0;
+                for (int i = 0; i < 8; ++i) sum += tmp[i];
+                bsum[kb] = 128 * sum;
+            }
+            for (int q = 0; q < 16; ++q) {
+                float acc = 0.f, corr = 0.f;
+                int nflush = 0;
+                for (int kb = 0; kb < nkb; ++kb) {
+                    __m256i a4 = z;
+                    const int8_t* const wq = panels + (size_t)kb * 2048 + (size_t)q * 128;
+                    for (int c = 0; c < 4; ++c) {
+                        const __m256i wu = _mm256_xor_si256(
+                            _mm256_loadu_si256((const __m256i*)(wq + 32 * c)), c80);
+                        const __m256i av = _mm256_loadu_si256((const __m256i*)(a + kb * 128 + 32 * c));
+                        a4 = _mm256_dpbusd_avx_epi32(a4, wu, av);
+                    }
+                    alignas(32) int32_t tmp[8];
+                    _mm256_store_si256((__m256i*)tmp, a4);
+                    int32_t val = 0;
+                    for (int i = 0; i < 8; ++i) val += tmp[i];
+                    val -= bsum[kb];
+                    const int32_t raw_bits = (int32_t)((uint32_t)0x4B400000u + (uint32_t)val);
+                    float raw;
+                    std::memcpy(&raw, &raw_bits, 4);
+                    const float sb = t.cf[kb] * asc[r][kb >> ash];
+                    corr += sb;
+                    acc = std::fmaf(raw, sb, acc);
+                    if (++nflush == 8) {
+                        acc = std::fmaf(-kRbF, corr, acc);
+                        corr = 0.f;
+                        nflush = 0;
+                    }
+                }
+                out[r][q] = std::fmaf(-kRbF, corr, acc);
+            }
+        }
+    }
+}
+
+void ct_tr_gpu_dot_scalar(const CtTr& t, const int8_t* panels, const int8_t* const* aq,
+                          const float* const* asc, int ash, int nr, float out[kCtMaxRows][16]) {
+    const float kRbF = 12582912.0f;
+    const int nkb = t.nkb;
+    for (int r = 0; r < nr; ++r) {
+        const int8_t* const a = aq[r];
+        if (nr <= 2) {
+            for (int q = 0; q < 16; ++q) {
+                float lanes[32], fsum = 0.f;
+                for (int l = 0; l < 32; ++l) lanes[l] = 0.f;
+                int nflush = 0;
+                for (int kb = 0; kb < nkb; ++kb) {
+                    const float s = t.cf[kb] * asc[r][kb >> ash];
+                    fsum += s;
+                    const int8_t* const wq = panels + (size_t)kb * 2048 + (size_t)q * 128;
+                    for (int l = 0; l < 32; ++l) {
+                        int32_t dot = 0;
+                        for (int e = 0; e < 4; ++e)
+                            dot += (int32_t)wq[4 * l + e] * (int32_t)a[kb * 128 + 4 * l + e];
+                        const int32_t raw_bits = (int32_t)((uint32_t)0x4B400000u + (uint32_t)dot);
+                        float raw;
+                        std::memcpy(&raw, &raw_bits, 4);
+                        lanes[l] = std::fmaf(raw, s, lanes[l]);
+                    }
+                    if (++nflush == 8) {
+                        for (int l = 0; l < 32; ++l) lanes[l] = std::fmaf(-kRbF, fsum, lanes[l]);
+                        fsum = 0.f;
+                        nflush = 0;
+                    }
+                }
+                for (int l = 0; l < 32; ++l) lanes[l] = std::fmaf(-kRbF, fsum, lanes[l]);
+                for (int stride = 1; stride <= 8; stride <<= 1) {
+                    float b[32];
+                    for (int l = 0; l < 32; ++l) b[l] = lanes[l] + lanes[l ^ stride];
+                    for (int l = 0; l < 32; ++l) lanes[l] = b[l];
+                }
+                out[r][q] = lanes[0] + lanes[16];
+            }
+        } else {
+            for (int q = 0; q < 16; ++q) {
+                float acc = 0.f, corr = 0.f;
+                int nflush = 0;
+                for (int kb = 0; kb < nkb; ++kb) {
+                    int32_t dot = 0;
+                    const int8_t* const wq = panels + (size_t)kb * 2048 + (size_t)q * 128;
+                    for (int i = 0; i < 128; ++i)
+                        dot += (int32_t)wq[i] * (int32_t)a[kb * 128 + i];
+                    const int32_t raw_bits = (int32_t)((uint32_t)0x4B400000u + (uint32_t)dot);
+                    float raw;
+                    std::memcpy(&raw, &raw_bits, 4);
+                    const float sb = t.cf[kb] * asc[r][kb >> ash];
+                    corr += sb;
+                    acc = std::fmaf(raw, sb, acc);
+                    if (++nflush == 8) {
+                        acc = std::fmaf(-kRbF, corr, acc);
+                        corr = 0.f;
+                        nflush = 0;
+                    }
+                }
+                out[r][q] = std::fmaf(-kRbF, corr, acc);
+            }
+        }
+    }
+}
+
+void ct_tr_gpu_dot(const CtTr& t, const int8_t* panels, const int8_t* const* aq,
+                   const float* const* asc, int ash, int nr, int isa, float out[kCtMaxRows][16]) {
+    if (isa != 3 && ct_tr_vnni_ok())
+        ct_tr_gpu_dot_vnni(t, panels, aq, asc, ash, nr, out);
+    else
+        ct_tr_gpu_dot_scalar(t, panels, aq, asc, ash, nr, out);
+}
+
+/* gate_up over weight rows [n0,n1) (complete 16-row IQR tiles) for one job. The panel of each
+ * 128-K block is decoded once a tile, then ct_tr_gpu_dot reproduces the card's biased dot_run /
+ * WMMA accumulators, and row_scale is applied once and rounded to bf16 as the card's epilogue. */
+void ct_trellis_gate_up(CtState& x, int j, int64_t n0, int64_t n1, int isa,
+                        const int8_t* const* aq, const int32_t* const* abias,
+                        const float* const* asc, int ash, int nr) {
+    (void)abias;
+    const CtJob& jb = x.jobs[j];
+    const int64_t fc = x.wq[jb.cls & 1];
+    CtTr t;
+    if (!ct_tr_init(t, jb.gu, jb.gus, jb.form_gu, 2 * fc, x.n_embd)) return;
+    std::vector<int8_t> panels((size_t)t.nkb * 16 * 128);
+    float out[kCtMaxRows][16] CT_UNINIT;
+    const int64_t rt0 = n0 / 16, rt1 = (n1 + 15) / 16;
+    for (int64_t rt = rt0; rt < rt1; ++rt) {
+        for (int kb = 0; kb < t.nkb; ++kb)
+            ct_tr_decode_unit(t, (int)rt, kb,
+                              reinterpret_cast<int8_t (*)[128]>(panels.data() + (size_t)kb * 2048),
+                              isa);
+        ct_tr_gpu_dot(t, panels.data(), aq, asc, ash, nr, isa, out);
+        for (int q = 0; q < 16; ++q) {
+            const int64_t row = rt * 16 + q;
+            if (row < n0 || row >= n1) continue;
+            const float rsc = t.rs[row];
+            const int64_t col = (row / fc) * x.wmax + (row % fc);
+            for (int r = 0; r < nr; ++r)
+                x.gbuf[(size_t)(x.job_ti[j] + r) * (2 * kCtMaxFf) + col] = bfr(out[r][q] * rsc);
+        }
+    }
+}
+
+/* down over output rows [n0,n1) (complete 16-row IQR tiles) for one job. */
+void ct_trellis_down(CtState& x, int j, int64_t n0, int64_t n1, int isa, int nr) {
+    const CtJob& jb = x.jobs[j];
+    const int64_t fc = x.wq[jb.cls & 1];
+    CtTr t;
+    if (!ct_tr_init(t, jb.dn, jb.dns, jb.form_dn, x.n_embd, fc)) return;
+    const int8_t* aq[kCtMaxRows] CT_UNINIT;
+    const float* asc[kCtMaxRows] CT_UNINIT;
+    for (int r = 0; r < nr; ++r) {
+        const int ti = x.job_ti[j] + r;
+        aq[r] = x.q_q.data() + (size_t)ti * kCtMaxFf;
+        asc[r] = x.q_sc.data() + (size_t)ti * (kCtMaxFf / 128);
+    }
+    std::vector<int8_t> panels((size_t)t.nkb * 16 * 128);
+    float out[kCtMaxRows][16] CT_UNINIT;
+    const int64_t rt0 = n0 / 16, rt1 = (n1 + 15) / 16;
+    for (int64_t rt = rt0; rt < rt1; ++rt) {
+        for (int kb = 0; kb < t.nkb; ++kb)
+            ct_tr_decode_unit(t, (int)rt, kb,
+                              reinterpret_cast<int8_t (*)[128]>(panels.data() + (size_t)kb * 2048),
+                              isa);
+        ct_tr_gpu_dot(t, panels.data(), aq, asc, 0, nr, isa, out);
+        for (int q = 0; q < 16; ++q) {
+            const int64_t row = rt * 16 + q;
+            if (row < n0 || row >= n1) continue;
+            const float rsc = t.rs[row];
+            for (int r = 0; r < nr; ++r)
+                x.plane[(size_t)x.ti_row[x.job_ti[j] + r] * x.n_embd + row] =
+                    rad_f32_to_bf16(out[r][q] * rsc);
+        }
+    }
 }
 
 struct CtGroupRegistry {
@@ -328,6 +934,67 @@ CtGroupRegistry& ct_groups() {
 }
 
 }  // namespace
+
+int ct_trellis_test(int bits, const uint8_t* unit, const uint8_t* prev, uint32_t A, uint32_t Bc,
+                    int mode, int8_t* panel) {
+    if (!unit || !prev || !panel || bits < 4 || bits > 6 || mode < 0 || mode > 2) return -1;
+    if (mode == 2) {
+        if (!ct_tr_vnni_ok()) return -1;
+        ct_tr_unit_vnni_dispatch(bits, unit, prev, A, Bc, reinterpret_cast<int8_t (*)[128]>(panel));
+        return 0;
+    }
+    if (mode == 1) {
+        if (!ct_tr_avx2_ok()) return -1;
+        ct_tr_unit_avx2_dispatch(bits, unit, prev, A, Bc, reinterpret_cast<int8_t (*)[128]>(panel));
+        return 0;
+    }
+    ct_tr_unit_scalar_dispatch(bits, unit, prev, A, Bc, reinterpret_cast<int8_t (*)[128]>(panel));
+    return 0;
+}
+
+int ct_trellis_decode_test(int bits, const uint8_t* W, int nkb, int run_tiles, int rt, int kb,
+                           uint32_t A, uint32_t Bc, int mode, int8_t* panel) {
+    if (!W || !panel || bits < 4 || bits > 6 || nkb <= 0 || run_tiles <= 0 || rt < 0 || kb < 0 ||
+        kb >= nkb || mode < 0 || mode > 2)
+        return -1;
+    CtTr t;
+    t.bits = (uint32_t)bits; t.ub = 256u * t.bits; t.W = W; t.nkb = nkb;
+    t.run_tiles = (uint32_t)run_tiles; t.A = A & 0xffffffu; t.Bc = Bc;
+    const int isa = mode == 2 ? 1 : mode == 1 ? 3 : 0;
+    if (mode == 2) {
+        if (!ct_tr_vnni_ok()) return -1;
+        ct_tr_decode_unit(t, rt, kb, reinterpret_cast<int8_t (*)[128]>(panel), isa);
+        return 0;
+    }
+    if (mode == 1) {
+        if (!ct_tr_avx2_ok()) return -1;
+        ct_tr_decode_unit(t, rt, kb, reinterpret_cast<int8_t (*)[128]>(panel), isa);
+        return 0;
+    }
+    ct_tr_decode_unit(t, rt, kb, reinterpret_cast<int8_t (*)[128]>(panel), isa);
+    return 0;
+}
+
+int ct_trellis_dot_test(int nkb, int nr, const int8_t* panels, const int8_t* const* aq,
+                        const float* cf, const float* const* asc, int mode, float* out) {
+    if (!panels || !aq || !cf || !asc || !out || nkb <= 0 || nkb > 32 || nr <= 0 ||
+        nr > kCtMaxRows || mode < 0 || mode > 2)
+        return -1;
+    CtTr t;
+    t.nkb = nkb; t.cf = cf;
+    float got[kCtMaxRows][16];
+    if (mode == 2) {
+        if (!ct_tr_vnni_ok()) return -1;
+        ct_tr_gpu_dot_vnni(t, panels, aq, asc, 0, nr, got);
+    } else if (mode == 1) {
+        ct_tr_gpu_dot_scalar(t, panels, aq, asc, 0, nr, got);
+    } else {
+        ct_tr_gpu_dot_scalar(t, panels, aq, asc, 0, nr, got);
+    }
+    for (int r = 0; r < nr; ++r)
+        for (int q = 0; q < 16; ++q) out[r * 16 + q] = got[r][q];
+    return 0;
+}
 
 namespace {
 /* Which of the int8 form's levels the host has: [2] AVX-512 VNNI, [1] AVX-VNNI, [3] plain AVX2. */
@@ -403,7 +1070,9 @@ void ct_dot_test(int isa, const int8_t* w, const uint16_t* ws, int nb, const int
         ab[(size_t)r] = bias.data() + (size_t)r * nb * 16;
         prep_sel(isa, a[r], nb * 128, q.data() + (size_t)r * nb * 128, bias.data() + (size_t)r * nb * 16);
     }
-    dot_sel(isa, w, ws, nb, aq.data(), ab.data(), asc, 0, nr, out);
+    std::vector<float> wf((size_t)nb);
+    for (int b = 0; b < nb; ++b) wf[(size_t)b] = rad_bf16_to_f32(ws[b]);
+    dot_sel(isa, w, wf.data(), nb, aq.data(), ab.data(), asc, 0, nr, out);
 }
 
 std::vector<int> ct_parse_cpulist(const std::string& s) {
@@ -430,6 +1099,25 @@ int ct_worker_cpu_list(const std::vector<int>& cpus, int rank, int nthr, int id)
     if (rank < 0 || nthr <= 0 || id < 0 || id >= nthr) return -1;
     const int64_t k = (int64_t)rank * nthr + id;
     return k < (int64_t)cpus.size() ? cpus[(size_t)k] : -1;
+}
+
+int ct_hybrid_worker_cpu(const std::vector<int>& pc, const std::vector<int>& ec, int rank,
+                         int nranks, int nthr, int id) {
+    if (rank < 0 || nranks <= 0 || rank >= nranks || nthr <= 0 || id < 0 || id >= nthr) return -1;
+    const int P = (int)pc.size(), E = (int)ec.size();
+    if (P + E == 0) return -1;
+    int reserve = 0;
+    if (P > 0 && E > 0) {
+        const int excess = P + E - nranks * nthr;
+        if (excess > 0) reserve = std::min(2, std::min(P, excess));
+    }
+    const int avp = P - reserve;
+    const int plo = reserve + rank * avp / nranks, phi = reserve + (rank + 1) * avp / nranks;
+    const int elo = rank * E / nranks, ehi = (rank + 1) * E / nranks;
+    const int pq = phi - plo, eq = ehi - elo;
+    if (id < pq) return pc[(size_t)(plo + id)];
+    if (id - pq < eq) return ec[(size_t)(elo + id - pq)];
+    return -1;
 }
 
 int ct_pci_numa_node(const std::string& bus) {
@@ -482,21 +1170,34 @@ std::vector<int> ct_place_cpus(const CtTopo& t, int slot, int nthr, std::string*
 }
 
 namespace {
-/* A hybrid Intel host lists its core types under /sys/devices/cpu_core (P) and cpu_atom (E). The
- * tail's workers go on one type (RADIANCE_CPU_TAIL_CORES=e, the default, or p), the engine's own
- * host threads keep the other; empty on a host with one core type. */
-std::vector<int> ct_hybrid_cpus() {
-    auto rd = [](const char* p) {
-        std::ifstream f(p);
+/* A hybrid Intel host lists its core types under /sys/devices/cpu_core (P) and cpu_atom (E).
+ * P cores are deduplicated to one logical CPU per physical core so ranks do not share SMT
+ * siblings. Empty when the host is not hybrid. */
+struct CtHybridTopo {
+    std::vector<int> p, e;
+};
+CtHybridTopo ct_hybrid_topo() {
+    auto rd = [](const char* path) {
+        std::ifstream f(path);
         std::string s;
         std::getline(f, s);
         return ct_parse_cpulist(s);
     };
+    CtHybridTopo t;
     const std::vector<int> pc = rd("/sys/devices/cpu_core/cpus");
-    const std::vector<int> ec = rd("/sys/devices/cpu_atom/cpus");
-    if (pc.empty() || ec.empty()) return {};
-    const char* want = std::getenv("RADIANCE_CPU_TAIL_CORES");
-    return want && (want[0] == 'p' || want[0] == 'P') ? pc : ec;
+    t.e = rd("/sys/devices/cpu_atom/cpus");
+    if (pc.empty() || t.e.empty()) return {};
+    for (int c : pc) {
+        std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(c) +
+                        "/topology/thread_siblings_list");
+        std::string s;
+        std::getline(f, s);
+        const std::vector<int> sib = ct_parse_cpulist(s);
+        const int rep = sib.empty() ? c : *std::min_element(sib.begin(), sib.end());
+        if (c == rep && std::find(t.p.begin(), t.p.end(), c) == t.p.end()) t.p.push_back(c);
+    }
+    if (t.p.empty()) t.p = pc;
+    return t;
 }
 }  // namespace
 
@@ -556,13 +1257,23 @@ void ct_worker(CtState& x, int id) {
         const int base = env_int("RADIANCE_CPU_TAIL_CPU0", -1);
         const long ncpu_l = sysconf(_SC_NPROCESSORS_ONLN);
         const int ncpus = ncpu_l > 0 ? (int)std::min<long>(ncpu_l, INT_MAX) : 0;
-        static const std::vector<int> hybrid = ct_hybrid_cpus();
+        static const CtHybridTopo hybrid = ct_hybrid_topo();
+        const bool is_hybrid = !hybrid.p.empty() && !hybrid.e.empty();
         int cpu;
         if (base >= 0)
             cpu = ct_worker_cpu(x.rank, x.nthr, id, base, ncpus);
-        else if (!hybrid.empty())
-            cpu = ct_worker_cpu_list(hybrid, x.rank, x.nthr, id);
-        else
+        else if (is_hybrid) {
+            const char* want = std::getenv("RADIANCE_CPU_TAIL_CORES");
+            const bool want_p = want && (want[0] == 'p' || want[0] == 'P');
+            const bool want_e = want && (want[0] == 'e' || want[0] == 'E');
+            /* Default: both types split evenly across ranks (e.g. 3 P + 4 E each at TP2/7);
+             * CORES=p or e restricts to that type, still split evenly across ranks. */
+            const bool use_p = want_p || !want_e;
+            const bool use_e = want_e || !want_p;
+            static const std::vector<int> none;
+            cpu = ct_hybrid_worker_cpu(use_p ? hybrid.p : none, use_e ? hybrid.e : none,
+                                       x.rank, std::max(1, x.world), x.nthr, id);
+        } else
             cpu = (size_t)id < x.cpus.size() ? x.cpus[(size_t)id] : -1;
         if (cpu >= 0) {
             cpu_set_t s;
@@ -630,6 +1341,7 @@ void ct_worker(CtState& x, int id) {
             x.a_group = b->a_group == 256 ? 256 : 128;
             const CtLayer& L = x.layers[(size_t)std::clamp(x.layer, 0, kCtMaxLayers - 1)];
             x.wq[0] = L.wq[0]; x.wq[1] = L.wq[1]; x.wmax = L.wmax;
+            x.swiglu_limit = b->swiglu_limit;
             int ti = 0, ia = 0, ic = 0;
             for (int j = 0; j < x.n_jobs; ++j) {
                 x.jobs[j] = b->jobs[j];
@@ -716,15 +1428,21 @@ void ct_worker(CtState& x, int id) {
                 abias[r] = x.a_bias.data() + (size_t)t * (kCtMaxEmbd / 8);
                 asc[r] = x.a_sc.data() + (size_t)t * (kCtMaxEmbd / 128);
             }
-            const int8_t* W = (const int8_t*)(uintptr_t)jb.gu;
-            const uint16_t* S = (const uint16_t*)(uintptr_t)jb.gus;
-            const int nb = n_embd / 128;
-            float out[kCtMaxSlots];
-            for (int64_t n = n0; n < n1; ++n) {
-                dot_sel(isa, W + n * n_embd, S + n * nb, nb, aq, abias, asc, ash, nr, out);
-                const int64_t col = (n / fc) * wmax + (n % fc);
-                for (int r = 0; r < nr; ++r)
-                    x.gbuf[(size_t)(x.job_ti[j] + r) * (2 * kCtMaxFf) + col] = bfr(out[r]);
+            if (jb.form_gu != 0) {
+                ct_trellis_gate_up(x, j, n0, n1, isa, aq, abias, asc, ash, nr);
+            } else {
+                const int8_t* W = (const int8_t*)(uintptr_t)jb.gu;
+                const uint16_t* S = (const uint16_t*)(uintptr_t)jb.gus;
+                const int nb = n_embd / 128;
+                float out[kCtMaxSlots] CT_UNINIT, wf[kCtMaxEmbd / 128] CT_UNINIT;
+                for (int64_t n = n0; n < n1; ++n) {
+                    for (int b = 0; b < nb; ++b)
+                        wf[b] = rad_bf16_to_f32(S[n * nb + b]);
+                    dot_sel(isa, W + n * n_embd, wf, nb, aq, abias, asc, ash, nr, out);
+                    const int64_t col = (n / fc) * wmax + (n % fc);
+                    for (int r = 0; r < nr; ++r)
+                        x.gbuf[(size_t)(x.job_ti[j] + r) * (2 * kCtMaxFf) + col] = bfr(out[r]);
+                }
             }
         }
         barrier();
@@ -735,12 +1453,19 @@ void ct_worker(CtState& x, int id) {
             if (ti >= x.n_items[1]) break;
             const int64_t fc = x.wq[x.jobs[x.ti_job[ti]].cls & 1];
             const float* g = x.gbuf.data() + (size_t)ti * (2 * kCtMaxFf);
-            float v[kCtMaxFf];
+            float v[kCtMaxFf] CT_UNINIT;
+            const float lim = x.swiglu_limit;
             for (int64_t i = 0; i < fc; ++i) {
                 const float gt = g[i], up = g[wmax + i];
-                v[i] = bfr(gt / (1.0f + std::exp(-gt)) * up);
+                if (lim > 0.f) {
+                    const float gcl = std::min(gt, lim);
+                    const float ucl = std::min(std::max(up, -lim), lim);
+                    v[i] = bfr(gcl / (1.0f + std::exp(-gcl)) * ucl);
+                } else {
+                    v[i] = bfr(gt / (1.0f + std::exp(-gt)) * up);
+                }
             }
-            int8_t q[kCtMaxFf];
+            int8_t q[kCtMaxFf] CT_UNINIT;
             for (int64_t b0 = 0; b0 < fc; b0 += 128) {
                 fwht128(v + b0);
                 float amax = 0.f;
@@ -780,13 +1505,20 @@ void ct_worker(CtState& x, int id) {
                 abias[r] = x.q_bias.data() + (size_t)ti * (kCtMaxFf / 8);
                 asc[r] = x.q_sc.data() + (size_t)ti * (kCtMaxFf / 128);
             }
-            const int8_t* W = (const int8_t*)(uintptr_t)jb.dn;
-            const uint16_t* S = (const uint16_t*)(uintptr_t)jb.dns;
-            float out[kCtMaxSlots];
-            for (int64_t n = n0; n < n1; ++n) {
-                dot_sel(isa, W + n * fc, S + n * nb, nb, aq, abias, asc, 0, nr, out);
-                for (int r = 0; r < nr; ++r)
-                    x.plane[(size_t)x.ti_row[x.job_ti[j] + r] * n_embd + n] = rad_f32_to_bf16(out[r]);
+            if (jb.form_dn != 0) {
+                ct_trellis_down(x, j, n0, n1, isa, nr);
+            } else {
+                const int8_t* W = (const int8_t*)(uintptr_t)jb.dn;
+                const uint16_t* S = (const uint16_t*)(uintptr_t)jb.dns;
+                float out[kCtMaxSlots] CT_UNINIT, wf[kCtMaxFf / 128] CT_UNINIT;
+                for (int64_t n = n0; n < n1; ++n) {
+                    for (int b = 0; b < nb; ++b)
+                        wf[b] = rad_bf16_to_f32(S[n * nb + b]);
+                    dot_sel(isa, W + n * fc, wf, nb, aq, abias, asc, 0, nr, out);
+                    for (int r = 0; r < nr; ++r)
+                        x.plane[(size_t)x.ti_row[x.job_ti[j] + r] * n_embd + n] =
+                            rad_f32_to_bf16(out[r]);
+                }
             }
         }
         barrier();
@@ -800,7 +1532,14 @@ void ct_worker(CtState& x, int id) {
             x.n_rows_tot += (uint64_t)x.n_tail;
             for (int j = 0; j < x.n_jobs; ++j) {
                 const int64_t fc = x.wq[x.jobs[j].cls & 1];
-                x.bytes_tot += (uint64_t)(2 * fc * n_embd + (int64_t)n_embd * fc) * 33 / 32;
+                if (x.jobs[j].form_gu != 0) {
+                    const rad_gpu_iqr::Form fg = rad_gpu_iqr::form(x.jobs[j].form_gu);
+                    const rad_gpu_iqr::Form fd = rad_gpu_iqr::form(x.jobs[j].form_dn);
+                    x.bytes_tot += (uint64_t)(rad_gpu_iqr::weight_bytes(fg, 2 * fc, n_embd) +
+                                              rad_gpu_iqr::weight_bytes(fd, n_embd, fc));
+                } else {
+                    x.bytes_tot += (uint64_t)(2 * fc * n_embd + (int64_t)n_embd * fc) * 33 / 32;
+                }
             }
             x.busy_us += (double)(t1 - t0) * 1e-3;
             if (t1 - x.last_log_ns > 20000000000ull) {
@@ -833,7 +1572,26 @@ std::map<const CtState*, std::pair<int, int>> g_place;
  * when RADIANCE_CPU_TAIL_CPU0 or a hybrid host's core lists decide. */
 void ct_choose_cpus(CtState& x, int device) {
     x.cpus.clear();
-    if (env_int("RADIANCE_CPU_TAIL_CPU0", -1) >= 0 || !ct_hybrid_cpus().empty()) return;
+    if (env_int("RADIANCE_CPU_TAIL_CPU0", -1) >= 0) return;
+    const CtHybridTopo hy = ct_hybrid_topo();
+    if (!hy.p.empty() && !hy.e.empty()) {
+        const char* want = std::getenv("RADIANCE_CPU_TAIL_CORES");
+        const bool want_p = want && (want[0] == 'p' || want[0] == 'P');
+        const bool want_e = want && (want[0] == 'e' || want[0] == 'E');
+        const bool use_p = want_p || !want_e, use_e = want_e || !want_p;
+        static const std::vector<int> none;
+        std::string list;
+        for (int i = 0; i < x.nthr; ++i) {
+            const int c = ct_hybrid_worker_cpu(use_p ? hy.p : none, use_e ? hy.e : none, x.rank,
+                                               std::max(1, x.world), x.nthr, i);
+            if (c >= 0) list += (list.empty() ? "" : ",") + std::to_string(c);
+        }
+        RAD_INFO("rank %d: cpu tail: workers on CPUs %s (hybrid %s, %d rank(s))", x.rank,
+                 list.empty() ? "none" : list.c_str(),
+                 use_p && use_e ? "P+E balanced" : use_p ? "P only" : "E only",
+                 std::max(1, x.world));
+        return;
+    }
     CtTopo t;
     cpu_set_t as;
     CPU_ZERO(&as);
@@ -898,8 +1656,10 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
                              : "AVX2 (no VNNI)");
     auto x = std::make_unique<CtState>();
     x->rank = rank_;
+    x->world = std::max(1, world_size_);
     x->nthr = std::clamp(env_int("RADIANCE_CPU_TAIL_THREADS", 7), 1, 32);
     x->cap = std::clamp(env_int("RADIANCE_CPU_TAIL_MAX", kCtMaxJobs), 0, kCtMaxJobs);
+    if (x->cap == 0) return;   /* clean no-op: no pinned state, workers or post/merge traffic */
     x->check = env_int("RADIANCE_CPU_TAIL_CHECK", 0) != 0;
     x->idle_ns = (uint64_t)std::max(1, env_int("RADIANCE_CPU_TAIL_IDLE_MS", 50)) * 1000000ull;
     x->stall_layer = env_int("RADIANCE_CPU_TAIL_TEST_STALL", -1);
@@ -919,10 +1679,13 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     x->done  = (uint32_t*)rad_dev_alloc(64, RAD_MEM_HOST_PINNED);
     x->plane = (uint16_t*)rad_dev_alloc((int64_t)kCtMaxSlots * kCtMaxEmbd * 2, RAD_MEM_HOST_PINNED);
     x->maps  = (void**)rad_dev_alloc((int64_t)kCtMaxLayers * kCtMaxNe * 4 * 8, RAD_MEM_HOST_PINNED);
+    x->forms = (uint32_t*)rad_dev_alloc((int64_t)kCtMaxLayers * kCtMaxNe * 2 * 4,
+                                        RAD_MEM_HOST_PINNED);
     x->hst   = (CtStats*)rad_dev_alloc((int64_t)sizeof(CtStats), RAD_MEM_HOST_PINNED);
     x->ctl   = (CtCtl*)rad_dev_alloc((int64_t)sizeof(CtCtl), RAD_MEM_DEVICE);
     x->fb    = (float*)rad_dev_alloc((int64_t)kCtMaxSlots * 2 * kCtFbFf * 4, RAD_MEM_DEVICE);
-    const bool ok = x->box && x->done && x->plane && x->maps && x->hst && x->ctl && x->fb &&
+    const bool ok = x->box && x->done && x->plane && x->maps && x->forms && x->hst && x->ctl &&
+                    x->fb &&
                     rad_dev_device_ptr(x->box) == (void*)x->box &&
                     rad_dev_device_ptr((void*)(uintptr_t)x->pools.lo[0]) ==
                         (void*)(uintptr_t)x->pools.lo[0] &&
@@ -938,6 +1701,7 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     std::memset(x->done, 0, 64);
     std::memset(x->plane, 0, (size_t)kCtMaxSlots * kCtMaxEmbd * 2);
     std::memset((void*)x->maps, 0, (size_t)kCtMaxLayers * kCtMaxNe * 4 * 8);
+    std::memset((void*)x->forms, 0, (size_t)kCtMaxLayers * kCtMaxNe * 2 * 4);
     std::memset((void*)x->hst, 0, sizeof(CtStats));
     x->layers.resize(kCtMaxLayers);
     x->a_q.assign((size_t)kCtMaxRows * kCtMaxEmbd, 0);
@@ -951,7 +1715,7 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     x->group_key = registry_;
     x->group_dead = ct_group_dead_acquire(x->group_key);
     CtState* xs = x.get();
-    RAD_INFO("rank %d: cpu tail armed (int8 rotated experts): %d workers once a layer binds, at "
+    RAD_INFO("rank %d: cpu tail armed (int8 and IQR trellis experts): %d workers once a layer binds, at "
              "most %d experts a layer%s, %d pool range(s), "
              "workers block after %llu ms idle, watchdog %llu ms (%llu kHz wall clock) then the "
              "card recomputes, off after %d timeouts%s",
@@ -966,7 +1730,8 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
 }
 
 void Ctx::ct_free(CtState& x) {
-    for (void* p : { (void*)x.box, (void*)x.done, (void*)x.plane, (void*)x.maps, (void*)x.hst })
+    for (void* p : { (void*)x.box, (void*)x.done, (void*)x.plane, (void*)x.maps, (void*)x.forms,
+                     (void*)x.hst })
         if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
     if (x.ctl) rad_dev_free(x.ctl, RAD_MEM_DEVICE);
     if (x.fb) rad_dev_free(x.fb, RAD_MEM_DEVICE);
@@ -1096,6 +1861,7 @@ bool Ctx::ct_bind(int layer, const RadCpuTail& d, int64_t* n_ok) {
     for (int64_t e = 0; e < d.n_reg; ++e) {
         void** ent[4] = {};
         int32_t part_slots[4] = { -1, -1, -1, -1 };
+        uint32_t part_word[4] = { 0, 0, 0, 0 };
         const int64_t fc = d.wq[e & 1];
         bool usable = fc > 0 && d.n_embd > 0 && program_ != nullptr;
         if (!usable)
@@ -1113,33 +1879,80 @@ bool Ctx::ct_bind(int layer, const RadCpuTail& d, int64_t* n_ok) {
                 });
                 break;
             }
-            /* Only plain row-major int8 codes + bf16 1x128 scales (no relayout / bit-packed
-             * trellis / f32 scales) are readable by ct_worker and ct_fallback_job. */
+            /* Plain row-major int8 codes + bf16 1x128 scales, or Hy4's r4d.iqr.w/r4d.iqr.s
+             * computed trellis (kTrellisMad, L=16, lrb 0, kRowF32, B 4..6, whole runs). */
             const WeightInfo& wi = program_->weights[(size_t)w];
-            const uint32_t want_dt = (k == 0 || k == 2) ? (uint32_t)RAD_I8 : (uint32_t)RAD_BF16;
-            const int64_t want_b = (k == 0) ? (2 * fc * d.n_embd)
-                                 : (k == 1) ? (2 * fc * (d.n_embd / 128) * 2)
-                                 : (k == 2) ? (d.n_embd * fc)
-                                            : (d.n_embd * (fc / 128) * 2);
+            const bool is_w = (k == 0 || k == 2);
             const int64_t got_b = wi.stored_bytes > 0 ? wi.stored_bytes : wi.logical_bytes;
-            if (!wi.layout_tag.empty() || wi.decl.dtype != want_dt || got_b != want_b) {
-                usable = false;
-                if (!wi.layout_tag.empty())
-                    off(2, e, k, [&] {
-                        return fmt("laid out for its kernel ('%s'); the CPU reads plain row-major "
-                                   "int8 codes and bf16 1x128 scales", wi.layout_tag.c_str());
-                    });
-                else if (wi.decl.dtype != want_dt)
-                    off(3, e, k, [&] {
-                        return fmt("%s, the CPU reads %s", rad_dtype_name(wi.decl.dtype),
-                                   rad_dtype_name(want_dt));
-                    });
-                else
-                    off(4, e, k, [&] {
-                        return fmt("%lld bytes, the CPU reads %lld", (long long)got_b,
-                                   (long long)want_b);
-                    });
-                break;
+            if (!wi.layout_tag.empty()) {
+                const bool is_gu = (k == 0 || k == 1);
+                const int64_t N = is_gu ? 2 * fc : d.n_embd;
+                const int64_t K = is_gu ? d.n_embd : fc;
+                const char* const want_tag = is_w ? "r4d.iqr.w" : "r4d.iqr.s";
+                const bool dt_ok = is_w ? rad_gpu_iqr::is_weight_dtype(wi.stored_dtype)
+                                        : rad_gpu_iqr::is_scale_dtype(wi.stored_dtype);
+                const uint32_t w0 = dt_ok ? (wi.stored_dtype & rad_gpu_iqr::kWordMask) : 0u;
+                const rad_gpu_iqr::Form f = rad_gpu_iqr::form(w0);
+                const uint32_t run = (uint32_t)1 << f.lrun;
+                const bool form_ok = dt_ok && (w0 >> 27) == 0 && f.kind == rad_gpu_iqr::kTrellisMad &&
+                                     f.L == 16 && f.lrb == 0 && f.scale == rad_gpu_iqr::kRowF32 &&
+                                     f.bits >= 4 && f.bits <= 6 && f.lrun >= 4 &&
+                                     N > 0 && K > 0 && (N & 15) == 0 && (K & 127) == 0 &&
+                                     (N % (int64_t)run) == 0 &&
+                                     (k != 0 || ((N / 2) % (int64_t)run) == 0);
+                const int64_t need_b = form_ok
+                    ? (is_w ? rad_gpu_iqr::weight_bytes(f, N, K)
+                            : rad_gpu_iqr::scale_bytes(f, N, K))
+                    : 0;
+                const bool shape_ok = wi.stored_rank == 2 && wi.stored_shape[0] == N &&
+                                      wi.stored_shape[1] == (is_w ? K : K / 128);
+                const bool pair_ok = is_w || (part_word[k - 1] == w0);
+                if (wi.layout_tag != want_tag || !form_ok || !shape_ok || !pair_ok ||
+                    need_b <= 0 || got_b != need_b) {
+                    usable = false;
+                    if (wi.layout_tag != want_tag)
+                        off(2, e, k, [&] {
+                            return fmt("laid out as '%s', the CPU tail reads '%s'",
+                                       wi.layout_tag.c_str(), want_tag);
+                        });
+                    else if (!form_ok)
+                        off(3, e, k, [&] {
+                            return fmt("unsupported IQR form %#x (needs TrellisMad B=4..6 L=16 "
+                                       "lrb=0 kRowF32 whole runs)", w0);
+                        });
+                    else if (!shape_ok || !pair_ok)
+                        off(3, e, k, [&] {
+                            return fmt("IQR shape/scale pair mismatch at N=%lld K=%lld",
+                                       (long long)N, (long long)K);
+                        });
+                    else
+                        off(4, e, k, [&] {
+                            return fmt("%lld bytes, the CPU reads %lld", (long long)got_b,
+                                       (long long)need_b);
+                        });
+                    break;
+                }
+                part_word[k] = w0;
+            } else {
+                const uint32_t want_dt = is_w ? (uint32_t)RAD_I8 : (uint32_t)RAD_BF16;
+                const int64_t want_b = (k == 0) ? (2 * fc * d.n_embd)
+                                     : (k == 1) ? (2 * fc * (d.n_embd / 128) * 2)
+                                     : (k == 2) ? (d.n_embd * fc)
+                                                : (d.n_embd * (fc / 128) * 2);
+                if (wi.decl.dtype != want_dt || got_b != want_b) {
+                    usable = false;
+                    if (wi.decl.dtype != want_dt)
+                        off(3, e, k, [&] {
+                            return fmt("%s, the CPU reads %s", rad_dtype_name(wi.decl.dtype),
+                                       rad_dtype_name(want_dt));
+                        });
+                    else
+                        off(4, e, k, [&] {
+                            return fmt("%lld bytes, the CPU reads %lld", (long long)got_b,
+                                       (long long)want_b);
+                        });
+                    break;
+                }
             }
             /* A weight read by two ops is in two tables (MoeQ's moe_gemm_q and the fused
              * moe_gemm_q_gated or moe_gemm_q_relu2_fp8 list one run of gate_up); the mover keeps
@@ -1177,6 +1990,10 @@ bool Ctx::ct_bind(int layer, const RadCpuTail& d, int64_t* n_ok) {
             for (int k = 0; k < 4; ++k)
                 if (part_slots[k] >= 0 && std::find(sl.begin(), sl.end(), part_slots[k]) == sl.end())
                     sl.push_back(part_slots[k]);
+        }
+        if (x.forms) {
+            x.forms[((size_t)layer * kCtMaxNe + (size_t)e) * 2 + 0] = usable ? part_word[0] : 0u;
+            x.forms[((size_t)layer * kCtMaxNe + (size_t)e) * 2 + 1] = usable ? part_word[2] : 0u;
         }
         for (int k = 0; k < 4; ++k)
             __atomic_store_n(&map[e * 4 + k], usable ? (void*)ent[k] : nullptr, __ATOMIC_RELAXED);
@@ -1300,11 +2117,12 @@ int Ctx::ct_post(const RadCpuTail* d) {
     int32_t* sorted = (int32_t*)buf_ptr(d->sorted);
     const char* aq = (const char*)buf_ptr(d->aq);
     const char* as = (const char*)buf_ptr(d->as);
-    if (!eoff || !sorted || !aq || !as) {
+    int32_t* inv = d->inv ? (int32_t*)buf_ptr(d->inv) : nullptr;
+    if (!eoff || !sorted || !aq || !as || (d->inv && !inv)) {
         if (ct_first(x, kCtWhyBufs))
             RAD_WARN("rank %d: cpu tail: layer %d stays on the card: the pass's %s buffer has no "
                      "address (said once a rank and reason)", rank_, d->layer,
-                     !eoff ? "eoff" : !sorted ? "sorted" : !aq ? "aq" : "as");
+                     !eoff ? "eoff" : !sorted ? "sorted" : !aq ? "aq" : !as ? "as" : "inv");
         return 0;
     }
     const int64_t n_as = d->n_embd / d->a_group;
@@ -1313,7 +2131,9 @@ int Ctx::ct_post(const RadCpuTail* d) {
                            (const int8_t*)(aq + d->r0 * d->n_embd),
                            (const float*)(as + d->r0 * n_as * 4), (int)d->rows, (int)d->n_embd,
                            (int)n_as, (int)d->top_k, x.cap, x.check, x.box, x.done, x.ctl, d->layer,
-                           (int)d->wq[0], (int)d->wq[1], (int)d->wmax, (void*)cur_stream()))
+                           (int)d->wq[0], (int)d->wq[1], (int)d->wmax, inv,
+                           x.forms + (size_t)d->layer * kCtMaxNe * 2,
+                           (float)d->swiglu_limit, (void*)cur_stream()))
         return RAD_E_DEVICE;
     return 1;
 }

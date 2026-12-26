@@ -1860,14 +1860,13 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         return (i == 0 ? a8 : (a8 && !down_codebook_fp8)) ? kMoeFmts[f].served8
                                                           : kMoeFmts[f].served;
     };
-    /* Only plain rotated int8 (fmt == 10) for BOTH gate_up and down is served by the CPU tail;
-     * IQR trellis (fmt == 11) also uses served8 = "i8a8h" and must never bind to CPU tail.
-     * The decision is per cohort, not per exemplar: a family (fam_i8) lets one cohort stand for
-     * another, so a layer mixing fmt 10 with a trellis or a W4 form would otherwise bind the
-     * tail to experts it cannot serve. */
+    /* Plain rotated int8 (fmt 10) and IQR computed trellis (fmt 11) are CPU-tail candidates,
+     * each for BOTH gate_up and down; a mixed fmt pair stays on the card. ct_bind validates the
+     * stored layout/encoding of each expert and leaves unsupported experts on the card. */
     ct_ok = a8;
     for (const Cohort& co : cohorts)
-        if (co.s[0].f != 10 || co.s[1].f != 10) ct_ok = false;
+        if (!((co.s[0].f == 10 && co.s[1].f == 10) || (co.s[0].f == 11 && co.s[1].f == 11)))
+            ct_ok = false;
     /* This class's slice of each expert: gate and up rows [lo, hi), down columns [lo, hi), scale
      * planes the same in their own units. */
     auto span = [&](rad_weight h, int q, int64_t unit, int64_t s, int64_t co_w = 0) -> int {
@@ -2984,10 +2983,12 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                         RAD_NOWEIGHTS),
                     {w.x, w.h.x}, {w.x});
 
-    /* The CPU tail's view of the layer, by place. Its post permutes `sorted`, so a gather that
-     * reads the scatter's inverse is not served. */
-    ct_ok = ct_ok && ncls == 2 && prot.empty() && !act_bf16() && !gu_trellis && n_reg > 0 &&
-            !gather_inv && !op_gu_bias && !op_dn_bias && c.swiglu_alpha == 0.0 &&
+    /* The CPU tail's view of the layer, by place. Plain int8 and IQR trellis gate_up/down are
+     * served; ct_post also rewrites `w.inv` with the permuted `sorted` rows when gather_inv is
+     * used. Phase B implements the clamped SwiGLU (`swiglu_limit`, pre-clamp). */
+    ct_ok = ct_ok && ncls == 2 && prot.empty() && !act_bf16() && n_reg > 0 &&
+            !op_gu_bias && !op_dn_bias && c.swiglu_alpha == 0.0 && !c.swiglu_step &&
+            c.situ_gate_cap == 0.0 && c.situ_up_cap == 0.0 &&
             ct_wq[0] % RAD_SCALE_GROUP == 0 && ct_wq[1] % RAD_SCALE_GROUP == 0;
     if (ct_ok) {
         ct_parts.assign((size_t)(n_reg * 4), 0);
@@ -3198,6 +3199,8 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         d.wq[0] = ct_wq[0]; d.wq[1] = ct_wq[1]; d.wmax = c.n_ff_exp;
         d.parts = ct_parts.data();
         d.sorted = w.sorted; d.eoff = w.eoff; d.aq = gin_q; d.as = gin_s;
+        d.inv = w.inv;
+        d.swiglu_limit = c.swiglu_limit;
         ct_posted = rad_cpu_tail_post(c_, &d) > 0;
     }
     /* One grouped GEMM a projection a cohort, over that cohort's window of the routing counts:

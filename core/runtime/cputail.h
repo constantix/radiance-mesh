@@ -1,9 +1,16 @@
 /* cputail.h -- the CPU tail: routed experts that sit in the pinned host pool computed on the CPU at
  * decode, beside the card computing the VRAM-resident ones. Off unless RADIANCE_CPU_TAIL=1. It
- * serves MoeQ's int8 rotated experts (i8a8h for both projections, two parity classes), e.g. an
- * all-int8 Qwen3.8-Flash-Next or Qwen3.6-35B-A3B under expert_tiered; every other layer form stays on
- * the card. The workers start when the first layer of that form binds, so a process serving another
- * form never runs them. docs/CPU-TAIL.md has the measurements.
+ * serves MoeQ's int8 rotated experts (i8a8h for both projections, two parity classes) and IQR
+ * computed trellis experts in the r4d.iqr.w/r4d.iqr.s layout (kTrellisMad, L=16, lrb 0, kRowF32,
+ * B=4..6, whole runs; e.g. Hy4.1-flash at TP2), under expert_tiered or another host-pool placement;
+ * every other layer form stays on the card. The workers start when the first layer of a served form
+ * binds, so a process serving another form never runs them. RADIANCE_CPU_TAIL_MAX=0 is a clean
+ * no-op (ct_open returns before pinned state/workers; post/merge stay off). RADIANCE_CPU_TAIL_CHECK=1
+ * makes the card also compute the tail rows and the merge compare by value (rel L2/max abs); the
+ * weights/quantisation are exact but the fp32 dot accumulation order differs from r4d_moe_iqr, so
+ * greedy output can still differ at rare near-ties (never guaranteed bit-identical to the card);
+ * IQR trellis dots emulate the card's biased kRbBias/kRbFlush/red16 arithmetic. docs/CPU-TAIL.md
+ * has the measurements and exact environment variables.
  *
  * Per routed layer and rank, for a pass of at most kCtMaxRows tokens (int8 rotated experts, i8a8h,
  * two parity classes, no protected experts):
@@ -59,11 +66,17 @@ constexpr int kCtMaxLayers = 128;
 /* The largest layer the merge's on-card fallback serves (its LDS tile); ct_post engages only
  * layers within it, so a timeout always has the fallback. */
 constexpr int kCtFbEmbd = 2560;
-constexpr int kCtFbFf   = 512;
+constexpr int kCtFbFf   = 768;   /* Hy4.1-flash's 768-wide IQR experts (fallback LDS 63,104 B) */
+/* The fallback's lane-vector scratch starts after the larger of the activation tile and the
+ * phase-1 float tile, so kCtFbFf=768 does not overlap s_q with s_v. */
+constexpr int kCtFbQOff = kCtMaxRows * kCtFbEmbd > kCtMaxRows * kCtFbFf * 4
+                        ? kCtMaxRows * kCtFbEmbd : kCtMaxRows * kCtFbFf * 4;
 
 struct CtJob {
-    uint64_t gu, gus, dn, dns;      /* host addresses: codes [N, K] int8, scales [N, K/128] bf16 */
+    uint64_t gu, gus, dn, dns;      /* host addresses: codes/scales ([N,K] int8 + bf16, or
+                                     * r4d.iqr.w/r4d.iqr.s when form_* != 0) */
     int32_t  cls, row0, n, pad;     /* parity class; first `edn` row; rows */
+    uint32_t form_gu, form_dn;      /* 0: plain int8; else rad_gpu_iqr Form word */
 };
 /* The mailbox, pinned host memory; ct_post writes everything, then `seq`. */
 struct CtBox {
@@ -71,7 +84,8 @@ struct CtBox {
     int32_t  slot[kCtMaxSlots];     /* by edn row: the flat (token * top_k + j) slot */
     int32_t  n_jobs, rows, top_k, layer;
     int32_t  n_embd, a_group, check, pad;
-    int32_t  wq0, wq1, wmax, pad3;
+    int32_t  wq0, wq1, wmax;
+    float    swiglu_limit;
     alignas(64) int8_t aq[kCtMaxRows * kCtMaxEmbd];
     alignas(64) float  as[kCtMaxRows * kCtMaxEmbd / 128];
     alignas(64) uint32_t seq;
@@ -156,6 +170,7 @@ extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T,
                                   const float* as, int rows, int n_embd, int n_as, int top_k,
                                   int cap, int check, rad::CtBox* box, const uint32_t* done,
                                   rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax,
+                                  int32_t* inv, const uint32_t* forms, float swiglu_limit,
                                   void* stream);
 extern "C" int rad_ct_merge_launch(rad::CtCtl* ctl, const uint32_t* done, const uint16_t* plane,
                                    uint16_t* edn, int n_embd, int check, rad::CtStats* host_st,

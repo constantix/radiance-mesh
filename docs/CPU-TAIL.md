@@ -11,11 +11,15 @@ The CPU tail moves that work to the CPU for small passes (16 tokens or fewer, wh
 verify and draft passes). The CPU reads the same bytes from its own DRAM while the card computes
 the experts that live in VRAM.
 
-It serves one layer form: MoeQ (`arch/common/rad_block_moe_q.h`) with int8 rotated experts read at
-`i8a8h` for both projections, two parity classes, no protected experts, no trellis gate_up and a
-gather that does not read the scatter's inverse. Every other layer and model is untouched. Recipes
-that produce the form use `rtn codes=i8 group=128 scale=bf16 transform=fwht128` for the routed
-experts, as `data/recipes/q36-35b-a3b-iq8r.recipe` does.
+It serves MoeQ (`arch/common/rad_block_moe_q.h`) layers with two parity classes, no protected
+experts, no biased gate_up/down and plain rotated int8 (`rtn codes=i8 group=128 scale=bf16
+transform=fwht128`, as `data/recipes/q36-35b-a3b-iq8r.recipe` does) **or** IQR computed trellis
+experts in the `r4d.iqr.w`/`r4d.iqr.s` stored layout (`kTrellisMad`, L=16, lrb 0, kRowF32,
+B=4..6, whole runs; Hy4.1-flash's routed gate_up/down). A layer mixing the two forms stays on the
+card. The worker also implements Hy4's clamped SwiGLU (`swiglu_limit`, pre-SiLU clip). For a
+gather reading the scatter's inverse (`moe_gather_inv`), `ct_post` rewrites `inv` with the
+permuted `sorted` rows (check mode leaves `inv` unchanged). Every other layer and model is
+untouched.
 
 Per routed layer and rank (`core/runtime/cputail.h`):
 
@@ -39,8 +43,10 @@ Per routed layer and rank (`core/runtime/cputail.h`):
    The gather downstream reads the permuted `sorted` and `edn` consistently.
 
 A late CPU never gives wrong rows and never fails a request. The merge waits up to a watchdog
-(`RADIANCE_CPU_TAIL_WATCHDOG_MS`, 2000 by default; a layer normally takes about 0.35 ms) and past
-it the card recomputes the layer's CPU jobs from the mailbox with the same arithmetic. After
+(`RADIANCE_CPU_TAIL_WATCHDOG_MS`, 2000 by default; a layer normally takes about 0.35 ms for the
+int8 form and milliseconds for IQR trellis) and past it the card recomputes the layer's CPU jobs
+from the mailbox with the same arithmetic, including the scalar IQR trellis decoder and the
+clamped SwiGLU. After
 `RADIANCE_CPU_TAIL_MAX_TIMEOUTS` such events (3) the tail switches itself off for the rest of the
 process, on every rank, and the engine keeps serving on the card alone. Each event is a WARN line
 and the switch-off an ERR line.
@@ -58,7 +64,7 @@ from its recording") and stops the engine.
 | `RADIANCE_CPU_TAIL` | off | 1 turns the tail on |
 | `RADIANCE_CPU_TAIL_THREADS` | 7 | workers per rank |
 | `RADIANCE_CPU_TAIL_CPU0` | the card's node, see Placement | first CPU to pin to; rank r takes `CPU0 + r * threads` on |
-| `RADIANCE_CPU_TAIL_MAX` | all | CPU jobs a layer at most; the rest stay on the card |
+| `RADIANCE_CPU_TAIL_MAX` | all | CPU jobs a layer at most; the rest stay on the card; `0` is a clean no-op (no pinned state, workers or post/merge launches) |
 | `RADIANCE_CPU_TAIL_CHECK` | off | the card computes the tail experts too and the merge compares by value |
 | `RADIANCE_CPU_TAIL_WATCHDOG_MS` | 2000 | merge wait before the card recomputes |
 | `RADIANCE_CPU_TAIL_MAX_TIMEOUTS` | 3 | events before the tail switches off |
@@ -68,16 +74,31 @@ from its recording") and stops the engine.
 Requirements: an x86 host with AVX-512 F, BW and VNNI, or else AVX2, FMA and AVX-VNNI (the
 256-bit VEX form: Intel Alder Lake and later client parts), or else plain AVX2 and FMA (Xeons
 before Cascade Lake, AMD Zen 1 to 3). The best of the three is picked at startup, and without
-AVX2 and FMA the tail logs one line and stays off. The plain AVX2 level widens both int8 operands
+AVX2 and FMA the tail logs one line and stays off. The IQR trellis decoder has a contiguous-load
+AVX-VNNI hot path (no gather instruction in its hot function: 8-lane segments are transposed in
+registers and hash/byte-sum via `vpdpbusd` with the -126 bias folded in) and a scalar/AVX2
+fallback; AVX-VNNI is selected by runtime CPUID (including on AVX-512 hosts that have it), and
+`RADIANCE_CPU_TAIL_ISA=avx2-plain` forces the AVX2 fallback. The IQR trellis weights and the
+card's biased `kRbBias`/`kRbFlush` fma dot accumulation (split 4 columns a lane for one/two rows,
+per-block for longer runs, then `red16`'s reduction order) are reproduced on the CPU, so
+`RADIANCE_CPU_TAIL_CHECK=1` is back at the existing int8 tail's level (rel L2 ~1e-4 to 3e-4,
+max abs ~1e-3) rather than the ~9e-3 difference of an unbiased dot; host `expf` versus the device
+transcendental and bf16 rounding ties can still change a rare greedy near-tie. The plain AVX2 level widens both int8 operands
 to 16 bits and multiplies pairwise, so it is exact over the full [-128, 127] range; it does more
 work per byte than the VNNI levels, but the weights still come from DRAM. `RADIANCE_CPU_TAIL_ISA`
 picks a level: `avx512`, `avx2` (the AVX-VNNI level) or `avx2-plain`; the host must have it, else
 the tail stays off and the log says so. Any other value is logged and means the best level. So an AVX-512 host can test the 256-bit paths. On a hybrid Intel host the workers are pinned in order to
-the E-cores (`/sys/devices/cpu_atom/cpus`), or to the P-cores with `RADIANCE_CPU_TAIL_CORES=p`;
-`RADIANCE_CPU_TAIL_CPU0` still overrides both. Where MWAITX is missing, the workers nap with
+the hybrid host's physical P and E cores are split evenly across ranks (by default both types:
+at TP2 with 7 workers each rank gets 3 P + 4 E, at TP2 with 8 it gets 4 P + 4 E; up to two P
+cores stay with the engine when cores exceed the workers). `RADIANCE_CPU_TAIL_CORES=p` or `=e`
+restricts the tail to that type, still split evenly across ranks (P cores are deduplicated to
+one logical CPU per physical core so TP ranks do not share SMT siblings);
+`RADIANCE_CPU_TAIL_CPU0` still overrides both. For Hy4.1-flash at TP2, cap the work with
+`RADIANCE_CPU_TAIL_MAX=1` or `2` so the CPU tail decodes 1-2 host experts a layer beside the PCIe
+path (e.g. `RADIANCE_CPU_TAIL=1 RADIANCE_CPU_TAIL_THREADS=4 RADIANCE_CPU_TAIL_MAX=2`). Where MWAITX is missing, the workers nap with
 UMONITOR/UMWAIT (WAITPKG) instead. The other requirements: a card that addresses the host pool at
-its host address, and a layer of at most 2560 x 512 per rank (the merge's on-card fallback tile,
-50.9 kB of LDS); larger layers stay on the card. A 35B-A3B (2048 x 512) is within it at `--tp 1`,
+its host address, and a layer of at most 2560 x 768 per rank (the merge's on-card fallback tile,
+63.1 kB of LDS); larger layers stay on the card. A 35B-A3B (2048 x 512) is within it at `--tp 1`,
 Flash-Next (2560 x 640) at `--tp 2` (384 a rank) but not at `--tp 1`. A layer the tail does not
 serve says why, once a rank and reason, e.g. `rank 0: cpu tail: layer 0 stays on the card: wmax
 640 > kCtFbFf 512, ...`; so does a bound layer whose experts' weights the CPU cannot read

@@ -1136,7 +1136,9 @@ typedef struct RadCpuTail {
     int64_t           r0, rows, top_k, n_reg, n_embd, a_group;
     int64_t           wq[2], wmax;
     const rad_weight* parts;
-    rad_buf           sorted, eoff, aq, as;
+    rad_buf           sorted, eoff, aq, as, inv;
+    double            swiglu_limit;   /* 0: unclamped; >0 pre-SiLU clip (Hy4.1-flash) */
+    int32_t           pad2;
 } RadCpuTail;
 int rad_cpu_tail_on(RadCtx* c);
 int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d);

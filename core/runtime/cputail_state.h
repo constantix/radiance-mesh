@@ -38,6 +38,7 @@ inline int ct_pick_made(const bool* made, int n) {
 
 struct CtState {
     int      rank = 0;
+    int      world = 1;                /* ranks sharing the host (TP world); hybrid P/E split uses it */
     int      nthr = 0;
     std::vector<int> cpus;             /* default placement: worker id -> CPU (-1: unpinned); empty: none */
     int      cap = kCtMaxJobs;
@@ -52,6 +53,7 @@ struct CtState {
     uint32_t* done = nullptr;          /* its own 64-byte line */
     uint16_t* plane = nullptr;         /* [kCtMaxSlots][kCtMaxEmbd] bf16, by edn row */
     void**    maps = nullptr;          /* [kCtMaxLayers][kCtMaxNe][4]: table entry addresses */
+    uint32_t* forms = nullptr;         /* [kCtMaxLayers][kCtMaxNe][2]: IQR Form words (gu, dn) */
     CtStats*  hst = nullptr;
     /* Device. */
     CtCtl*    ctl = nullptr;
@@ -106,6 +108,7 @@ struct CtState {
     /* The layer being worked (written by thread 0 before `go`). */
     int      n_jobs = 0, rows = 0, top_k = 0, layer = 0, n_embd = 0, a_group = 128;
     int64_t  wq[2] = { 0, 0 }, wmax = 0;
+    float    swiglu_limit = 0.0f;
     CtJob    jobs[kCtMaxJobs];
     int32_t  job_ti[kCtMaxJobs + 1];      /* first tail index of each job */
     int32_t  item0[3][kCtMaxJobs + 1];    /* first item of each job, per phase */
@@ -168,6 +171,21 @@ int ct_isa();
 void ct_dot_test(int isa, const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* a,
                  const float* const* asc, int nr, float* out);
 
+/* Test entries for the r4d.iqr.w trellis decoder (B = 4, 5, 6; L = 16, lrb 0, kRowF32). mode 0 is
+ * the scalar GPU oracle (colw/mids/state, A masked to 24 bits, full Bc, bytesum-126), mode 1 the
+ * AVX2 gather fallback, mode 2 the AVX-VNNI contiguous-load hot path; returns 0, or -1 when the
+ * host lacks that mode. ct_trellis_test decodes one explicit unit with `prev` as its tail-biting
+ * predecessor; ct_trellis_decode_test resolves prev from the run rule for tile rt / block kb. */
+int ct_trellis_test(int bits, const uint8_t* unit, const uint8_t* prev, uint32_t A, uint32_t Bc,
+                    int mode, int8_t* panel);
+int ct_trellis_decode_test(int bits, const uint8_t* W, int nkb, int run_tiles, int rt, int kb,
+                           uint32_t A, uint32_t Bc, int mode, int8_t* panel);
+/* Test entry for the GPU-parity trellis dot (mode 1 scalar, mode 2 AVX-VNNI; 0 is scalar):
+ * panels[nkb][16][128] (decoded int8 rows), aq[nr] (activation signed codes), cf[nkb] (kRowF32
+ * block factors), asc[nr] (activation scales); out[r*16+q] is the raw f32 dot before row_scale. */
+int ct_trellis_dot_test(int nkb, int nr, const int8_t* panels, const int8_t* const* aq,
+                        const float* cf, const float* const* asc, int mode, float* out);
+
 /* "NUMA node of a card" from its PCI address ("0000:05:00.0"), -1 when sysfs has none. */
 int ct_pci_numa_node(const std::string& bus);
 
@@ -191,6 +209,11 @@ std::vector<int> ct_place_cpus(const CtTopo& t, int slot, int nthr, std::string*
 
 /* Worker `id` of `rank` on `cpus` (a hybrid host's core list), or -1 past its end. */
 int ct_worker_cpu_list(const std::vector<int>& cpus, int rank, int nthr, int id);
+/* Balanced hybrid placement: physical P cores and E cores split across `nranks` ranks, each rank
+ * taking P cores first up to its balanced share and then E cores; up to two P cores are reserved
+ * for the engine when both types exist and cores exceed nranks*nthr. */
+int ct_hybrid_worker_cpu(const std::vector<int>& pc, const std::vector<int>& ec, int rank,
+                         int nranks, int nthr, int id);
 
 /* Converts watchdog milliseconds (clamped to [1, 5000]) and device wall-clock kHz (fallback 100000
  * when <= 0) into device wall-clock ticks, returning the effective kHz via `*eff_khz` if non-null. */

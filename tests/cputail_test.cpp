@@ -16,6 +16,7 @@
 #include <cstring>
 #include <linux/futex.h>
 #include <memory>
+#include <random>
 #include <set>
 #include <sys/syscall.h>
 #include <thread>
@@ -794,8 +795,9 @@ TEST(a_level_the_int8_form_lacks_runs_the_hosts_best_level) {
 }
 
 /* The limits ct_post holds a layer to, and the line that names the one it breaks. A 35B-A3B layer
- * (2048 x 512, 256 experts, top-8) is within the fallback at one rank and at two; Flash-Next
- * (2560 x 640, top-10) at two ranks (classes 384 and 256), not at one. */
+ * (2048 x 512, 256 experts, top-8), Flash-Next (2560 x 640, top-10) and Hy4.1-flash's IQR
+ * routed experts (1536 x 768, top-16) are within the widened fallback (kCtFbFf 768); wmax above
+ * 768 is refused. */
 TEST(a_layer_the_tail_cannot_serve_names_the_limit_and_the_values) {
     const rad_weight parts[4] = { 1, 2, 3, 4 };
     auto layer = [&](int64_t n_embd, int64_t wq0, int64_t wq1, int64_t wmax) {
@@ -810,13 +812,15 @@ TEST(a_layer_the_tail_cannot_serve_names_the_limit_and_the_values) {
     CHECK(why == "unchanged");
     CHECK(ct_post_refusal(layer(2560, 384, 256, 384), nullptr) == 0);
     CHECK(ct_post_refusal(layer(2048, 512, 512, kCtFbFf), &why) == 0);
+    CHECK(ct_post_refusal(layer(2560, 640, 640, 640), &why) == 0);
+    CHECK(ct_post_refusal(layer(1536, 768, 768, 768), &why) == 0);
     CHECK(why == "unchanged");
 
-    RadCpuTail fn1 = layer(2560, 640, 640, 640);
+    RadCpuTail fn1 = layer(2560, 896, 896, 896);
     fn1.top_k = 10;
     CHECK(ct_post_refusal(fn1, nullptr) == 13);
     CHECK(ct_post_refusal(fn1, &why) == 13);
-    CHECK(why.find("wmax 640 > kCtFbFf 512") != std::string::npos);
+    CHECK(why.find("wmax 896 > kCtFbFf 768") != std::string::npos);
 
     CHECK(ct_post_refusal(layer(4096, 256, 256, 256), &why) == 12);
     CHECK(why.find("n_embd 4096 > kCtFbEmbd 2560") != std::string::npos);
@@ -870,6 +874,155 @@ TEST(a_weight_in_two_tables_binds_to_the_table_that_is_made) {
     CHECK(ct_pick_made(none, 0) == -1);
     const bool one[1] = { true };
     CHECK(ct_pick_made(one, 1) == 0);
+}
+
+/* The r4d.iqr.w trellis decoder: B=4, 5, 6, A with upper bits 24..31 set (the GPU __umul24 masks
+ * A to 24 bits while Bc stays full 32-bit), the -126 sudot4 bias and continuation from a non-zero
+ * previous tile. The AVX-VNNI hot path must match the scalar GPU oracle (colw/mids/state) byte for
+ * byte; the AVX2 gather fallback is checked too when the host has AVX2/FMA. */
+TEST(the_avx_vnni_trellis_decoder_is_exact_for_b4_b5_b6_and_masks_A_high_bits) {
+    alignas(32) int8_t ref[16 * 128], got[16 * 128], lo[16 * 128];
+    {
+        std::vector<uint8_t> dummy(1024, 0x5A);
+        if (ct_trellis_test(4, dummy.data(), dummy.data(), 0xFF123456u, 0x12345678u, 2, got) != 0)
+            SKIP("host has no AVX-VNNI");
+    }
+    for (int bits : {4, 5, 6}) {
+        const size_t ub = (size_t)256 * (size_t)bits;
+        std::vector<uint8_t> unit(ub), prev(ub);
+        for (int it = 0; it < 24; ++it) {
+            for (auto& c : unit) c = (uint8_t)rnd();
+            for (auto& c : prev) c = (uint8_t)rnd();
+            const uint32_t A = 0xFF000000u | (rnd() & 0xffffffu);
+            const uint32_t Bc = rnd();
+            CHECK(ct_trellis_test(bits, unit.data(), prev.data(), A, Bc, 0, ref) == 0);
+            CHECK(ct_trellis_test(bits, unit.data(), prev.data(), A & 0xffffffu, Bc, 0, lo) == 0);
+            CHECK(std::memcmp(ref, lo, sizeof ref) == 0);
+            CHECK(ct_trellis_test(bits, unit.data(), prev.data(), A, Bc, 2, got) == 0);
+            CHECK(std::memcmp(ref, got, sizeof ref) == 0);
+            if (ct_trellis_test(bits, unit.data(), prev.data(), A, Bc, 1, got) == 0)
+                CHECK(std::memcmp(ref, got, sizeof ref) == 0);
+        }
+    }
+}
+
+/* Run boundary: tile 0 (and every run start) takes its tail-biting continuation from the last
+ * tile of its run; the AVX-VNNI/AVX2 paths must use exactly that predecessor. */
+TEST(the_trellis_run_start_uses_the_last_tile_of_its_run) {
+    alignas(32) int8_t ref[16 * 128], got[16 * 128];
+    const int run_tiles = 8;   /* Hy4's lrun=7 */
+    for (int bits : {4, 5, 6}) {
+        const size_t ub = (size_t)256 * (size_t)bits;
+        const int nkb = 2, ntiles = 2 * run_tiles;
+        std::vector<uint8_t> W((size_t)ntiles * nkb * ub);
+        for (auto& c : W) c = (uint8_t)rnd();
+        const uint32_t A = 0xFF000000u | (rnd() & 0xffffffu), Bc = rnd();
+        for (int rt : {0, 1, run_tiles - 1, run_tiles, run_tiles + 1, ntiles - 1}) {
+            const int kb = rt & 1;
+            const int rp = (rt % run_tiles) == 0 ? rt + run_tiles - 1 : rt - 1;
+            const uint8_t* unit = W.data() + ((size_t)rt * nkb + kb) * ub;
+            const uint8_t* prev = W.data() + ((size_t)rp * nkb + kb) * ub;
+            CHECK(ct_trellis_test(bits, unit, prev, A, Bc, 0, ref) == 0);
+            CHECK(ct_trellis_decode_test(bits, W.data(), nkb, run_tiles, rt, kb, A, Bc, 0,
+                                         got) == 0);
+            CHECK(std::memcmp(ref, got, sizeof ref) == 0);
+            for (int mode = 1; mode <= 2; ++mode) {
+                if (ct_trellis_decode_test(bits, W.data(), nkb, run_tiles, rt, kb, A, Bc, mode,
+                                           got) == 0)
+                    CHECK(std::memcmp(ref, got, sizeof ref) == 0);
+            }
+        }
+    }
+}
+
+/* The IQR trellis dot reproduces the card moe_iqr's biased kRbBias fma accumulation (dot_run
+ * for one or two rows, WMMA tile order for more), including its flush every eight blocks and the
+ * red16 lane reduction, so the CPU tail's CHECK rel L2 stays at the existing tail's level rather
+ * than the ~9e-3 difference of an unbiased CPU dot. AVX-VNNI and scalar must be bit-identical. */
+TEST(the_trellis_gpu_bias_dot_matches_scalar_for_one_to_many_rows) {
+    std::mt19937_64 rng(0x6b8b4567u);
+    auto rnd8 = [&] { return (int8_t)(int)(rng() % 253u) - 126; };
+    auto rndf = [&] { return 0.001f + (float)(rng() % 1000u) / 100000.0f; };
+    bool vnni = false;
+    for (int nr : {1, 2, 3, 4, 8}) {
+        for (int nkb : {1, 6, 12}) {
+            std::vector<int8_t> panels((size_t)nkb * 16 * 128);
+            for (auto& x : panels) x = rnd8();
+            std::vector<std::vector<int8_t>> aq((size_t)nr, std::vector<int8_t>((size_t)nkb * 128));
+            for (auto& v : aq) for (auto& x : v) x = (int8_t)(int)(rng() % 256u) - 128;
+            std::vector<float> cf((size_t)nkb), asc((size_t)nr * (size_t)nkb);
+            for (auto& x : cf) x = rndf();
+            for (auto& x : asc) x = rndf();
+            std::vector<const int8_t*> ap;
+            std::vector<const float*> sp;
+            for (int r = 0; r < nr; ++r) {
+                ap.push_back(aq[(size_t)r].data());
+                sp.push_back(asc.data() + (size_t)r * (size_t)nkb);
+            }
+            std::vector<float> a(16 * 16), b(16 * 16);
+            CHECK(ct_trellis_dot_test(nkb, nr, panels.data(), ap.data(), cf.data(), sp.data(), 1,
+                                      a.data()) == 0);
+            if (ct_trellis_dot_test(nkb, nr, panels.data(), ap.data(), cf.data(), sp.data(), 2,
+                                    b.data()) == 0) {
+                vnni = true;
+                CHECK(std::memcmp(a.data(), b.data(), (size_t)nr * 16 * sizeof(float)) == 0);
+            }
+        }
+    }
+    if (!vnni) SKIP("host has no AVX-VNNI");
+}
+
+/* Hybrid placement splits the physical P and E cores across ranks: TP2 with 7 workers each gets
+ * 3 P + 4 E each (up to two P cores stay with the engine), TP2 with 8 gets 4 P + 4 E each, and
+ * explicit P-only/E-only lists split evenly without leaving one rank unpinned. */
+TEST(hybrid_worker_placement_is_balanced_across_ranks) {
+    const std::vector<int> p = { 0, 2, 4, 6, 8, 10, 12, 14 };
+    const std::vector<int> e = { 16, 17, 18, 19, 20, 21, 22, 23 };
+    auto collect = [&](const std::vector<int>& pc, const std::vector<int>& ec, int nr, int nthr) {
+        std::vector<std::vector<int>> v((size_t)nr);
+        for (int r = 0; r < nr; ++r)
+            for (int id = 0; id < nthr; ++id)
+                v[(size_t)r].push_back(ct_hybrid_worker_cpu(pc, ec, r, nr, nthr, id));
+        return v;
+    };
+    auto counts = [](const std::vector<int>& v, int lo, int hi) {
+        int n = 0;
+        for (int c : v) if (c >= lo && c < hi) ++n;
+        return n;
+    };
+    auto distinct_pinned = [](const std::vector<int>& v) {
+        std::set<int> seen;
+        for (int c : v) if (c >= 0 && !seen.insert(c).second) return false;
+        return true;
+    };
+    const auto b7 = collect(p, e, 2, 7);
+    CHECK_EQ(counts(b7[0], 0, 16), 3);
+    CHECK_EQ(counts(b7[0], 16, 24), 4);
+    CHECK_EQ(counts(b7[1], 0, 16), 3);
+    CHECK_EQ(counts(b7[1], 16, 24), 4);
+    CHECK(distinct_pinned(b7[0]));
+    CHECK(distinct_pinned(b7[1]));
+    std::set<int> all7;
+    for (int r = 0; r < 2; ++r) for (int c : b7[(size_t)r]) all7.insert(c);
+    CHECK_EQ((int)all7.size(), 14);
+
+    const auto b8 = collect(p, e, 2, 8);
+    CHECK_EQ(counts(b8[0], 0, 16), 4);
+    CHECK_EQ(counts(b8[1], 0, 16), 4);
+    CHECK_EQ(counts(b8[0], 16, 24), 4);
+    CHECK_EQ(counts(b8[1], 16, 24), 4);
+    std::set<int> all8;
+    for (int r = 0; r < 2; ++r) for (int c : b8[(size_t)r]) all8.insert(c);
+    CHECK_EQ((int)all8.size(), 16);
+
+    const auto p4 = collect(p, {}, 2, 4);
+    CHECK_EQ(p4[0].size(), (size_t)4);
+    CHECK(std::all_of(p4[0].begin(), p4[0].end(), [](int c) { return c >= 0; }));
+    CHECK(std::all_of(p4[1].begin(), p4[1].end(), [](int c) { return c >= 0; }));
+    CHECK(distinct_pinned(p4[0]) && distinct_pinned(p4[1]));
+    const auto e4 = collect({}, e, 2, 4);
+    CHECK(std::all_of(e4[0].begin(), e4[0].end(), [](int c) { return c >= 16; }));
+    CHECK(std::all_of(e4[1].begin(), e4[1].end(), [](int c) { return c >= 16; }));
 }
 
 RAD_TEST_MAIN()
