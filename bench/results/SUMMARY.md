@@ -52,21 +52,32 @@
 
 ## hy41-flash-pp2
 
-| Version | 32K prefill | 64K prefill | 128K prefill | C=1 prose | C=1 code | 32K-depth dec | 64K-depth dec | conc agg |
+> Note: `cf2513621`/`V3` used a `65,446`-token prompt; `V5` used a `72,194`-token prompt (matched `eb76ac637` base: `21,21` pf `6594.5 t/s` / `10.95s`).
+
+| Version | 32K prefill | 64K/72K prefill | 128K prefill | C=1 prose | C=1 code | 32K-depth dec | 64K-depth dec | conc agg |
 |---|---|---|---|---|---|---|---|---|
 | `cf2513621` | - | 6473 t/s (10.11s) | - | 90.1 t/s (24.51ms) | 99.8 t/s (24.61ms) | - | - | C16: 563.1 / C32: 951.6 / C64: 1285.7 *(earlier)* |
 | `V3` | - | 6707 t/s (9.76s) | - | 97.8 t/s (22.59ms) | 108.0 t/s (22.74ms) | - | - | C16: 694.0 (28.65ms) / C32: 1174.8 (32.59ms) / C64: 1644.1 (46.14ms) |
+| `V5` (`21,21`) | - | 6652 t/s (10.85s) | - | 98.0 t/s (22.55ms) | 108.3 t/s (22.68ms) | - | - | C16: 711.7 (27.94ms) / C32: 1188.9 (32.50ms) / C64: 1640.7 (46.66ms) |
+| `V5` (`20,22`) | - | 6692 t/s (10.79s) | - | 98.6 t/s (22.41ms) | 108.9 t/s (22.54ms) | - | - | C16: 672.4 (28.73ms) / C32: 1151.8 (33.24ms) / C64: 1611.9 (47.50ms) |
 
 ## hy41-flash-tp4
 
-| Version | 32K prefill | 64K prefill | 128K prefill | C=1 prose | C=1 code | 32K-depth dec | 64K-depth dec | conc agg |
+> Note: matched `72,194`-token `eb76ac637` base: pf `5256.7 t/s` (`13.73s`), prose `142.2 t/s`, code `157.3 t/s`, C32 `1431.7`, C64 `1929.2`.
+
+| Version | 32K prefill | 64K/72K prefill | 128K prefill | C=1 prose | C=1 code | 32K-depth dec | 64K-depth dec | conc agg |
 |---|---|---|---|---|---|---|---|---|
 | `cf2513621` | - | 4785 t/s (13.68s) | - | 128.1 t/s (17.45ms) | 142.6 t/s (17.43ms) | - | - | C32: 1078.4 / C64: 1579.4 *(earlier)* |
 | `V3` | - | 5421 t/s (12.07s) | - | 142.5 t/s (15.70ms) | 157.4 t/s (15.79ms) | - | - | C32: 1414.8 (50.79ms) / C64: 1922.4 (74.76ms) |
+| `V5` | - | 5304 t/s (13.61s) | - | 143.0 t/s (15.64ms) | 158.1 t/s (15.73ms) | - | - | C32: 1421.2 (48.03ms) / C64: 1947.8 (71.29ms) |
 
 ## hy41-flash-tp2
 
-| Version | 32K prefill | 64K prefill | 128K prefill | C=1 prose | C=1 code | 32K-depth dec | 64K-depth dec | conc agg |
+| Version | 32K prefill | 64K/72K prefill | 128K prefill | C=1 prose | C=1 code | 32K-depth dec | 64K-depth dec | conc agg |
 |---|---|---|---|---|---|---|---|---|
 | `cf2513621` | - | 1136 t/s (57.59s) | - | 53.2 t/s (41.55ms) | 53.1 t/s (46.24ms) | - | - | - |
 | `V3` | - | 1144 t/s (57.22s) | - | 58.5 t/s (37.77ms) | 58.0 t/s (42.39ms) | - | - | - |
+| `V5` (tail off) | - | 1109 t/s (65.09s) | - | 58.0 t/s (38.10ms) | 57.5 t/s (42.73ms) | - | - | - |
+| `V5` (`CPU_TAIL MAX=4 T=8`) | - | 1121 t/s (64.40s) | - | 66.8 t/s (33.07ms) | 67.3 t/s (36.49ms) | - | - | - |
+
+*`V5` skip-prefill `CPU_TAIL MAX=4 T=8`: prose **69.2 t/s (31.97ms)**, code **70.7 t/s (34.73ms)**; `CHECK=1` rel L2 `0.000e+00` across 13,111 rows, bit-exact greedy hashes `0a4be7345816a14e` / `53e0a72319cc05f1`.*

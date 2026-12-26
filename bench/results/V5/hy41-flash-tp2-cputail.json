@@ -1,0 +1,75 @@
+{
+  "version": "V5",
+  "model": "hy41-flash-tp2-cputail",
+  "served_name": "hy4.1-flash-cand-d-best",
+  "commit": "c9b68ef20",
+  "build_dir": "/mnt/gostar_data/radiance-builds/ml5-pp2",
+  "flags": {
+    "tp": 2,
+    "spec": 4,
+    "max_batched_tokens": 2048,
+    "ngram_placement": "disk",
+    "kv_wire": "bf16_exact",
+    "cpu_tail": true,
+    "env": {
+      "RADIANCE_CPU_TAIL": "1",
+      "RADIANCE_CPU_TAIL_MAX": "4",
+      "RADIANCE_CPU_TAIL_THREADS": "8"
+    },
+    "warmup_requests": 2
+  },
+  "memory": {
+    "arena_gib": 1.47,
+    "pinned_gib": 51.56
+  },
+  "prefill": {
+    "72k": {
+      "prompt_tokens": 72194,
+      "step_s": 64.402,
+      "step_tps": 1121.0,
+      "wall_s": 65.819
+    }
+  },
+  "decode_c1": {
+    "prose": {
+      "gen_tokens": 4096,
+      "decode_s": 61.284,
+      "tps": 66.8,
+      "steps": 1853,
+      "ms_step": 33.07,
+      "wall_s": 61.665,
+      "sha": "0a4be7345816a14e"
+    },
+    "code": {
+      "gen_tokens": 4096,
+      "decode_s": 60.821,
+      "tps": 67.3,
+      "steps": 1667,
+      "ms_step": 36.49,
+      "wall_s": 61.342,
+      "sha": "53e0a72319cc05f1"
+    },
+    "mean_tps": 67.1,
+    "mean_ms_step": 34.78
+  },
+  "decode_c1_skip_prefill": {
+    "prose": {
+      "tps": 69.2,
+      "ms_step": 31.97,
+      "sha": "0a4be7345816a14e"
+    },
+    "code": {
+      "tps": 70.7,
+      "ms_step": 34.73,
+      "sha": "53e0a72319cc05f1"
+    }
+  },
+  "check_mode": {
+    "max": 2,
+    "threads": 7,
+    "rows": 13111,
+    "rel_l2": 0.0,
+    "max_abs": 0.0,
+    "merge_timeouts": 0
+  }
+}
