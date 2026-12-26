@@ -1609,6 +1609,29 @@ TEST(museglimmer_ct_serves_an_iq4r_v4_trunk) {
                     CHECK_EQ(pstr(&o, "dtype"), std::string("i8a8h"));
                     CHECK_EQ(pint(&o, "group"), 128);
                 }
+            /* o_proj's gate+sigmoid+FWHT128+int8 producer is one gate_had_quant_i8g pass at
+             * group 128 feeding attn_out.q8 / attn_out.s8 directly. */
+            const int64_t qdim = 256 / world;
+            const rad_buf aq = (rad_buf)b_h(b, "attn_out.q8"),
+                          as = (rad_buf)b_h(b, "attn_out.s8");
+            REQUIRE(aq && as);
+            CHECK_EQ(count_op(b, "gate_had_quant_i8g"), 8);
+            CHECK_EQ(count_op(b, "had_quant_act_i8g"), 0);
+            CHECK_EQ(count_op(b, "act_mul"), 0);
+            for (const RecOp& o : b.ops) {
+                if (o.op == "gate_had_quant_i8g") {
+                    CHECK_EQ(pint(&o, "n"), qdim);
+                    CHECK_EQ(pint(&o, "group"), 128);
+                    CHECK_EQ(pstr(&o, "act"), std::string("sigmoid"));
+                    CHECK(in(o.reads, (rad_buf)b_h(b, "attn_gate")));
+                    CHECK(in(o.reads, (rad_buf)b_h(b, "attn_out")));
+                    REQUIRE_EQ(o.writes.size(), (size_t)2);
+                    CHECK(o.writes[0] == aq && o.writes[1] == as);
+                }
+            }
+            const RecOp* og = q_gemm_of(b, "blk.0.attn_output");
+            REQUIRE(og != nullptr);
+            CHECK(og->reads.size() >= 2 && og->reads[0] == aq && og->reads[1] == as);
             for (int pass = 0; pass < 2; ++pass) {
                 auto k = pass == 0 ? kit(b, { 1, 1, 1, 1 }, {}) : kit(b, {}, { 200 });
                 auto v = step_checked(b, k.get(), rank, world);
@@ -1616,9 +1639,67 @@ TEST(museglimmer_ct_serves_an_iq4r_v4_trunk) {
                 CHECK_EQ(count_issued(is, "gemm_nt_q"), 56);
                 CHECK_EQ(count_issued(is, "rmsnorm_had_quant_i8g"), 16);
                 CHECK_EQ(count_issued(is, "gated_had_quant_i8g"), 8);
+                CHECK_EQ(count_issued(is, "gate_had_quant_i8g"), 8);
+                CHECK_EQ(count_issued(is, "had_quant_act_i8g"), 0);
+                CHECK_EQ(count_issued(is, "act_mul"), 0);
+            }
+        }
+}
+
+/* Group-128 o_proj's fused gate+quantiser falls back to act_mul + had_quant_act_i8g when
+ * gate_had_quant_i8g is not loaded, and a plain BF16 o_proj beside group-128 rotated linears keeps
+ * its BF16 act_mul plane while rotated siblings fuse into gate_had_quant_i8g. */
+TEST(museglimmer_ct_group128_gate_quant_fallback_and_plain_o) {
+    for (int world : { 1, 2 }) {
+        {
+            RadBuilder b;
+            b.undeclared.insert("gate_had_quant_i8g");
+            b.encs = muse_iqr_v4_encs();
+            RadBuildCtx ctx = muse_ctx(world - 1, world);
+            REQUIRE_EQ(museglimmer_ct::declare(&b, muse_meta_iqr_v4().meta(), &ctx), RAD_OK);
+            CHECK_EQ(count_op(b, "gate_had_quant_i8g"), 0);
+            CHECK_EQ(count_op(b, "act_mul"), 8);
+            CHECK_EQ(count_op(b, "had_quant_act_i8g"), 8);
+            for (int pass = 0; pass < 2; ++pass) {
+                auto k = pass == 0 ? kit(b, { 1, 1, 1, 1 }, {}) : kit(b, {}, { 200 });
+                auto v = step_checked(b, k.get(), world - 1, world);
+                const auto is = issued_ops(b, *v[0]);
+                CHECK_EQ(count_issued(is, "gate_had_quant_i8g"), 0);
+                CHECK_EQ(count_issued(is, "act_mul"), 8);
                 CHECK_EQ(count_issued(is, "had_quant_act_i8g"), 8);
             }
         }
+        {
+            RadBuilder b;
+            b.encs_after_map = true;
+            std::vector<std::pair<std::string, RadEncoding>> encs = {
+                { "blk.2.attn_output.", rad_enc_plain(RAD_BF16) },
+            };
+            for (const auto& e : muse_iqr_v4_encs()) encs.push_back(e);
+            b.encs = encs;
+            RadBuildCtx ctx = muse_ctx(world - 1, world);
+            REQUIRE_EQ(museglimmer_ct::declare(&b, muse_meta_iqr_v4().meta(), &ctx), RAD_OK);
+            CHECK_EQ(count_op(b, "gate_had_quant_i8g"), 7);
+            CHECK_EQ(count_op(b, "act_mul"), 1);
+            CHECK_EQ(count_op(b, "had_quant_act_i8g"), 0);
+            const RecOp* po = nullptr;
+            for (const RecOp& o : b.ops)
+                if (o.op == "gemm_nt" && !o.w.empty() &&
+                    (int64_t)o.w[0] == w_h(b, "blk.2.attn_output.weight")) po = &o;
+            REQUIRE(po != nullptr);
+            CHECK(in(po->reads, (rad_buf)b_h(b, "attn_out")));
+            for (int pass = 0; pass < 2; ++pass) {
+                auto k = pass == 0 ? kit(b, { 1, 1, 1, 1 }, {}) : kit(b, {}, { 200 });
+                auto v = run_passes(b, museglimmer_ct::step, { k.get() }, world - 1, world);
+                CHECK_PASSES(b, v);
+                CHECK_LINT(b, v[0].get());
+                const auto is = issued_ops(b, *v[0]);
+                CHECK_EQ(count_issued(is, "gate_had_quant_i8g"), 7);
+                CHECK_EQ(count_issued(is, "act_mul"), 1);
+                CHECK_EQ(count_issued(is, "had_quant_act_i8g"), 0);
+            }
+        }
+    }
 }
 
 /* The IQ8R container at one rank and at two: every trunk linear gemm_nt_q at i8a8h, group 256, over

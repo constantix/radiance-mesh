@@ -156,7 +156,7 @@ struct Layer {
 
     rad_op op_norm = 0, op_qn = 0, op_kn = 0, op_rq = 0, op_rk = 0;
     rad_op op_qkv_store = 0, op_kv = 0, op_attn = 0, op_gate_mul = 0, op_sig = 0, op_mul = 0, op_ar = 0;
-    rad_op op_post = 0, op_add = 0;
+    rad_op op_post = 0, op_add = 0, op_gate_q = 0;
     rad_op op_fnorm = 0, op_act = 0, op_far = 0, op_fpost = 0, op_fadd = 0;
 
     /* The layer's calibration inputs (rad_calib_full.h): -1 where the run does not record it. */
@@ -437,8 +437,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_gu   = decl_b(b, nm.f("gate_up"),  g.act_dtype, {g.max_tok, 2 * g.n_ff});
     m.b_ffn  = decl_b(b, nm.f("ffn"),      g.act_dtype, {g.max_tok, g.n_ff});
     /* Rotated int8 pairs, one scale per row and `rot_group` columns. The two centered pre-norms
-     * can fuse normalization and quantisation; the gated product can fuse its quantiser. The
-     * attention gate/multiply stays BF16, so o_proj quantises that product separately. */
+     * can fuse normalization and quantisation; the gated product can fuse its quantiser. A
+     * group-128 rotated o_proj also takes the attention gate's sigmoid product through
+     * gate_had_quant_i8g (byte-identical to act_mul + had_quant_act_i8g); otherwise the attention
+     * gate/multiply stays BF16 and o_proj quantises that product itself. */
     if (m.rotated_i8) {
         m.a_h.x = m.b_h;
         RAD_ARCH_TRY(m.a_h.declare_qs(b, nm, g, "h", g.n_embd, 0, true, false, m.rot_group));
@@ -761,32 +763,58 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                RAD_NOWEIGHTS),
                            {m.b_k, m.b_v}, {});
 
-        /* out = attn * sigmoid(gate): fused act_mul when declared, otherwise sigmoid + mul. */
-        if (rad_op_declared(b, "act_mul")) {
-            lay.op_gate_mul = rw(b, RAD_OP_OPT(b, "act_mul",
-                                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", q_dim),
-                                             RAD_STR("act", "sigmoid"), RAD_STR("dtype", g.dtype)),
-                                  RAD_NOWEIGHTS),
-                                 {m.b_gate, m.b_attn}, {m.b_attn});
+        /* out = attn * sigmoid(gate). When o_proj reads a group-128 rotated int8 pair, fuse the
+         * gate, product, 128-wide Hadamard and int8 quantiser into one gate_had_quant_i8g pass
+         * (rounds sigmoid to bf16, product to bf16, then FWHT128 and quant_groups: byte-identical
+         * to act_mul + had_quant_act_i8g). The bf16 product is written only when calibration taps
+         * it. Otherwise out = attn * sigmoid(gate) in BF16 via act_mul (or sigmoid + mul). */
+        if ((lay.rot & kRotO) && m.rot_group == 128 && q_dim % m.rot_group == 0 &&
+            rad_op_declared(b, "gate_had_quant_i8g") &&
+            rad_op_declared(b, "had_quant_act_i8g")) {
+            rad_op gq = RAD_OP_OPT(b, "gate_had_quant_i8g",
+                                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", q_dim),
+                                              RAD_INT("group", m.rot_group),
+                                              RAD_STR("dtype", g.dtype),
+                                              RAD_STR("act", "sigmoid")),
+                                   RAD_NOWEIGHTS);
+            if (gq && rad_op_resolved(b, gq)) {
+                const rad_buf rd[2] = { m.b_gate, m.b_attn };
+                const rad_buf wr[3] = { m.a_attn.q8, m.a_attn.s8, m.b_attn };
+                rad_op_reads(b, gq, rd, 2);
+                rad_op_writes(b, gq, wr, m.calib.records(l) ? 3 : 2);
+                lay.op_gate_q = gq;
+            }
         }
-        if (!lay.op_gate_mul) {
-            lay.op_sig = rw(b, RAD_OP(b, "sigmoid",
-                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
-                                           RAD_INT("n", g.head_dim), RAD_STR("dtype", g.dtype)),
-                                RAD_NOWEIGHTS),
-                            {m.b_gate}, {m.b_gate});
-            lay.op_mul = rw(b, RAD_OP(b, "mul",
-                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", q_dim),
-                                           RAD_STR("dtype", g.dtype)),
-                                RAD_NOWEIGHTS),
-                            {m.b_attn, m.b_gate}, {m.b_attn});
+        if (!lay.op_gate_q) {
+            if (rad_op_declared(b, "act_mul")) {
+                lay.op_gate_mul = rw(b, RAD_OP_OPT(b, "act_mul",
+                                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", q_dim),
+                                                 RAD_STR("act", "sigmoid"), RAD_STR("dtype", g.dtype)),
+                                      RAD_NOWEIGHTS),
+                                     {m.b_gate, m.b_attn}, {m.b_attn});
+            }
+            if (!lay.op_gate_mul) {
+                lay.op_sig = rw(b, RAD_OP(b, "sigmoid",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
+                                               RAD_INT("n", g.head_dim), RAD_STR("dtype", g.dtype)),
+                                    RAD_NOWEIGHTS),
+                                {m.b_gate}, {m.b_gate});
+                lay.op_mul = rw(b, RAD_OP(b, "mul",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", q_dim),
+                                               RAD_STR("dtype", g.dtype)),
+                                    RAD_NOWEIGHTS),
+                                {m.b_attn, m.b_gate}, {m.b_attn});
+            }
         }
         const char* const src_o = nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l);
-        /* A rotated o_proj quantises its gated product into its int8 pair. */
-        if (lay.rot & kRotO)
+        /* A rotated o_proj quantises its gated product into its int8 pair (or already reads the
+         * pair gate_had_quant_i8g wrote above). */
+        if (lay.rot & kRotO) {
+            ActQ ao = m.a_attn;
+            if (lay.op_gate_q) ao.q8_fed = ao.q8_rot = true;
             RAD_ARCH_TRY(rot_linear(l, lay.ro, nm.f("blk.%d.attn_output", (int)l), {src_o},
-                                    g.n_embd, q_dim, RAD_SHARD_COL, m.a_attn, m.b_h, {}));
-        else
+                                    g.n_embd, q_dim, RAD_SHARD_COL, ao, m.b_h, {}));
+        } else
             RAD_ARCH_TRY(plain_linear(lay, 4, lay.lo, nm.f("blk.%d.attn_output", l), {src_o},
                                       g.n_embd, q_dim, RAD_SHARD_COL, l, m.b_attn, m.b_h));
 
@@ -1160,7 +1188,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     RAD_NONE, RAD_NONE,
                     praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                     brows(m.b_attn, T));
-        if (l.op_gate_mul) {
+        if (l.op_gate_q) {
+            RAD_ISSUE_N(c, l.op_gate_q, T, brows(m.b_gate, T), brows(m.b_attn, T),
+                        brows(m.a_attn.q8, T), brows(m.a_attn.s8, T),
+                        l.cs_o >= 0 ? brows(m.b_attn, T) : RAD_NONE);
+        } else if (l.op_gate_mul) {
             RAD_ISSUE(c, l.op_gate_mul, brows(m.b_gate, T), brows(m.b_attn, T), brows(m.b_attn, T));
         } else {
             RAD_ISSUE_N(c, l.op_sig, T * m.g.n_head, brows(m.b_gate, T), brows(m.b_gate, T));
