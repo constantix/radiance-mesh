@@ -481,6 +481,10 @@ int Builder::bind_layer_kv(int layer, rad_kvgroup g) {
  * constrains one. */
 int32_t Builder::find_kv_consumer(rad_kvgroup g) {
     if (kv_consumer_[g] >= 0) return kv_consumer_[g];
+    /* An explicit block size is authoritative: do not let declaration-order scanning claim an
+     * unrelated layer's op as this group's consumer and overwrite it. kv_block_size() returns the
+     * pinned value before consulting this function. */
+    if (prog_.kv_groups[g].block_size) return -1;
 
     for (int32_t i = kv_decl_at_[g]; i < (int32_t)prog_.ops.size(); ++i) {
         bool claimed = false;
@@ -568,6 +572,38 @@ int64_t Builder::kv_block_size(rad_kvgroup g) {
                             "block_size"
                           : "it resolved to no kernel at all, so there is no constraint to read");
     return 0;
+}
+
+int Builder::kv_group_set_block_size(rad_kvgroup h, int64_t block_size) {
+    if (finished_) {
+        err(RAD_E_STATE, "kv_group_set_block_size after declare finished");
+        return RAD_E_STATE;
+    }
+    if (h == 0 || h >= prog_.kv_groups.size()) {
+        err(RAD_E_INVAL, "kv_group_set_block_size: %u is not a declared KV group", (unsigned)h);
+        return RAD_E_INVAL;
+    }
+    if (block_size <= 0) {
+        err(RAD_E_INVAL, "kv group '%s': block_size %lld must be positive",
+            prog_.kv_groups[h].name.c_str(), (long long)block_size);
+        return RAD_E_INVAL;
+    }
+    KVGroupInfo& gi = prog_.kv_groups[h];
+    /* Paged groups only: per-sequence linear/conv state has no block size (kv_block_size warns
+     * and returns 0 for them). */
+    if (gi.decl.kind != RAD_KV_FULL && gi.decl.kind != RAD_KV_WINDOW &&
+        gi.decl.kind != RAD_KV_RING) {
+        err(RAD_E_INVAL, "kv group '%s': kv_group_set_block_size on a group that is not paged",
+            gi.name.c_str());
+        return RAD_E_INVAL;
+    }
+    if (gi.block_size && gi.block_size != block_size) {
+        err(RAD_E_INVAL, "kv group '%s': block_size already set to %lld, cannot change to %lld",
+            gi.name.c_str(), (long long)gi.block_size, (long long)block_size);
+        return RAD_E_INVAL;
+    }
+    gi.block_size = block_size;
+    return RAD_OK;
 }
 
 /* One layer's bytes of a paged group's block: what a kernel addressing one layer sees, and the
@@ -3378,6 +3414,11 @@ int rad_weight_row_order(RadBuilder* b, rad_weight w, const int32_t* order, int6
 int rad_expert_profile(RadBuilder* b, int layer, float* share, int64_t n) {
     if (!b) return RAD_E_INVAL;
     return B(b)->expert_profile(layer, share, n);
+}
+
+int rad_kv_group_set_block_size(RadBuilder* b, rad_kvgroup g, int64_t block_size) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->kv_group_set_block_size(g, block_size);
 }
 
 int rad_kv_group_zero(RadBuilder* b, rad_kvgroup g) {

@@ -655,9 +655,11 @@ typedef struct RadKVGroupDecl {
     int64_t  head_dim;
     int64_t  state_dim[2];    /* RAD_KV_LINEAR: the per-head state geometry, e.g. {128,128} */
     int64_t  conv_width;      /* RAD_KV_CONV */
-    /* Block size is not declared. It is taken from the resolved attention kernel's constraints at
-     * declare, so the core needs no edit when a kernel changes (spec §7.2). Read it back with
-     * rad_kv_block_size() after declaring the attention op that consumes this group. */
+    /* Block size is normally taken from the resolved attention kernel's constraints at declare,
+     * so the core needs no edit when a kernel changes (spec §7.2). A pipeline stage whose group
+     * declarations precede every layer may pin it with rad_kv_group_set_block_size() before the
+     * consumer op is declared; read it back with rad_kv_block_size() once set or after the
+     * attention op consumes this group. */
 } RadKVGroupDecl;
 
 /* The row of one token in one head of a paged group, in elements of its dtype. A paged group may
@@ -672,8 +674,14 @@ static inline int64_t rad_kv_group_row_elems(const RadKVGroupDecl* d) {
 
 /* `rad_kvgroup` is in rad_types.h with the other handles -- RadBufDecl above carries one. */
 rad_kvgroup rad_decl_kv_group(RadBuilder* b, const char* name, const RadKVGroupDecl* d);
-/* Valid only after the op that reads this group has been declared. 0 before that. */
+/* Valid once rad_kv_group_set_block_size() pinned the group or after the op that reads this group
+ * has been declared. 0 before either. */
 int64_t     rad_kv_block_size(RadBuilder* b, rad_kvgroup g);
+/* Pin a paged group's block size before its consumer op is declared. Positive values only; a
+ * second call must agree with the first. The consumer op's block_size and its resolved kernel's
+ * block_size constraint must agree with the pinned value. Additive export; RAD_ABI_VERSION does
+ * not move. */
+int         rad_kv_group_set_block_size(RadBuilder* b, rad_kvgroup g, int64_t block_size);
 /* Bytes one block of one layer of a paged group occupies: its pool slot's pitch and its host
  * mirror row's. 0 for a group that is not paged, or before the block size is known. Additive
  * export. */

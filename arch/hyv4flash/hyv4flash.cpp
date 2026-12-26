@@ -110,6 +110,9 @@ struct Model {
     rad_buf x0 = 0, dense_gu = 0, dense_ff = 0, dense_out = 0, final_hidden = 0, logit_input = 0,
             logits = 0;
     rad_kvgroup kv_sparse = 0, kv_sliding = 0, kv_index = 0, kv_tail = 0, kv_engram = 0;
+    /* First layer of each kind has validated its group's block size (rad_kv_block_size). Separate
+     * from the handle because pp>1 predeclares the groups before any layer. */
+    bool kv_sparse_seen = false, kv_sliding_seen = false, kv_index_seen = false;
     rad_weight token = 0, head = 0, final_gain = 0;
     rad_op embed = 0, op_stream = 0, op_norm = 0, op_gather = 0, op_head = 0;
     bool stream_hc_enter = false;
@@ -671,8 +674,11 @@ static std::string dfly_layers_str(const Dfly& d) {
 }
 
 /* ------------------------------------------------------------------ declare */
-/* The KV groups, each declared right before the first op that claims its block size (the first
- * op after a group that carries `block_size` binds it, rad_builder.cpp find_kv_consumer). */
+/* The KV groups: at m.pp <= 1 each is declared right before the first op that claims its block
+ * size (the first op after a group that carries `block_size` binds it, rad_builder.cpp
+ * find_kv_consumer). At m.pp > 1 every stage predeclares all of them in one fixed order and pins
+ * the paged groups' block sizes, because stages split the layer list and a group declared by the
+ * first layer would otherwise move with the stage's first layer kind. */
 static rad_kvgroup latent_group(RadBuilder* b, Names& nm, bool sliding, int64_t window,
                                 int64_t row, bool i8 = false, int64_t L = 0, int64_t R = 0) {
     RadKVGroupDecl d{};
@@ -689,6 +695,33 @@ static rad_kvgroup latent_group(RadBuilder* b, Names& nm, bool sliding, int64_t 
     d.n_head_kv = 1;
     d.head_dim = row / 2;
     return rad_decl_kv_group(b, nm.f(sliding ? "kv_latent_sliding" : "kv_latent_sparse"), &d);
+}
+
+static rad_kvgroup index_tail_group(RadBuilder* b, Names& nm, const Shape& s, int64_t ring) {
+    RadKVGroupDecl d{};
+    d.kind = RAD_KV_LINEAR;
+    d.dtype = RAD_BF16;
+    d.n_head_kv = 1;
+    d.state_dim[0] = ring;
+    d.state_dim[1] = s.ix_dim;
+    return rad_decl_kv_group(b, nm.f("kv_index_tail"), &d);
+}
+
+static rad_kvgroup index_keys_group(RadBuilder* b, Names& nm, const Shape& s) {
+    /* One pooled key of ix_dim a page of four token slots: four rows of ix_dim / 4, K and V
+     * halves of ix_dim / 8 each. */
+    RadKVGroupDecl d{};
+    d.kind = RAD_KV_FULL;
+    d.dtype = RAD_BF16;
+    d.n_head_kv = 1;
+    d.head_dim = s.ix_dim / 8;
+    if (s.ix_fp8) {
+        /* dsa_pool's packed page: 128 E4M3 (or int8) codes and the f32 scale, four rows of
+         * 34 bytes (GLM's kv_dsa_index). */
+        d.dtype = RAD_U8;
+        d.head_dim = 17;
+    }
+    return rad_decl_kv_group(b, nm.f("kv_index_keys"), &d);
 }
 
 static int buffers(RadBuilder* b, Model& m) {
@@ -815,7 +848,9 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeQ::Src* msrc,
     /* The layer's latent group, declared before its first store; a sparse layer's indexer
      * groups before the first pool. */
     rad_kvgroup& kv = lay.sliding ? m.kv_sliding : m.kv_sparse;
-    const bool first_kv = !kv;
+    bool& kv_seen = lay.sliding ? m.kv_sliding_seen : m.kv_sparse_seen;
+    const bool first_kv = !kv_seen;
+    kv_seen = true;
     const AttnGeom& a = s.local(lay.sliding);
     if (!kv) kv = latent_group(b, nm, lay.sliding, s.window, s.kv_lora + a.qk_rope, s.kv_i8,
                                s.kv_lora, a.qk_rope);
@@ -834,31 +869,13 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeQ::Src* msrc,
                                   block, ap, first_kv, in_codes));
     if (!lay.sliding) {
         if (!m.kv_tail) {
-            RadKVGroupDecl d{};
-            d.kind = RAD_KV_LINEAR;
-            d.dtype = RAD_BF16;
-            d.n_head_kv = 1;
-            d.state_dim[0] = m.iw.ring;
-            d.state_dim[1] = s.ix_dim;
-            m.kv_tail = rad_decl_kv_group(b, nm.f("kv_index_tail"), &d);
+            m.kv_tail = index_tail_group(b, nm, s, m.iw.ring);
             if (!m.kv_tail) return RAD_E_INVAL;
         }
-        const bool first_ix = !m.kv_index;
+        const bool first_ix = !m.kv_index_seen;
+        m.kv_index_seen = true;
         if (!m.kv_index) {
-            /* One pooled key of ix_dim a page of four token slots: four rows of ix_dim / 4,
-             * K and V halves of ix_dim / 8 each. */
-            RadKVGroupDecl d{};
-            d.kind = RAD_KV_FULL;
-            d.dtype = RAD_BF16;
-            d.n_head_kv = 1;
-            d.head_dim = s.ix_dim / 8;
-            if (s.ix_fp8) {
-                /* dsa_pool's packed page: 128 E4M3 (or int8) codes and the f32 scale, four rows of
-                 * 34 bytes (GLM's kv_dsa_index). */
-                d.dtype = RAD_U8;
-                d.head_dim = 17;
-            }
-            m.kv_index = rad_decl_kv_group(b, nm.f("kv_index_keys"), &d);
+            m.kv_index = index_keys_group(b, nm, s);
             if (!m.kv_index) return RAD_E_INVAL;
             /* The scorer reads every group of the history every step: resident. */
             RAD_ARCH_TRY(rad_kv_group_dense_read(b, m.kv_index));
@@ -1238,6 +1255,43 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (s.engram_pad < 0) return refuse("the config has Engram layers and no engram_pad_id");
     }
     RAD_ARCH_TRY(m.calib.begin(b, nm, g, ctx, s, m.mw.lat.x));
+    if (m.pp > 1) {
+        /* Every pipeline stage declares the same groups in the same order with the same paged
+         * block sizes, before any layer op can be bound to the wrong group by find_kv_consumer. */
+        bool model_sparse = false, model_sliding = false;
+        for (int l = 0; l < (int)s.n_layer; ++l)
+            (s.is_sliding[(size_t)l] ? model_sliding : model_sparse) = true;
+        if (model_sparse) {
+            if (!m.kv_sparse) {
+                const AttnGeom& asp = s.local(false);
+                m.kv_sparse = latent_group(b, nm, false, s.window, s.kv_lora + asp.qk_rope,
+                                           s.kv_i8, s.kv_lora, asp.qk_rope);
+                if (!m.kv_sparse) return RAD_E_INVAL;
+            }
+            RAD_ARCH_TRY(rad_kv_group_set_block_size(b, m.kv_sparse, s.ix_pool));
+        }
+        if (model_sliding) {
+            if (!m.kv_sliding) {
+                const AttnGeom& asl = s.local(true);
+                m.kv_sliding = latent_group(b, nm, true, s.window, s.kv_lora + asl.qk_rope,
+                                            s.kv_i8, s.kv_lora, asl.qk_rope);
+                if (!m.kv_sliding) return RAD_E_INVAL;
+            }
+            RAD_ARCH_TRY(rad_kv_group_set_block_size(b, m.kv_sliding, (int64_t)RAD_KV_BLOCK));
+        }
+        if (model_sparse) {
+            if (!m.kv_tail) {
+                m.kv_tail = index_tail_group(b, nm, s, s.ix_pool + g.max_spec);
+                if (!m.kv_tail) return RAD_E_INVAL;
+            }
+            if (!m.kv_index) {
+                m.kv_index = index_keys_group(b, nm, s);
+                if (!m.kv_index) return RAD_E_INVAL;
+                RAD_ARCH_TRY(rad_kv_group_dense_read(b, m.kv_index));
+            }
+            RAD_ARCH_TRY(rad_kv_group_set_block_size(b, m.kv_index, s.ix_pool));
+        }
+    }
     m.engrams.resize(s.engram_layers.size());
     m.layers.resize((size_t)(m.hi - m.lo));
     for (int l = m.lo; l < m.hi; ++l)

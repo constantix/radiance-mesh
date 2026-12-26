@@ -881,6 +881,59 @@ TEST(kv_block_size_comes_off_the_kernel) {
     CHECK_EQ((int)gi.layers.size(), 2);
 }
 
+TEST(kv_block_size_can_be_pinned_before_the_consumer) {
+    NEED_PLUGIN(reg)
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        rad_kvgroup g = decl_kv_full(b);
+        CHECK_OK(rad_kv_group_set_block_size(&b, g, 16));
+        CHECK_EQ(b.kv_block_size(g), 16);
+        decl_t_attn(b);
+        CHECK_EQ(b.kv_block_size(g), 16);
+        CHECK_OK(b.bind_layer_kv(0, g));
+        CHECK_OK(b.bind_layer_kv(1, g));
+        CHECK_OK(b.finish());
+        CHECK_EQ(b.program().kv_groups[g].block_size, 16);
+        CHECK_EQ(rad_kv_group_set_block_size(&b, g, 16), (int)RAD_E_STATE);
+    }
+    {
+        /* A neighboring layer's attention op (declared block_size 16) does not overwrite the pin. */
+        Builder b(reg, make_meta(), make_ctx());
+        rad_kvgroup g = decl_kv_full(b);
+        CHECK_OK(rad_kv_group_set_block_size(&b, g, 4));
+        CHECK_EQ(b.kv_block_size(g), 4);
+        decl_t_attn(b);
+        CHECK_EQ(b.kv_block_size(g), 4);
+    }
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        rad_kvgroup g = decl_kv_full(b);
+        CHECK_EQ(rad_kv_group_set_block_size(nullptr, g, 16), (int)RAD_E_INVAL);
+        CHECK_EQ(rad_kv_group_set_block_size(&b, 0, 16), (int)RAD_E_INVAL);
+        CHECK_EQ(rad_kv_group_set_block_size(&b, 7, 16), (int)RAD_E_INVAL);
+        CHECK_EQ(rad_kv_group_set_block_size(&b, g, 0), (int)RAD_E_INVAL);
+        CHECK_EQ(rad_kv_group_set_block_size(&b, g, -1), (int)RAD_E_INVAL);
+    }
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        rad_kvgroup g = decl_kv_full(b);
+        CHECK_OK(rad_kv_group_set_block_size(&b, g, 16));
+        CHECK_EQ(rad_kv_group_set_block_size(&b, g, 8), (int)RAD_E_INVAL);
+        CHECK_EQ(b.program().kv_groups[g].block_size, 16);
+    }
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        RadKVGroupDecl ld{};
+        ld.kind = RAD_KV_LINEAR;
+        ld.dtype = RAD_F32;
+        ld.n_head_kv = 4;
+        ld.state_dim[0] = 16;
+        ld.state_dim[1] = 16;
+        const rad_kvgroup gl = b.decl_kv_group("kv_linear", &ld);
+        CHECK_EQ(rad_kv_group_set_block_size(&b, gl, 4), (int)RAD_E_INVAL);
+    }
+}
+
 TEST(glm_index_cache_pages_are_sized_by_the_real_pool_consumer) {
     Registry reg;
     REQUIRE_EQ(reg.load_dir(home() + "/kernels", { "libref" }), RAD_OK);
