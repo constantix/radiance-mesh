@@ -207,7 +207,24 @@ struct Model {
     Dflash2     df2{};
     Dflash2::Wire df2w{};
     MuseTaps    taps{};
-    rad_kvgroup kv_draft = 0;
+    rad_kvgroup kv_draft = 0, kv_draft_full = 0;
+
+    /* --pp: this stage's slice of the model. Stage 0 (m.first) owns the embedding, vision tower
+     * and scatter and layers [0, split0); the last stage (m.last) owns layers [split0, n_layer),
+     * the output head, sampler and the DFlash2 drafter. m.layers holds [m.lo, m.hi) only, while
+     * KV layer ids, taps and weight names always use absolute layer ids m.lo + li. */
+    int  pp = 1, stage = 0, lo = 0, hi = 0, split0 = 0;
+    bool first = true, last = true;
+
+    /* Cross-stage handoff: residual b_x on every trunk pass, and the stage-0 tap columns packed
+     * into tap_tx of width max(tap_k, 2) * E (so r4d_p2p's (link, slot_bytes) rendezvous key never
+     * collides with the residual's width E, even at tap_k == 1). tap_pack_tap[s] is the draft_src
+     * tap index packed into handoff slot s, so unsorted target_layer_ids also map correctly. */
+    rad_op  op_p2p_send = 0, op_p2p_recv = 0;
+    rad_op  op_tap_send = 0, op_tap_recv = 0, op_tap_copy = 0;
+    rad_buf tap_tx = 0, tap_rx = 0;
+    int     tap_k = 0, tap_pack_tap[MuseTaps::MAX_TAPS] = {};
+    int64_t tap_w = 0;
 
     std::vector<Layer> layers;
 
@@ -228,7 +245,30 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     Model& m = g_model[rad_build_slot(ctx)];
     m = Model{};
     m.nm = Names(ctx->scope);
-    RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16));
+
+    /* --pp: only two stages are supported (PP2 x TP2 on museglimmer). rad_build_pp_size falls back
+     * to 1 when world_size is not divisible by pp_size (or dp_attn is set), so also refuse an
+     * explicit ctx->pp_size > 1 that did not resolve to pp == 2 rather than silently building TP. */
+    const int pp = rad_build_pp_size(ctx);
+    if ((ctx->pp_size > 1 && (ctx->pp_size != 2 || pp != 2)) || pp > 2) {
+        fprintf(stderr, "radiance: museglimmer: --pp %d: this plugin pipelines over two stages\n",
+                ctx->pp_size > 1 ? ctx->pp_size : pp);
+        return RAD_E_UNSUPPORTED;
+    }
+    RadBuildCtx gctx = *ctx;
+    m.pp    = pp;
+    m.stage = pp > 1 ? rad_build_pp_stage(ctx) : 0;
+    m.first = (m.stage == 0);
+    m.last  = (m.stage == pp - 1);
+    if (pp > 1) {
+        gctx.world_size = rad_build_tp_inner(ctx);
+        if (gctx.world_size <= 0) {
+            fprintf(stderr, "radiance: museglimmer: --pp %d leaves no TP ranks per stage\n", pp);
+            return RAD_E_UNSUPPORTED;
+        }
+        gctx.rank = ctx->rank % gctx.world_size;
+    }
+    RAD_ARCH_TRY(geom_from(m.g, meta, &gctx, "bf16", RAD_BF16));
 
     /* A routed model is not this family. */
     if (meta->n_expert > 0) {
@@ -239,6 +279,30 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     Geom&  g  = m.g;
     Names& nm = m.nm;
+
+    m.lo = 0;
+    m.hi = (int)g.n_layer;
+    if (m.pp > 1) {
+        int split0 = (int)g.n_layer / 2;
+        if (ctx->pp_split0 != 0 || ctx->pp_split1 != 0) {
+            if (ctx->pp_split0 + ctx->pp_split1 != (int)g.n_layer || ctx->pp_split0 < 1 ||
+                ctx->pp_split0 >= (int)g.n_layer) {
+                fprintf(stderr, "radiance: museglimmer: --pp-split %d,%d does not split the "
+                                "model's %lld layers\n", ctx->pp_split0, ctx->pp_split1,
+                        (long long)g.n_layer);
+                return RAD_E_INVAL;
+            }
+            split0 = ctx->pp_split0;
+        }
+        if (split0 <= 0 || split0 >= (int)g.n_layer) {
+            fprintf(stderr, "radiance: museglimmer: --pp-split: stage 0's %d layers must split "
+                            "the model's %lld layers\n", split0, (long long)g.n_layer);
+            return RAD_E_INVAL;
+        }
+        m.split0 = split0;
+        m.lo     = m.first ? 0 : split0;
+        m.hi     = m.first ? split0 : (int)g.n_layer;
+    }
 
     /* ---- the family's own config. Everything that changes the mathematics is required or read
      * from the family defaults the reference config class states; a wrong default yields fluent
@@ -338,8 +402,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int64_t q_dim  = g.q_dim();
     const int64_t kv_dim = g.kv_dim();
 
+    const bool drafter_served = (ctx->max_spec > 0 && m.taps.read(meta, g.n_layer) > 0);
+    if (m.pp > 1 && drafter_served && !muse_draft_is_dflash2(meta)) {
+        fprintf(stderr, "radiance: museglimmer: --pp 2 serves the DFlash2 drafter only; this "
+                        "container's draft head is not DFlash2\n");
+        return RAD_E_UNSUPPORTED;
+    }
+
     /* ---- two KV groups (spec §7.2): the sliding layers' pool recycles blocks below the window,
-     * the full layers' does not. A group with no bound layers is a declare error. */
+     * the full layers' does not. A group with no bound layers is a declare error. Under --pp
+     * predeclare every group on every rank in the fixed order (kv_sliding, kv_full, then
+     * mirrored kv_draft when drafter served) and pin RAD_KV_BLOCK on each so the resolved page
+     * geometry never depends on which layer kind happens to sit on a stage first. */
     const uint32_t kvdt = rad_kv_cache_dtype(ctx, RAD_BF16);
     RadKVGroupDecl sd{};
     sd.kind      = RAD_KV_WINDOW;
@@ -359,20 +433,31 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         fprintf(stderr, "radiance: museglimmer: a KV group failed to declare\n");
         return RAD_E_INVAL;
     }
+    if (m.pp > 1) {
+        RAD_ARCH_TRY(rad_kv_group_set_block_size(b, m.kv_win, RAD_KV_BLOCK));
+        RAD_ARCH_TRY(rad_kv_group_set_block_size(b, m.kv_full, RAD_KV_BLOCK));
+        if (drafter_served) {
+            RAD_ARCH_TRY(mirror_drafter_kv_group(b, nm, ctx, g, meta, (int)g.n_layer,
+                                                /*kv_repl_ok=*/true, /*repl_layers=*/false,
+                                                &m.kv_draft, &m.kv_draft_full, nullptr));
+        }
+    }
 
-    /* ---- the trunk's form, read from layer 0's q projection before any activation is declared:
-     * IQ8R and computed-trellis IQR activations carry an int8 code pair. The probe maps layer 0's
-     * q weight, so neither linear maps it again. */
+    /* ---- the trunk's form, read from the stage's first layer's q projection before any
+     * activation is declared: IQ8R and computed-trellis IQR activations carry an int8 code pair.
+     * The probe maps that layer's q weight, so neither linear maps it again. */
     const char* const pre = "model.language_model.layers";
-    m.layers.resize((size_t)g.n_layer);
-    RAD_ARCH_TRY(m.layers[0].rq.probe(b, nm, g, nm.f("blk.0.attn_q"),
-                                      { nm.ckpt("%s.0.self_attn.q_proj.weight", pre) }));
+    m.layers.resize((size_t)(m.hi - m.lo));
+    const int l0 = (int)m.lo;
+    RAD_ARCH_TRY(m.layers[0].rq.probe(b, nm, g, nm.f("blk.%d.attn_q", l0),
+                                      { nm.ckpt("%s.%lld.self_attn.q_proj.weight", pre,
+                                                (long long)l0) }));
     m.layers[0].premap = kRotQ;
     /* Make linear i of layer l's name map, once. rad_weight_encoding answers a name only after
      * its map (in rad-convert the recipe is matched through it), so the trunk probe and rot_mask
-     * map each linear before they ask; the declares then pass no sources for it. */
+     * map each linear before they ask; the declares then pass no sources for it. l is absolute. */
     auto premap = [&](int l, int i) -> int {
-        Layer& ly = m.layers[(size_t)l];
+        Layer& ly = m.layers[(size_t)(l - m.lo)];
         const uint8_t bit = (uint8_t)(1u << i);
         if (ly.premap & bit) return RAD_OK;
         static const char* const kSrc[7] = { "self_attn.q_proj", "self_attn.gate_proj",
@@ -388,7 +473,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ly.premap |= bit;
         return RAD_OK;
     };
-    for (int l = 0; l < g.n_layer && !m.rotated_i8; ++l)
+    for (int l = (int)m.lo; l < (int)m.hi && !m.rotated_i8; ++l)
         for (int ti = 0; ti < 7; ++ti) {
             const char* t = kTrunkLinear[ti];
             RAD_ARCH_TRY(premap(l, ti));
@@ -453,67 +538,93 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.a_ffn.q8_fed = m.a_ffn.q8_rot = rad_op_declared(b, "gated_had_quant_i8g") != 0;
     }
     /* The lm_head runs over the sampled rows only (RadBatch::out_ids), not the whole step. */
-    m.b_hout   = decl_b(b, nm.f("h_out"),   g.act_dtype, {g.max_logit_rows, g.n_embd});
-    m.b_logits = decl_b(b, nm.f("logits"),  RAD_F32,     {g.max_logit_rows, g.n_vocab});
-    RAD_ARCH_TRY(rad_declare_logits(b, m.b_logits));
-
-    /* ---- the drafter's taps, declared before the trunk's layers: the buffer planner takes
-     * lifetimes in declaration order (see the bf16 plugin's note). */
-    if (ctx->max_spec > 0 && m.taps.read(meta, g.n_layer) > 0) {
-        RAD_ARCH_TRY(m.taps.declare(b, nm, g, g.max_tok, m.b_x, g.act_dtype));
-        if (m.taps.n <= 0) {
-            fprintf(stderr, "radiance: museglimmer: the container carries a drafter whose "
-                            "draft.target_layer_ids name no layer of this %lld-layer trunk\n",
-                    (long long)g.n_layer);
-            return RAD_E_INVAL;
-        }
+    if (m.last) {
+        m.b_hout   = decl_b(b, nm.f("h_out"),   g.act_dtype, {g.max_logit_rows, g.n_embd});
+        m.b_logits = decl_b(b, nm.f("logits"),  RAD_F32,     {g.max_logit_rows, g.n_vocab});
+        RAD_ARCH_TRY(rad_declare_logits(b, m.b_logits));
     }
 
+    /* ---- the drafter's taps, declared before the trunk's layers on every stage that can own
+     * tapped layers: the buffer planner takes lifetimes in declaration order. Under --pp the
+     * last stage needs draft_src live from here through its DFlash2 context pass so stage-0's
+     * tap columns can be unpacked into it after stage-1's layers run. */
+    if (m.taps.n > 0) {
+        RAD_ARCH_TRY(m.taps.declare(b, nm, g, g.max_tok, m.b_x, g.act_dtype));
+    }
+    if (m.pp > 1 && m.taps.n > 0) {
+        m.tap_k = 0;
+        for (int t = 0; t < m.taps.n; ++t)
+            if (m.taps.layer[t] < m.split0) m.tap_pack_tap[m.tap_k++] = t;
+        m.tap_w = m.tap_k > 0 ? (int64_t)std::max(m.tap_k, 2) * g.n_embd : 0;
+    }
 
     /* ---- vocabulary edges, both row-sharded. The 30B does not tie its head; the second source
-     * serves family members that do, first present wins. */
-    RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"),
-                          nm.ckpt("model.language_model.embed_tokens.weight")));
-    RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"),
-                          nm.ckpt("model.language_model.norm.weight")));
-    RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("lm_head.weight"),
+     * serves family members that do, first present wins. Under --pp stage 0 owns the embedding,
+     * stage 1 owns the head and also holds token_embd when the DFlash2 drafter embeds draft
+     * tokens through the target's table. */
+    const bool want_tok = m.first || (m.last && m.taps.n > 0);
+    if (want_tok)
+        RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"),
                               nm.ckpt("model.language_model.embed_tokens.weight")));
+    if (m.last) {
+        RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"),
+                              nm.ckpt("model.language_model.norm.weight")));
+        RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("lm_head.weight"),
+                                  nm.ckpt("model.language_model.embed_tokens.weight")));
+    }
 
-    m.w_tok = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
-                     RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
-    /* A plain RMSNorm with a gain: declared at f32, cast at load, read with wadd 0. */
-    m.w_out_norm = decl_w(b, nm.f("output_norm.weight"), RAD_F32, {g.n_embd},
-                          RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
-    m.w_lm_head  = decl_w(b, nm.f("output.weight"),
-                          weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
-                          {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    if (want_tok)
+        m.w_tok = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
+                         RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    if (m.last) {
+        /* A plain RMSNorm with a gain: declared at f32, cast at load, read with wadd 0. */
+        m.w_out_norm = decl_w(b, nm.f("output_norm.weight"), RAD_F32, {g.n_embd},
+                              RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
+        m.w_lm_head  = decl_w(b, nm.f("output.weight"),
+                              weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
+                              {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    }
 
-    m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
-                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", g.n_embd),
-                                   RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
-                                   RAD_INT("vocab_offset", g.vocab_off)),
-                        RAD_WEIGHTS(m.w_tok)),
-                    {}, {m.b_x});
-    if (g.world > 1)
-        m.op_embed_ar = decl_all_reduce_exact(b, g, m.b_x);
-    /* The embedding norm, after the vocabulary shard's reduction: a weightless RMS norm at
-     * rms_norm_eps, in place. Weightless because MuseGlimmerTextNormedEmbedding has no gain. */
-    m.op_embed_norm = rw(b, RAD_OP(b, "rmsnorm",
-                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
-                                        RAD_F64("eps", g.eps), RAD_STR("dtype", g.dtype)),
-                             RAD_NOWEIGHTS),
-                         {m.b_x}, {m.b_x});
+    if (m.first) {
+        m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", g.n_embd),
+                                       RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
+                                       RAD_INT("vocab_offset", g.vocab_off)),
+                            RAD_WEIGHTS(m.w_tok)),
+                        {}, {m.b_x});
+        if (g.world > 1)
+            m.op_embed_ar = decl_all_reduce_exact(b, g, m.b_x);
+        /* The embedding norm, after the vocabulary shard's reduction: a weightless RMS norm at
+         * rms_norm_eps, in place. Weightless because MuseGlimmerTextNormedEmbedding has no gain. */
+        m.op_embed_norm = rw(b, RAD_OP(b, "rmsnorm",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                            RAD_F64("eps", g.eps), RAD_STR("dtype", g.dtype)),
+                                 RAD_NOWEIGHTS),
+                             {m.b_x}, {m.b_x});
+    }
 
     /* The encoder's rows overwrite the lookup before its reduction (as rad_block_vit.h's
-     * MediaRows): declared only when the tower is served, issued on the passes that carry rows,
-     * so the reduction counts each row once. */
-    m.media = MuseTower::present(meta) && ctx->max_enc_patches > 0;
+     * MediaRows): declared only on the first stage when the tower is served, issued on the passes
+     * that carry rows, so the reduction counts each row once. */
+    m.media = m.first && MuseTower::present(meta) && ctx->max_enc_patches > 0;
     if (m.media)
         m.op_media_rows = rw(b, RAD_OP(b, "scatter_rows",
                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
                                          RAD_STR("dtype", g.dtype)),
                               RAD_NOWEIGHTS),
                           {m.b_x}, {m.b_x});
+
+    /* A later stage's residual arrives from the stage before (its rank of equal local TP rank). */
+    if (!m.first) {
+        m.op_p2p_recv = rw(b, RAD_OP(b, "p2p_recv",
+                                     RAD_PARAMS(RAD_INT("world_size", 2),
+                                                RAD_RANGE("M", 1, g.max_tok),
+                                                RAD_INT("n", g.n_embd),
+                                                RAD_STR("dtype", g.dtype)),
+                                     RAD_NOWEIGHTS),
+                           {}, {m.b_x});
+        if (!m.op_p2p_recv) return RAD_E_INVAL;
+    }
 
     /* ---- calibration: the widest split input bounds the Hessian's width. */
     RAD_ARCH_TRY(m.calib.begin(b, nm, g, ctx, g.n_layer,
@@ -586,8 +697,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     Geom gn = g;
     gn.wadd = 1.0f;
 
-    for (int l = 0; l < g.n_layer; ++l) {
-        Layer&   lay  = m.layers[(size_t)l];
+    for (int l = (int)m.lo; l < (int)m.hi; ++l) {
+        Layer&   lay  = m.layers[(size_t)(l - m.lo)];
         lay.full     = full[(size_t)l];
         lay.rope     = theta[(size_t)l] > 0.0f;
         RAD_ARCH_TRY(rot_mask(l, &lay.rot));
@@ -934,11 +1045,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         bool ok = true, any = false;
         for (size_t li = 0; li < m.layers.size(); ++li) {
             Layer& lay = m.layers[li];
+            const int al = (int)m.lo + (int)li;
             const bool last_layer = (li + 1 == m.layers.size());
             const bool next_ma = !last_layer && ((m.layers[li + 1].rot & kRotIn) == kRotIn);
             if (lay.rot & kRotGU) {
-                /* If the next consumer of b_x is unfused (last layer or next layer cannot fuse
-                 * j_ma), gather full residual (sp=2). */
+                /* If the next consumer of b_x is unfused (last local layer -- including a stage
+                 * boundary under --pp -- or next layer cannot fuse j_ma), gather full residual. */
                 RAD_ARCH_TRY(lay.j_am.declare(b, g, m.post_eps, m.b_h, m.b_x, lay.w_fnorm,
                                               lay.w_post, m.a_h, max_rows,
                                               last_layer || !next_ma, allow_sp));
@@ -948,7 +1060,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (next_ma) {
                 bool tapped = false;
                 for (int t = 0; t < m.taps.n; ++t)
-                    if (m.taps.layer[t] == (int)li) tapped = true;
+                    if (m.taps.layer[t] == al) tapped = true;
                 const bool next_am = (m.layers[li + 1].rot & kRotGU) != 0;
                 RAD_ARCH_TRY(lay.j_ma.declare(b, g, m.post_eps, m.b_h, m.b_x,
                                               m.layers[li + 1].w_norm, lay.w_fpost, m.a_h, max_rows,
@@ -960,44 +1072,101 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.fuse_junc = ok && any;
     }
 
-    /* ---- the head. The final norm is a plain RMSNorm (wadd 0) that also carries the logits'
-     * pre-scale: its output feeds only the head, so mult here is logits * output_multiplier
-     * exactly. */
-    m.op_final_norm = rw(b, RAD_OP(b, "rmsnorm",
-                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
-                                        RAD_F64("eps", g.eps), RAD_F64("wadd", 0.0),
-                                        RAD_F64("mult", (double)m.out_mult), RAD_STR("dtype", g.dtype)),
-                             RAD_WEIGHTS(m.w_out_norm)),
-                         {m.b_x}, {m.b_h});
-    if (m.calib.on && m.calib.hi == g.n_layer) {
-        m.cs_head = (int)m.calib.sites.size();
-        RAD_ARCH_TRY(m.calib.site(b, g, -1, "lm_head.input", "lm_head", m.b_h, g.n_embd, g.n_embd));
+    /* Under --pp both stages must declare identical KV group layer counts so n_blocks/n_states
+     * (and snapshot layer counts) match on every rank: bind unused dummy layer ids (far past
+     * both trunk ids and drafter ids, never issued in kv_cache) on whichever group is shorter.
+     * This also keeps every group non-empty even on extreme splits like 3,49. */
+    if (m.pp > 1) {
+        int win0 = 0, full0 = 0, win1 = 0, full1 = 0;
+        for (int l = 0; l < (int)g.n_layer; ++l) {
+            if (l < m.split0) (full[l] ? full0 : win0)++;
+            else              (full[l] ? full1 : win1)++;
+        }
+        const int tgt_win = std::max(win0, win1), tgt_full = std::max(full0, full1);
+        const int my_win = m.first ? win0 : win1, my_full = m.first ? full0 : full1;
+        for (int k = my_win; k < tgt_win; ++k)
+            RAD_ARCH_TRY(rad_bind_layer_kv(b, 100000 + k, m.kv_win));
+        for (int k = my_full; k < tgt_full; ++k)
+            RAD_ARCH_TRY(rad_bind_layer_kv(b, 110000 + k, m.kv_full));
     }
 
-    m.op_gather = rw(b, RAD_OP(b, "gather_rows",
-                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", g.n_embd),
-                                    RAD_STR("dtype", g.dtype)),
-                         RAD_NOWEIGHTS),
-                     {m.b_h}, {m.b_hout});
-    m.op_logits = rw(b, RAD_OP(b, "logits_gemm",
-                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                    RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", g.n_embd),
-                                    RAD_STR("dtype", g.dtype)),
-                         RAD_WEIGHTS(m.w_lm_head)),
-                     {m.b_hout}, {m.b_logits});
-    /* cap * tanh(x / cap) over the f32 logits, after the pre-scale. */
-    if (m.softcap > 0.0f) {
-        m.op_cap = rw(b, RAD_OP(b, "logit_softcap",
-                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                     RAD_INT("n", g.n_vocab), RAD_F64("cap", (double)m.softcap),
-                                     RAD_STR("dtype", "f32")),
-                          RAD_NOWEIGHTS),
-                      {m.b_logits}, {m.b_logits});
-        if (!m.op_cap)
-            rad_note(b, "warning: no kernel serves `logit_softcap` (load libr4d or libavx), so "
-                        "the logits skip %g * tanh(x / %g): greedy output is unchanged, sampled "
-                        "output draws from a sharper distribution", (double)m.softcap,
-                    (double)m.softcap);
+    /* Cross-stage P2P and DFlash2 tap handoff declarations. Both stages agree on m.tap_k (computed
+     * from the global tap list and split0), so stage 0 sends the tap message iff stage 1 receives
+     * it, and the tap width m.tap_w != g.n_embd keeps r4d_p2p rendezvous keys distinct. */
+    if (!m.last) {
+        m.op_p2p_send = rw(b, RAD_OP(b, "p2p_send",
+                                     RAD_PARAMS(RAD_INT("world_size", 2),
+                                                RAD_RANGE("M", 1, g.max_tok),
+                                                RAD_INT("n", g.n_embd),
+                                                RAD_STR("dtype", g.dtype)),
+                                     RAD_NOWEIGHTS),
+                           {m.b_x}, {});
+        if (!m.op_p2p_send) return RAD_E_INVAL;
+        if (m.tap_k > 0) {
+            m.tap_tx = decl_b(b, nm.f("tap_tx"), RAD_BF16, {g.max_tok, m.tap_w});
+            m.op_tap_copy = cast_op(b, g.max_tok, g.n_embd, "bf16", "bf16", m.taps.src, m.tap_tx);
+            m.op_tap_send = rw(b, RAD_OP(b, "p2p_send",
+                                         RAD_PARAMS(RAD_INT("world_size", 2),
+                                                    RAD_RANGE("M", 1, g.max_tok),
+                                                    RAD_INT("n", m.tap_w),
+                                                    RAD_STR("dtype", g.dtype)),
+                                         RAD_NOWEIGHTS),
+                               {m.tap_tx}, {});
+            if (!m.tap_tx || !m.op_tap_copy || !m.op_tap_send) return RAD_E_INVAL;
+        }
+    } else if (!m.first && m.tap_k > 0) {
+        m.tap_rx = decl_b(b, nm.f("tap_rx"), RAD_BF16, {g.max_tok, m.tap_w});
+        m.op_tap_recv = rw(b, RAD_OP(b, "p2p_recv",
+                                     RAD_PARAMS(RAD_INT("world_size", 2),
+                                                RAD_RANGE("M", 1, g.max_tok),
+                                                RAD_INT("n", m.tap_w),
+                                                RAD_STR("dtype", g.dtype)),
+                                     RAD_NOWEIGHTS),
+                           {}, {m.tap_rx});
+        m.op_tap_copy = cast_op(b, g.max_tok, g.n_embd, "bf16", "bf16", m.tap_rx, m.taps.src);
+        if (!m.tap_rx || !m.op_tap_recv || !m.op_tap_copy) return RAD_E_INVAL;
+    }
+
+    /* ---- the head, on the last stage only. The final norm is a plain RMSNorm (wadd 0) that also
+     * carries the logits' pre-scale: its output feeds only the head, so mult here is logits *
+     * output_multiplier exactly. */
+    if (m.last) {
+        m.op_final_norm = rw(b, RAD_OP(b, "rmsnorm",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                            RAD_F64("eps", g.eps), RAD_F64("wadd", 0.0),
+                                            RAD_F64("mult", (double)m.out_mult), RAD_STR("dtype", g.dtype)),
+                                 RAD_WEIGHTS(m.w_out_norm)),
+                             {m.b_x}, {m.b_h});
+        if (m.calib.on && m.calib.hi == g.n_layer) {
+            m.cs_head = (int)m.calib.sites.size();
+            RAD_ARCH_TRY(m.calib.site(b, g, -1, "lm_head.input", "lm_head", m.b_h, g.n_embd, g.n_embd));
+        }
+
+        m.op_gather = rw(b, RAD_OP(b, "gather_rows",
+                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", g.n_embd),
+                                        RAD_STR("dtype", g.dtype)),
+                             RAD_NOWEIGHTS),
+                         {m.b_h}, {m.b_hout});
+        m.op_logits = rw(b, RAD_OP(b, "logits_gemm",
+                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                        RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", g.n_embd),
+                                        RAD_STR("dtype", g.dtype)),
+                             RAD_WEIGHTS(m.w_lm_head)),
+                         {m.b_hout}, {m.b_logits});
+        /* cap * tanh(x / cap) over the f32 logits, after the pre-scale. */
+        if (m.softcap > 0.0f) {
+            m.op_cap = rw(b, RAD_OP(b, "logit_softcap",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                         RAD_INT("n", g.n_vocab), RAD_F64("cap", (double)m.softcap),
+                                         RAD_STR("dtype", "f32")),
+                              RAD_NOWEIGHTS),
+                          {m.b_logits}, {m.b_logits});
+            if (!m.op_cap)
+                rad_note(b, "warning: no kernel serves `logit_softcap` (load libr4d or libavx), so "
+                            "the logits skip %g * tanh(x / %g): greedy output is unchanged, sampled "
+                            "output draws from a sharper distribution", (double)m.softcap,
+                        (double)m.softcap);
+        }
     }
 
     /* ---- media: the vision tower, declared last so its activations share the arena with every
@@ -1026,11 +1195,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             "scale per (row, 128 of K)\n", src, ten);
             return RAD_E_DTYPE;
         }
-        RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd, (int)g.n_layer));
+        /* Disjoint weight-group base from the drafter's layers [g.n_layer, ...): the tower's
+         * blocks start at g.n_layer + 64 so both fit on TP1 (and stage 0 under --pp) with no
+         * movement-unit group collision. */
+        RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd, (int)g.n_layer + 64));
     }
 
-    /* ---- the drafter is declared last so its buffers cannot overlap trunk temporaries. */
-    if (m.taps.n > 0) {
+    /* ---- the drafter is declared last so its buffers cannot overlap trunk temporaries.
+     * Under --pp it lives on the last stage only (non-DFlash2 drafters refused above); other
+     * stages already declared and bound the mirrored kv_draft group at the top. */
+    if (m.taps.n > 0 && m.last) {
         if (muse_draft_is_dflash2(meta)) {
             Dflash2MetaOpts o{};
             o.log_prefix   = "radiance: museglimmer";
@@ -1046,6 +1220,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             o.allow_escale = true;
             o.allow_logits = true;
             o.allow_couple = true;
+            if (m.pp > 1) {
+                o.kv_draft_predecl      = m.kv_draft;
+                o.kv_draft_full_predecl = m.kv_draft_full;
+            }
             RAD_ARCH_TRY(declare_dflash2_from_meta(b, nm, meta, ctx, g, o,
                                                    &m.df2, &m.df2w, &m.kv_draft));
             m.have_df2 = true;
@@ -1094,6 +1272,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     rad_note(b, "logits for at most %lld sampled rows a step (of %lld tokens): gather_rows "
                 "selects RadBatch::out_ids before the lm_head", (long long)g.max_logit_rows,
             (long long)g.max_tok);
+    if (m.pp > 1)
+        rad_note(b, "pipeline stage %d/%d (%s): layers [%d, %d) of %lld, local TP rank %d/%d, "
+                    "stage-0 tap count %d%s",
+                 m.stage, m.pp, m.first ? "first" : "last", m.lo, m.hi, (long long)g.n_layer,
+                 g.rank, g.world, m.tap_k,
+                 m.tap_k > 0 ? " handed off over p2p" : "");
 
     return RAD_OK;
 }
@@ -1101,15 +1285,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 static void step(RadCtx* c, const RadBatch* batch) {
     Model& m = g_model[rad_slot(c)];
 
-    /* An encoder pass runs only the vision tower (RadBatch::enc). */
+    /* An encoder pass runs only the vision tower (RadBatch::enc), on the first stage's local
+     * TP rank 0 whose output core reads back (enc_rank()); every other rank no-ops and returns. */
     if (batch->enc) {
-        m.vit.step(c, batch);
+        if (m.first && m.g.rank == 0 && m.media) m.vit.step(c, batch);
         return;
     }
 
     /* A draft pass runs only the drafter: >0 the query pass on the staged block, <0 the context
-     * pass that projects and stores K/V for the tokens the trunk just committed. */
+     * pass that projects and stores K/V for the tokens the trunk just committed. Under --pp the
+     * drafter is the last stage's; non-last stages issue nothing. */
     if (batch->draft_pass != 0) {
+        if (!m.last) return;
         if (m.have_df2) {
             if (batch->draft_pass > 0) m.df2.step(c, batch);
             else                       m.df2.context(c, batch);
@@ -1124,27 +1311,32 @@ static void step(RadCtx* c, const RadBatch* batch) {
         return;
     }
 
-    RAD_ISSUE(c, m.op_embed,
-              praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok),
-              brows(m.b_x, batch->n_tok));
-    /* The encoder's rows overwrite the lookup before the vocabulary shard's reduction, so the
-     * reduction counts each row once. */
-    if (m.op_media_rows && batch->n_mm_rows > 0)
-        RAD_ISSUE_N(c, m.op_media_rows, batch->n_mm_rows,
-                    praw2(batch->mm_embd, RAD_BF16, batch->n_mm_rows, m.g.n_embd),
-                    praw(batch->mm_rows, RAD_I32, batch->n_mm_rows),
-                    brows(m.b_x, batch->n_tok));
-    /* The vocab shard's reduction; declared only when world > 1, so tp1 is unchanged. */
-    if (m.op_embed_ar)
-        RAD_ISSUE_N(c, m.op_embed_ar, (int64_t)batch->n_tok * m.g.n_embd,
-                    brows(m.b_x, batch->n_tok), RAD_NONE);
-    /* The embedding norm, after the reduction: it normalises whole rows. */
-    RAD_ISSUE(c, m.op_embed_norm, brows(m.b_x, batch->n_tok), RAD_NONE, brows(m.b_x, batch->n_tok));
-
     const int64_t T = batch->n_tok;
+    if (m.first) {
+        RAD_ISSUE(c, m.op_embed,
+                  praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok),
+                  brows(m.b_x, batch->n_tok));
+        /* The encoder's rows overwrite the lookup before the vocabulary shard's reduction, so the
+         * reduction counts each row once. */
+        if (m.op_media_rows && batch->n_mm_rows > 0)
+            RAD_ISSUE_N(c, m.op_media_rows, batch->n_mm_rows,
+                        praw2(batch->mm_embd, RAD_BF16, batch->n_mm_rows, m.g.n_embd),
+                        praw(batch->mm_rows, RAD_I32, batch->n_mm_rows),
+                        brows(m.b_x, batch->n_tok));
+        /* The vocab shard's reduction; declared only when world > 1, so tp1 is unchanged. */
+        if (m.op_embed_ar)
+            RAD_ISSUE_N(c, m.op_embed_ar, (int64_t)batch->n_tok * m.g.n_embd,
+                        brows(m.b_x, batch->n_tok), RAD_NONE);
+        /* The embedding norm, after the reduction: it normalises whole rows. */
+        RAD_ISSUE(c, m.op_embed_norm, brows(m.b_x, batch->n_tok), RAD_NONE, brows(m.b_x, batch->n_tok));
+    } else {
+        RAD_ISSUE_N(c, m.op_p2p_recv, T, brows(m.b_x, T));
+    }
+
     bool skip_attn_norm = false;
     for (size_t li = 0; li < m.layers.size(); ++li) {
         const Layer& l = m.layers[li];
+        const int al = (int)m.lo + (int)li;
         const rad_kvgroup kg = l.full ? m.kv_full : m.kv_win;
         const RadKVGroupBatch* kvb = kv_batch(batch, kg);
         const int32_t* slot  = kvb ? kvb->slot_mapping : nullptr;
@@ -1168,7 +1360,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
                       brows(m.b_q, T), brows(m.b_k, T), brows(m.b_v, T),
                       l.rope ? rope_posmc(m.g, batch, T) : RAD_NONE,
                       RAD_NONE, RAD_NONE,
-                      praw(slot, RAD_I32, T), kv_cache(kg, (int)li));
+                      praw(slot, RAD_I32, T), kv_cache(kg, al));
         } else {
             RAD_ISSUE_N(c, l.op_qn, T * m.g.n_head,      brows(m.b_q, T), RAD_NONE, brows(m.b_q, T));
             RAD_ISSUE_N(c, l.op_kn, T * m.g.n_head_kv,   brows(m.b_k, T), RAD_NONE, brows(m.b_k, T));
@@ -1178,11 +1370,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
             }
             RAD_ISSUE(c, l.op_kv,
                       brows(m.b_k, T), brows(m.b_v, T), praw(slot, RAD_I32, T),
-                      kv_cache(kg, (int)li));
+                      kv_cache(kg, al));
         }
         /* The longest query length, not the token count, selects the attention band. */
         RAD_ISSUE_N(c, l.op_attn, batch->max_q_len,
-                    brows(m.b_q, T), kv_cache(kg, (int)li),
+                    brows(m.b_q, T), kv_cache(kg, al),
                     praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
                     praw(used, RAD_I32, batch->n_seq),
                     RAD_NONE, RAD_NONE,
@@ -1229,8 +1421,36 @@ static void step(RadCtx* c, const RadBatch* batch) {
             RAD_ISSUE(c, l.op_fadd,  brows(m.b_x, T), brows(m.b_h, T), brows(m.b_x, T));
         }
 
-        /* The drafter reads this layer's completed residual, if it taps it. */
-        m.taps.step(c, m.b_x, T, (int64_t)li, m.g.n_embd);
+        /* The drafter reads this layer's completed residual, if it taps it (absolute layer id). */
+        m.taps.step(c, m.b_x, T, (int64_t)al, m.g.n_embd);
+    }
+
+    if (!m.last) {
+        /* Hand the residual to stage 1 first so its layers can start while the tap handoff
+         * crosses; pack this stage's tap columns into tap_tx and send them after. */
+        RAD_ISSUE_N(c, m.op_p2p_send, T, brows(m.b_x, T));
+        if (m.tap_k > 0) {
+            for (int s = 0; s < m.tap_k; ++s) {
+                const int t = m.tap_pack_tap[s];
+                RAD_ISSUE_N(c, m.op_tap_copy, T,
+                            bcol(m.taps.src, (int64_t)t * m.g.n_embd, m.g.n_embd, T),
+                            bcol(m.tap_tx, (int64_t)s * m.g.n_embd, m.g.n_embd, T));
+            }
+            RAD_ISSUE_N(c, m.op_tap_send, T, brows(m.tap_tx, T));
+        }
+        return;
+    }
+
+    /* Last stage: collect stage-0 taps into their own draft_src columns (local taps were already
+     * written there by m.taps.step during this stage's layers), then run the output head. */
+    if (m.tap_k > 0) {
+        RAD_ISSUE_N(c, m.op_tap_recv, T, brows(m.tap_rx, T));
+        for (int s = 0; s < m.tap_k; ++s) {
+            const int t = m.tap_pack_tap[s];
+            RAD_ISSUE_N(c, m.op_tap_copy, T,
+                        bcol(m.tap_rx, (int64_t)s * m.g.n_embd, m.g.n_embd, T),
+                        bcol(m.taps.src, (int64_t)t * m.g.n_embd, m.g.n_embd, T));
+        }
     }
 
     RAD_ISSUE(c, m.op_final_norm,

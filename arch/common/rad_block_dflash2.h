@@ -1622,11 +1622,121 @@ struct Dflash2MetaOpts {
     int (*on_wire)(RadBuilder*, const Geom&, int64_t qr, int64_t sr,
                    Dflash2&, Dflash2::Wire&, void*) = nullptr;
     void*       on_wire_ctx  = nullptr;
+    rad_kvgroup kv_draft_predecl      = 0;  /* predeclared, bound and block-pinned kv_draft */
+    rad_kvgroup kv_draft_full_predecl = 0;  /* same for kv_draft_full when dc.full_mask != 0 */
 };
 
 inline long long dflash2_meta_geti(const RadModelMeta* meta, const char* key,
                                    long long dflt, bool speculators) {
     return dflash_meta_geti(meta, key, dflt, speculators);
+}
+
+/* The DFlash2 window, full-layer mask and sliding-layer mask read from `draft.*` (or the
+ * speculators prefix). Factored out of declare_dflash2_from_meta so a --pp mirror KV group on a
+ * stage that runs no drafter weights computes byte-identical geometry. */
+inline int dflash2_window_from_meta(const RadModelMeta* meta, int64_t n_layer, bool speculators,
+                                    bool allow_mixed_kv, const char* tag,
+                                    const char* log_prefix, int64_t* window_out,
+                                    uint32_t* full_mask_out, uint32_t* slide_mask_out) {
+    if (!meta || !window_out || !full_mask_out || !slide_mask_out) return RAD_E_INVAL;
+    const char* lp = speculators ? drafter_layer_prefix(meta) : "draft.";
+    char key[160];
+    *window_out = 0;
+    *full_mask_out = 0;
+    *slide_mask_out = 0;
+    int64_t& window = *window_out;
+    uint32_t& full_mask = *full_mask_out;
+    uint32_t& slide_mask = *slide_mask_out;
+
+    std::snprintf(key, sizeof key, "%slayer_types", lp);
+    const char* lt = rad_meta_gets(meta, key, rad_meta_gets(meta, "draft.layer_types", nullptr));
+    std::vector<int> sliding;
+    if (lt && *lt)
+        RAD_ARCH_TRY(parse_layer_kinds(tag, lt, {"sliding_attention"},
+                                       "full_attention", &sliding));
+    const bool any_full = std::find(sliding.begin(), sliding.end(), 0) != sliding.end();
+    const bool any_slide = std::find(sliding.begin(), sliding.end(), 1) != sliding.end();
+    if (any_full && any_slide && !allow_mixed_kv) {
+        fprintf(stderr, "%s: the DFlash2 drafter mixes sliding and full layers; the block "
+                        "takes one attention width for all of them\n", log_prefix);
+        return RAD_E_UNSUPPORTED;
+    }
+    if (any_full && any_slide && (int64_t)sliding.size() != n_layer) {
+        fprintf(stderr, "%s: the DFlash2 drafter layer_types length (%zu) != num_hidden_layers (%lld)\n",
+                log_prefix, sliding.size(), (long long)n_layer);
+        return RAD_E_INVAL;
+    }
+    if (any_full && any_slide) {
+        for (int64_t l = 0; l < n_layer; ++l) {
+            if (sliding[(size_t)l] == 0) full_mask |= (1u << l);
+            else slide_mask |= (1u << l);
+        }
+    }
+    if (speculators) {
+        std::snprintf(key, sizeof key, "%ssliding_window", lp);
+        const long long win = rad_meta_geti(meta, key, 0);
+        std::snprintf(key, sizeof key, "%suse_sliding_window", lp);
+        if (any_slide || rad_meta_geti(meta, key, 0))
+            window = dflash2_meta_geti(meta, "swa_window_size", win, true);
+    } else {
+        if (any_slide || rad_meta_geti(meta, "draft.use_sliding_window", 0) ||
+            rad_meta_geti(meta, "draft.dflash_config.use_swa", 0))
+            window = rad_meta_geti(meta, "draft.dflash_config.swa_window_size",
+                                   rad_meta_geti(meta, "draft.sliding_window", 0));
+    }
+    if (any_full && !any_slide) window = 0;
+    if (any_slide && window <= 0) {
+        fprintf(stderr, "%s: DFlash2 drafter has sliding layers with window %lld\n",
+                log_prefix, (long long)window);
+        return RAD_E_INVAL;
+    }
+    return RAD_OK;
+}
+
+/* Declare, bind and block-pin the DFlash2 KV group(s) exactly as declare_dflash2_from_meta does,
+ * without declaring any drafter weights. Under --pp every stage runs this so all ranks declare
+ * the same kv_draft (and kv_draft_full, when mixed) groups in the same order with identical
+ * layer counts and page geometry; the last stage passes the handles back through
+ * Dflash2MetaOpts::kv_draft_predecl / kv_draft_full_predecl. */
+inline int mirror_drafter_kv_group(RadBuilder* b, Names& nm, const RadBuildCtx* ctx,
+                                   const Geom& target, const RadModelMeta* meta,
+                                   int base_layer, bool kv_repl_ok, bool repl_layers,
+                                   rad_kvgroup* kv_out, rad_kvgroup* kv_full_out,
+                                   Geom* dg_out = nullptr, bool speculators = false,
+                                   bool allow_mixed_kv = false) {
+    if (!b || !ctx || !kv_out || !kv_full_out) return RAD_E_INVAL;
+    Geom dg{};
+    RAD_ARCH_TRY(drafter_geom(dg, target, meta, "DFlash2", kv_repl_ok, repl_layers));
+    if (dg.n_layer <= 0 || dg.n_layer > Dflash2::MAX_LAYERS) {
+        fprintf(stderr, "radiance: DFlash2 mirror has %lld layers; 1..%d supported\n",
+                (long long)dg.n_layer, Dflash2::MAX_LAYERS);
+        return RAD_E_UNSUPPORTED;
+    }
+    int64_t window = 0;
+    uint32_t full_mask = 0, slide_mask = 0;
+    RAD_ARCH_TRY(dflash2_window_from_meta(meta, dg.n_layer, speculators, allow_mixed_kv,
+                                          "DFlash2", "radiance", &window, &full_mask,
+                                          &slide_mask));
+    *kv_out = 0;
+    *kv_full_out = 0;
+    if (full_mask) {
+        RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, window, base_layer, kv_out,
+                                      slide_mask, "kv_draft"));
+        RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, 0, base_layer, kv_full_out,
+                                      full_mask, "kv_draft_full"));
+        RAD_ARCH_TRY(rad_kv_group_set_block_size(b, *kv_out, RAD_KV_BLOCK));
+        RAD_ARCH_TRY(rad_kv_group_set_block_size(b, *kv_full_out, RAD_KV_BLOCK));
+        if (repl_layers) {
+            RAD_ARCH_TRY(rad_kv_group_replicated(b, *kv_out));
+            RAD_ARCH_TRY(rad_kv_group_replicated(b, *kv_full_out));
+        }
+    } else {
+        RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, window, base_layer, kv_out));
+        RAD_ARCH_TRY(rad_kv_group_set_block_size(b, *kv_out, RAD_KV_BLOCK));
+        if (repl_layers) RAD_ARCH_TRY(rad_kv_group_replicated(b, *kv_out));
+    }
+    if (dg_out) *dg_out = dg;
+    return RAD_OK;
 }
 
 inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMeta* meta,
@@ -1692,52 +1802,16 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
     }
 
     uint32_t slide_mask = 0;
+    RAD_ARCH_TRY(dflash2_window_from_meta(meta, dg.n_layer, o.speculators, o.allow_mixed_kv,
+                                          o.tag, o.log_prefix, &dc.window, &dc.full_mask,
+                                          &slide_mask));
+    if (o.speculators) {
+        const long long nc = rad_meta_geti(meta, "draft.sliding_window_non_causal", -1);
+        dc.causal = nc >= 0 ? (nc ? 0 : 1) : (rad_meta_geti(meta, "draft.is_causal", 0) ? 1 : 0);
+    } else {
+        dc.causal = rad_meta_geti(meta, "draft.is_causal", 0) ? 1 : 0;
+    }
     {
-        std::snprintf(key, sizeof key, "%slayer_types", lp);
-        const char* lt = rad_meta_gets(meta, key, rad_meta_gets(meta, "draft.layer_types", nullptr));
-        std::vector<int> sliding;
-        if (lt && *lt)
-            RAD_ARCH_TRY(parse_layer_kinds(o.tag, lt, {"sliding_attention"},
-                                           "full_attention", &sliding));
-        const bool any_full = std::find(sliding.begin(), sliding.end(), 0) != sliding.end();
-        const bool any_slide = std::find(sliding.begin(), sliding.end(), 1) != sliding.end();
-        if (any_full && any_slide && !o.allow_mixed_kv) {
-            fprintf(stderr, "%s: the DFlash2 drafter mixes sliding and full layers; the block "
-                            "takes one attention width for all of them\n", o.log_prefix);
-            return RAD_E_UNSUPPORTED;
-        }
-        if (any_full && any_slide && (int64_t)sliding.size() != dg.n_layer) {
-            fprintf(stderr, "%s: the DFlash2 drafter layer_types length (%zu) != num_hidden_layers (%lld)\n",
-                    o.log_prefix, sliding.size(), (long long)dg.n_layer);
-            return RAD_E_INVAL;
-        }
-        if (any_full && any_slide) {
-            for (int64_t l = 0; l < dg.n_layer; ++l) {
-                if (sliding[(size_t)l] == 0) dc.full_mask |= (1u << l);
-                else slide_mask |= (1u << l);
-            }
-        }
-        if (o.speculators) {
-            std::snprintf(key, sizeof key, "%ssliding_window", lp);
-            const long long win = rad_meta_geti(meta, key, 0);
-            std::snprintf(key, sizeof key, "%suse_sliding_window", lp);
-            if (any_slide || rad_meta_geti(meta, key, 0))
-                dc.window = dflash2_meta_geti(meta, "swa_window_size", win, true);
-            const long long nc = rad_meta_geti(meta, "draft.sliding_window_non_causal", -1);
-            dc.causal = nc >= 0 ? (nc ? 0 : 1) : (rad_meta_geti(meta, "draft.is_causal", 0) ? 1 : 0);
-        } else {
-            dc.causal = rad_meta_geti(meta, "draft.is_causal", 0) ? 1 : 0;
-            if (any_slide || rad_meta_geti(meta, "draft.use_sliding_window", 0) ||
-                rad_meta_geti(meta, "draft.dflash_config.use_swa", 0))
-                dc.window = rad_meta_geti(meta, "draft.dflash_config.swa_window_size",
-                                          rad_meta_geti(meta, "draft.sliding_window", 0));
-        }
-        if (any_full && !any_slide) dc.window = 0;
-        if (any_slide && dc.window <= 0) {
-            fprintf(stderr, "%s: DFlash2 drafter has sliding layers with window %lld\n",
-                    o.log_prefix, (long long)dc.window);
-            return RAD_E_INVAL;
-        }
         std::snprintf(key, sizeof key, "%sno_rope_layers", lp);
         const char* nr = rad_meta_gets(meta, key, rad_meta_gets(meta, "draft.no_rope_layers", nullptr));
         if (nr && *nr) {
@@ -1794,7 +1868,14 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
         dc.scap = scap;
     }
 
-    if (dc.full_mask) {
+    if (o.kv_draft_predecl) {
+        *kv_out = o.kv_draft_predecl;
+        df->kv_full = o.kv_draft_full_predecl;
+        const uint32_t ddt = (ctx->kv_dtype == RAD_I4R || ctx->kv_dtype == RAD_I6R ||
+                              ctx->kv_dtype == RAD_F8E4M3)
+                                 ? (uint32_t)RAD_I8 : rad_kv_cache_dtype(ctx, RAD_BF16);
+        dg.kv_dtype = rad_dtype_name(ddt);
+    } else if (dc.full_mask) {
         RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, dc.window, o.base_layer, kv_out,
                                       slide_mask, "kv_draft"));
         RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, 0, o.base_layer, &df->kv_full,

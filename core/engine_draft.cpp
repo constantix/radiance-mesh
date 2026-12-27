@@ -396,8 +396,10 @@ int Engine::advance_rank(int ri, Scheduler& sched, int mode, int round, bool fro
     /* --pp: a first-stage rank samples and drafts nothing. The modes that build the slots
      * from sampled ids or proposals (ADV_ACCEPT, ADV_TAKE, ...) or a draft pass's rows, which
      * it does not run, it skips; its trunk advance reads a mirror of its last-stage peer's
-     * slots instead (Engine::pp_mirror_slots), which ADV_TRUNK only reads. Block and tree
-     * drafters, whose advances also read the slots, are refused under --pp. */
+     * slots instead (Engine::pp_mirror_slots), which ADV_TRUNK only reads. Block drafters
+     * (DFlash2) run on the last stage under --pp: block_pass releases only that stage, the
+     * plugin no-ops draft passes elsewhere, and first-stage mirrors skip their non-trunk
+     * advances and read the mirrored slots. Tree drafters remain unsupported under --pp. */
     const bool mirror = pp_source(ri) != ri;
     if (mirror && mode != ADV_TRUNK) return RAD_OK;
     if (adv_stage_ >= 0 && pp_stage(ri) != adv_stage_) return RAD_OK;
@@ -1244,10 +1246,14 @@ int Engine::block_pass(const RadBatch* db, const char* what, int step) {
             return s;
         }
     }
+    /* Under --pp only the last stage runs the drafter passes (and holds their buffers); first-stage
+     * ranks sit out the barriers with b == nullptr. At pp <= 1 issue_stage_ stays -1. */
+    issue_stage_.store(cfg_.pp > 1 ? cfg_.pp - 1 : -1, std::memory_order_release);
     issue_what_.store(kIssueAll, std::memory_order_release);
     step_batch_.store(db, std::memory_order_release);
     barrier_->arrive_and_wait();
     barrier_->arrive_and_wait();
+    issue_stage_.store(-1, std::memory_order_release);
     const int s = step_status_.load(std::memory_order_acquire);
     if (s < 0)
         RAD_ERR("drafter '%s': %s pass of step %d failed: %s -- the engine cannot continue",
@@ -1298,6 +1304,8 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     if (tree_) RAD_TRY(tree_compact(-1));
     /* The sampled ids before either pass, as the serial driver reads them. */
     RAD_TRY(collect_issue(so, /*fence=*/true));
+    /* --pp lanes: the next lane into the first stage before any draft pass. */
+    RAD_TRY(pp_lane_early());
 
     /* The short block too (block_shape): its query pass is a shorter batch the card positions
      * the same way, its proposals the front of each row at the drafter's pitch (ADV_BTAKE), and

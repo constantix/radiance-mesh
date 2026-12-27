@@ -267,7 +267,9 @@ Measured with Qwen4-35B IQ6R (bf16 KV, `--tp-wire exact`, 16 × 65536):
 
 ## Not supported under `--pp`
 
-DFlash2 / block drafters, tree drafters, and `--pp` other than 2 (qwen4exp only). `--pp` and DP attention (`--dp-attn`, `--dp-size`) are
+Tree drafters, DFlash2 / block drafters on architectures other than `museglimmer` (and any
+non-DFlash2 drafter on `museglimmer`), and `--pp` other than 2 (`qwen4exp` and `museglimmer`
+support `--pp 2`). `--pp` and DP attention (`--dp-attn`, `--dp-size`) are
 exclusive meshes: the config refuses the pair.
 
 ## Long prefill
@@ -368,7 +370,40 @@ across its two TP ranks. The MTP head's separate BF16 core KV group (when the tr
 FP8) is mirrored on stage 0 as an unused group so both stages declare the same KV groups in the
 same order.
 
+## museglimmer (Muse Glimmer 30B / 1.5)
+
+`--tp 4 --pp 2` (`tp=4, pp=2` in model config, `tp_inner=2`) runs `museglimmer` as two TP2 stages.
+Ranks `0,1` are stage 1 (last); ranks `2,3` are stage 0 (first). `--pp-split L0,L1` splits the
+52 layers (`26,26` by default, validated `L0 + L1 == n_layer` and `1 <= L0 < n_layer`); `pp > 2`
+is refused with `RAD_E_UNSUPPORTED`.
+
+- **Stage 0** owns `token_embd` (row-sharded over its TP2 group), `embed_lookup`, exact
+  `world_size=2` embed all-reduce, weightless embedding norm, `scatter_rows` and the vision tower
+  (group base `n_layer + 64`, disjoint from the DFlash2 layer groups at `n_layer`). Only stage 0's
+  local TP rank 0 (engine rank 2, `enc_rank()`) runs tower encoder passes; other ranks no-op. It runs layers `[0, L0)` with absolute
+  layer ids and sends the residual `b_x` to stage 1.
+- **Stage 1** receives residual `b_x` into its trunk at the start, runs layers `[L0, n_layer)` with
+  absolute layer ids, and owns `output_norm`, `output.weight`, logits and softcap, the sampler and
+  the DFlash2 drafter (also holding `token_embd` for draft-token embedding). Non-last stages no-op
+  on `draft_pass != 0`; `Engine::block_pass` also releases only the last stage
+  (`issue_stage_ = pp - 1`) and `issue_block_drafter` calls `pp_lane_early()` before draft passes so
+  PP decode lanes overlap the block drafter. Tree drafters stay unsupported.
+- **DFlash2 taps and KV groups under `--pp`.** Target taps `[t0, ...]` local to stage 0 (`t < L0`)
+  are captured into `draft_src` on stage 0, packed by BF16 `cast` into a contiguous `tap_tx`
+  buffer of width `max(k, 2) * E` (distinct from residual `E` so `r4d_p2p` rendezvous keys never
+  collide, including `k = 1`) and sent after the residual; stage 1 receives into `tap_rx` after its
+  layers and casts the columns back into their original `draft_src` positions (`t * E`), where
+  local stage-1 taps already wrote their columns. `kv_sliding`, `kv_full` and (when the drafter is
+  served) mirrored `kv_draft` (+ `kv_draft_full` for mixed drafters) are declared in that fixed
+  order on every rank with block size pinned to `RAD_KV_BLOCK` (16); stage 1 reuses the predeclared
+  `kv_draft` via `Dflash2MetaOpts::kv_draft_predecl`. Shorter trunk groups on a stage are padded
+  with unused dummy layer ids so bound-layer counts, `n_blocks` and `n_states` match across all
+  four ranks for any split.
+- **Media input under `--pp`.** `museglimmer` serves images under `--pp 2` on stage 0 without
+  `--mm-max-patches 0` (`qwen4exp` and `mistrallarge5` currently serve text only under `--pp`).
+
 ## Not supported under `--pp`
 
-Media input (pass `--mm-max-patches 0`; both qwen4exp and mistrallarge5 currently serve text
-only under `--pp`), DFlash2 / block drafters, tree drafters, and `--pp` other than 2.
+Media input on `qwen4exp` and `mistrallarge5` (pass `--mm-max-patches 0`; `museglimmer` serves
+vision on stage 0), tree drafters, DFlash2 / block drafters on other architectures and non-DFlash2
+drafters on `museglimmer`, and `--pp` other than 2.
