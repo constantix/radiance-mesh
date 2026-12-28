@@ -748,6 +748,7 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_ghq_h128_gqa, _i8)(const RadArgs* a, R
  * and decode with the gate and quantiser in the merge. `_ghq` is `_gq` with the rotated
  * quantiser. */
 extern "C" int r4d_try_attn_qsa_pair_ghq_i8(const RadArgs*, RadStream);
+extern "C" int r4d_try_attn_qsa_pair_ghq_nvfp4(const RadArgs*, RadStream);
 
 #define G8_I8_ENTRIES(TAG, ROWB, XOPT)                                                        \
 extern "C" int64_t GQ_SYM(r4d_rad_attn_prefill_h256_gqa, _##TAG##_scratch)(const RadArgs* a) { \
@@ -788,11 +789,15 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_gq_h256_gqa, _##TAG)(const RadArgs* a,
 }                                                                                              \
 extern "C" int GQ_SYM(r4d_rad_attn_decode_ghq_h256_gqa, _##TAG)(const RadArgs* a,              \
                                                                 RadStream stream) {            \
-    if constexpr (G8_BLOCK_SIZE == 4 && (G8_GQA == 4 || G8_GQA == 8) &&                        \
-                  (((XOPT) & O_I8) != 0)) {                                                    \
+    if constexpr (G8_BLOCK_SIZE == 4 && (G8_GQA == 4 || G8_GQA == 8)) {                        \
         if (!r4d_geti_or(a, "chain", 0)) {                                                     \
-            const int qrc = r4d_try_attn_qsa_pair_ghq_i8(a, stream);                           \
-            if (qrc != RAD_E_UNSUPPORTED) return qrc;                                          \
+            if constexpr (((XOPT) & O_I8) != 0) {                                              \
+                const int qrc = r4d_try_attn_qsa_pair_ghq_i8(a, stream);                       \
+                if (qrc != RAD_E_UNSUPPORTED) return qrc;                                      \
+            } else if constexpr (((XOPT) & O_KVNFP4) != 0) {                                   \
+                const int qrc = r4d_try_attn_qsa_pair_ghq_nvfp4(a, stream);                    \
+                if (qrc != RAD_E_UNSUPPORTED) return qrc;                                      \
+            }                                                                                  \
         }                                                                                      \
     }                                                                                          \
     R4DArgs r;                                                                                 \
