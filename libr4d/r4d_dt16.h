@@ -20,6 +20,7 @@ template<int F16> struct DT16;
 
 template<> struct DT16<0> {                       // bf16: exponent range of f32
     typedef v8bf frag;
+    static constexpr int ISF16 = 0;
     static constexpr float SHIFT = 0.0f;
     static constexpr float GROW  = 60.0f;         // 2^60 * |v| * n stays far under f32 max
     __device__ __forceinline__ static frag mk(uint2 lo, uint2 hi) {
@@ -41,6 +42,7 @@ template<> struct DT16<0> {                       // bf16: exponent range of f32
 
 template<> struct DT16<1> {                       // f16: 3 more mantissa bits, 1 convert instead of 6
     typedef v8hf frag;
+    static constexpr int ISF16 = 1;
     static constexpr float SHIFT = 0.0f;
     static constexpr float GROW  = 14.0f;         // p <= 2^14 = 16384 < 65504
     __device__ __forceinline__ static frag mk(uint2 lo, uint2 hi) {
@@ -197,18 +199,55 @@ __device__ __forceinline__ void nvfp4x8_to_bf16x4w(uint32_t c, uint32_t* w4) {
     w4[3] = __builtin_amdgcn_perm(o23, e23, 0x07060302u);
 }
 
+// Eight NVFP4 codes as four f16x2 levels, dims (2i, 2i+1) in dword i. Every E2M1 level has a
+// zero f16 lo byte (0, .5, 1, 1.5, 2, 3, 4, 6 need at most two mantissa bits), so only the hi
+// bytes ride the permuted tables -- six perms against the bf16 form's twelve, and no lo-byte
+// interleaves. Signs fold into the hi bytes as there. An E4M3 scale times a level is exact in
+// f16 (a <=6-bit significand, no subnormal or overflow at these ranges), so a packed f16
+// multiply rounds exactly as the f32 product and narrowing do.
+__device__ __forceinline__ void nvfp4x8_f16hi(uint32_t c, uint32_t& pHe, uint32_t& pHo) {
+    constexpr uint32_t HA = 0x3E3C3800u, HB = 0x46444240u;   /* f16 hi bytes, idx 0..3 / 4..7 */
+    const uint32_t e = c & 0x07070707u;                     /* even elements' idx, a byte lane each */
+    const uint32_t o = (c >> 4) & 0x07070707u;              /* odd elements' idx */
+    pHe = __builtin_amdgcn_perm(HB, HA, e) ^ ((c << 4) & 0x80808080u);
+    pHo = __builtin_amdgcn_perm(HB, HA, o) ^ (c & 0x80808080u);
+}
+
+__device__ __forceinline__ void nvfp4x8_to_f16x4w(uint32_t c, uint32_t* w4) {
+    uint32_t pHe, pHo;
+    nvfp4x8_f16hi(c, pHe, pHo);
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        // Bytes 1 and 3 take the pair's hi bytes; 0x0c is a zero byte (the f16 lo byte).
+        const uint32_t sel = 0x000c000cu | ((uint32_t)(4 + b) << 24) | ((uint32_t)b << 8);
+        w4[b] = __builtin_amdgcn_perm(pHo, pHe, sel);
+    }
+}
+
 // Eight NVFP4 codes as four 16-bit dwords, dims (2i, 2i+1) in dword i, each level times the
 // block's E4M3 scale byte. The levels are bf16-exact, so a pair widens by shifting its halves
-// up into f32 (the lo half's shift drops the hi half away).
+// up into f32 (the lo half's shift drops the hi half away); at f16 the levels gather directly
+// and scale by a packed multiply (exact, as above).
 template<class D>
 __device__ __forceinline__ void nvfp4x8_to_16x4w(uint32_t c, uint32_t scale_byte, uint32_t* w4) {
-    const float scale = __builtin_amdgcn_cvt_f32_fp8(scale_byte, 0);
-    uint32_t lv[4];
-    nvfp4x8_to_bf16x4w(c, lv);
-    #pragma unroll
-    for (int b = 0; b < 4; ++b)
-        w4[b] = D::pk(__builtin_bit_cast(float, lv[b] << 16) * scale,
-                      __builtin_bit_cast(float, lv[b] & 0xFFFF0000u) * scale);
+    if constexpr (D::ISF16) {
+        typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+        const float sc = __builtin_amdgcn_cvt_f32_fp8(scale_byte, 0);
+        const h2 s = { (_Float16)sc, (_Float16)sc };
+        uint32_t lv[4];
+        nvfp4x8_to_f16x4w(c, lv);
+        #pragma unroll
+        for (int b = 0; b < 4; ++b)
+            w4[b] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, lv[b]) * s);
+    } else {
+        const float scale = __builtin_amdgcn_cvt_f32_fp8(scale_byte, 0);
+        uint32_t lv[4];
+        nvfp4x8_to_bf16x4w(c, lv);
+        #pragma unroll
+        for (int b = 0; b < 4; ++b)
+            w4[b] = D::pk(__builtin_bit_cast(float, lv[b] << 16) * scale,
+                          __builtin_bit_cast(float, lv[b] & 0xFFFF0000u) * scale);
+    }
 }
 
 template<class D>

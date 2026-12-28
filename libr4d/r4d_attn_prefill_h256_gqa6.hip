@@ -193,7 +193,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     constexpr int KWIDE = (OPT & O_KWIDE) ? 1 : 0;
     // fp8_v4 takes none of the three (KLATE, the assume, the scale pack): they gain at 100k but lose
     // 3-7 % at 25k and 50k.
-    constexpr int OLDV4 = V4 && !K6;
+    constexpr int OLDV4 = V4 && !K6 && !NVFP4;
     constexpr int KLATE = ((OPT & O_KLATE) && KWIDE && !KVP && !OLDV4) ? 1 : 0;
     constexpr int QK8   = ((OPT & O_QK8) && !KVP) ? 1 : 0;
     constexpr int PV8   = ((OPT & O_PV8) && !KVP) ? 1 : 0;
@@ -460,25 +460,27 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                     continue;
                 }
                 if constexpr (NVFP4) {
-                    // E2M1 V: the pair's block scales ride packed in v4s[r][0] (OLDV4's packing).
-                    // Each key's octet widens to bf16 levels first; a row pair then crosses the
-                    // keys at one dim, each half scaled by its key's block scale.
-                    const float s0 = __builtin_amdgcn_cvt_f32_fp8(v4s[r][0] & 0xFFu, 0);
-                    const float s1 = __builtin_amdgcn_cvt_f32_fp8((v4s[r][0] >> 16) & 0xFFu, 0);
-                    uint32_t k0w[4], k1w[4];
-                    nvfp4x8_to_bf16x4w(v4c[r][0], k0w);
-                    nvfp4x8_to_bf16x4w(v4c[r][1], k1w);
+                    // E2M1 V: the pair's E4M3 block scales sit separately in v4s[r][0], v4s[r][1]
+                    // (NVFP4 opts out of OLDV4's pack-at-fetch). Gather each key's f16 hi bytes for
+                    // even/odd dims and cross the keys directly per dim -- 12 perms a pair against 20.
+                    // The packed f16 multiply is exact as the f32 product and narrowing.
+                    const h2 s2 = { (_Float16)__builtin_amdgcn_cvt_f32_fp8(v4s[r][0], 0),
+                                    (_Float16)__builtin_amdgcn_cvt_f32_fp8(v4s[r][1], 0) };
+                    uint32_t e0, o0, e1, o1;
+                    nvfp4x8_f16hi(v4c[r][0], e0, o0);
+                    nvfp4x8_f16hi(v4c[r][1], e1, o1);
                     uint16_t* dst = &sV16[(o * 8) * VSTR + 2 * kp];
                     #pragma unroll
                     for (int b = 0; b < 4; ++b) {
-                        const uint32_t vl = __builtin_amdgcn_perm(k1w[b], k0w[b], 0x05040100u);
-                        const uint32_t vh = __builtin_amdgcn_perm(k1w[b], k0w[b], 0x07060302u);
+                        // Bytes 1 and 3 take key 0 and key 1's hi bytes at dim 2b (even) / 2b+1 (odd);
+                        // 0x0c is a zero byte (the f16 lo byte).
+                        const uint32_t sel = 0x000c000cu | ((uint32_t)(4 + b) << 24) | ((uint32_t)b << 8);
+                        const uint32_t vl = __builtin_amdgcn_perm(e1, e0, sel);
+                        const uint32_t vh = __builtin_amdgcn_perm(o1, o0, sel);
                         *(uint32_t*)(dst + (2 * b) * VSTR) =
-                            D::pk(__builtin_bit_cast(float, vl << 16) * s0,
-                                  __builtin_bit_cast(float, vl & 0xFFFF0000u) * s1);
+                            __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, vl) * s2);
                         *(uint32_t*)(dst + (2 * b + 1) * VSTR) =
-                            D::pk(__builtin_bit_cast(float, vh << 16) * s0,
-                                  __builtin_bit_cast(float, vh & 0xFFFF0000u) * s1);
+                            __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, vh) * s2);
                     }
                     continue;
                 }
