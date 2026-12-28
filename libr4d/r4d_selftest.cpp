@@ -53,6 +53,7 @@
 #include "rad_sample.h"
 #include "rad_yarn.h"
 #include "rad_kv_i4r.h"   /* the rotated int4 cache's codec: the store's bytes and the oracle's reads */
+#include "rad_kv_nvfp4.h" /* the NVFP4 cache's E2M1 levels, for the oracle's reads */
 #include "../tests/selftest_util.h"
 
 #include <dlfcn.h>
@@ -1262,7 +1263,10 @@ static void attn_oracle_one(const uint16_t* qh, const uint8_t* kv, int kv_is_fp8
      * exactly as for any other cache and never rotates the query. kvq 5, i6r: the same at 6 bits,
      * 1.5 head_dim + 4 bytes. */
     const int rbits = kvq == 5 ? 6 : 4;
-    const int64_t so = kvq >= 4 ? rad_kvr_row_bytes(head_dim, rbits) : kvq == 3 ? 2 * head_dim + 4
+    /* kvq 6, nvfp4 (abi/rad_kv_nvfp4.h): K then V E2M1 nibbles, a per-16-dim E4M3 scale each,
+     * 9 * head_dim / 8 bytes. */
+    const int64_t so = kvq == 6 ? 9 * head_dim / 8
+                     : kvq >= 4 ? rad_kvr_row_bytes(head_dim, rbits) : kvq == 3 ? 2 * head_dim + 4
                      : kvq == 2 ? 22 * head_dim / 16 : v4 ? 25 * head_dim / 16 : 2 * head_dim;
     thread_local const uint8_t* i4_at = nullptr;
     thread_local int i4_half = -1;
@@ -1300,6 +1304,11 @@ static void attn_oracle_one(const uint16_t* qh, const uint8_t* kv, int kv_is_fp8
             const uint8_t* row = kv + blk * sb + kh * sh + slot * so;
             return (float)(int8_t)row[d] * f16at(row + 2 * head_dim);
         }
+        if (kvq == 6) {
+            const uint8_t* row = kv + blk * sb + kh * sh + slot * so;
+            const int nib = (row[d / 2] >> (4 * (d & 1))) & 0xF;
+            return rad_kvn_level((uint32_t)nib) * h_e4m3(row[head_dim + d / 16]);
+        }
         if (kvq >= 4) return i4el(kv + blk * sb + kh * sh + slot * so, 0, d);
         const uint8_t* p = kv + (blk * sb + kh * sh + slot * so + d) * ew;
         return kv_is_fp8 ? h_e4m3(p[0]) : h_bf16(*(const uint16_t*)p);
@@ -1308,6 +1317,11 @@ static void attn_oracle_one(const uint16_t* qh, const uint8_t* kv, int kv_is_fp8
         if (kvq == 3) {
             const uint8_t* row = kv + blk * sb + kh * sh + slot * so;
             return (float)(int8_t)row[head_dim + d] * f16at(row + 2 * head_dim + 2);
+        }
+        if (kvq == 6) {
+            const uint8_t* row = kv + blk * sb + kh * sh + slot * so;
+            const int nib = (row[head_dim / 2 + d / 2] >> (4 * (d & 1))) & 0xF;
+            return rad_kvn_level((uint32_t)nib) * h_e4m3(row[head_dim + head_dim / 16 + d / 16]);
         }
         if (kvq >= 4) return i4el(kv + blk * sb + kh * sh + slot * so, 1, d);
         if (v4) {
@@ -1517,14 +1531,15 @@ static void attn_slice_case(const Plugin& pl, const char* name, int64_t head_dim
 /* A token's bytes in a (block, head) page of an 8-bit cache: kvq 0 fp8 (K then V), 1 fp8_v4, 2
  * k6_v4 (attn_oracle_one has the layouts). */
 static int64_t kvq_row_bytes(int64_t head_dim, int kvq) {
-    return kvq == 5 ? head_dim * 3 / 2 + 4 : kvq == 4 ? head_dim + 4 : kvq == 3 ? 2 * head_dim + 4
+    return kvq == 6 ? 9 * head_dim / 8 : kvq == 5 ? head_dim * 3 / 2 + 4 : kvq == 4 ? head_dim + 4
+         : kvq == 3 ? 2 * head_dim + 4
          : kvq == 2 ? 22 * head_dim / 16 : kvq == 1 ? 25 * head_dim / 16 : 2 * head_dim;
 }
-/* The layout a kv_dtype names: 0 fp8 (and bf16), 1 fp8_v4, 2 k6_v4, 3 i8. */
+/* The layout a kv_dtype names: 0 fp8 (and bf16), 1 fp8_v4, 2 k6_v4, 3 i8, 6 nvfp4. */
 static int kvq_of(const char* kv_dtype) {
     return !std::strcmp(kv_dtype, "fp8_v4") ? 1 : !std::strcmp(kv_dtype, "k6_v4") ? 2
          : !std::strcmp(kv_dtype, "i8") ? 3 : !std::strcmp(kv_dtype, "i4r") ? 4
-         : !std::strcmp(kv_dtype, "i6r") ? 5 : 0;
+         : !std::strcmp(kv_dtype, "i6r") ? 5 : !std::strcmp(kv_dtype, "nvfp4") ? 6 : 0;
 }
 
 /* Over random E4M3 bytes in every row of an fp8_v4 (kvq 1) or k6_v4 (kvq 2) cache: V's int4 codes
@@ -1536,6 +1551,17 @@ static void kvq_fill_rows(std::vector<uint8_t>& kv, int64_t nelem, int64_t rowe,
     const int64_t vsoff = kvq == 2 ? head_dim * 21 / 16 : head_dim * 3 / 2;
     for (int64_t r0 = 0; r0 < nelem; r0 += rowe) {
         uint8_t* row = &kv[(size_t)r0];
+        if (kvq == 6) {
+            /* nvfp4: every code byte random (K's then V's E2M1 nibbles) and bounded E4M3 scale
+             * bytes per 16-dim block, K's then V's, so values span about +-6 at their largest. */
+            for (int64_t b = 0; b < head_dim; ++b)
+                row[b] = (uint8_t)(st_rand_e4m3(r0 * 5 + b + 11) * 29u + (uint32_t)(3 * b));
+            for (int64_t g = 0; g < head_dim / 16; ++g) {
+                row[head_dim + g]                = st_rand_e4m3(r0 + g + 7);
+                row[head_dim + head_dim / 16 + g] = st_rand_e4m3(r0 + g + 13);
+            }
+            continue;
+        }
         if (kvq == 4 || kvq == 5) {
             /* i4r: every code byte random (K's nibbles, then V's), K's scale 1/64 to 1/4 and V's
              * 1/32 to 1/2, so the levels span about +-2 and +-4 in the stored basis. i6r: the
@@ -1595,8 +1621,8 @@ static void attn_numeric_case(const Plugin& pl, const char* name, int64_t head_d
     const int kv_is_fp8 = std::strcmp(kv_dtype, "bf16") != 0;
     const int kvq = kvq_of(kv_dtype);
     const int v4 = kvq != 0;
-    const uint32_t kvdt = kvq == 5 ? RAD_I6R : kvq == 4 ? RAD_I4R : kvq == 3 ? RAD_I8
-                        : kv_is_fp8 ? RAD_F8E4M3 : RAD_BF16;
+    const uint32_t kvdt = kvq == 6 ? RAD_NVFP4 : kvq == 5 ? RAD_I6R : kvq == 4 ? RAD_I4R
+                        : kvq == 3 ? RAD_I8 : kv_is_fp8 ? RAD_F8E4M3 : RAD_BF16;
     const int ew = kv_is_fp8 ? 1 : 2;
     const int64_t rowe = kvq_row_bytes(head_dim, kvq);
     const float scale = 1.0f / std::sqrt((float)head_dim);
@@ -40981,7 +41007,8 @@ static void device_phase(const Plugin& pl) {
         for (int g : { 4, 8 }) {
             const int vq = 64 / g;
             for (const auto& kv : std::initializer_list<std::pair<const char*, const char*>>{
-                    { "bf16kv", "bf16" }, { "i8", "i8" }, { "i4r", "i4r" }, { "i6r", "i6r" } }) {
+                    { "bf16kv", "bf16" }, { "i8", "i8" }, { "i4r", "i4r" }, { "i6r", "i6r" },
+                    { "nvfp4", "nvfp4" } }) {
                 const std::string p = fmt("attn_prefill_h256_gqa%d_bs4_%s", g, kv.first);
                 const std::string d = fmt("attn_decode_h256_gqa%d_bs4_%s", g, kv.first);
                 attn_numeric_case(pl, p.c_str(), 256, g, 100, kv.second, 0, 1024, 4);
