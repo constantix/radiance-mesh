@@ -83,6 +83,8 @@
 #define O_I8    1073741824
 // The int8 cache's bits together, for a launcher's option set.
 #define O_KVI8  (O_V4 | O_K6 | O_I8)
+// O_KVFP8 (with O_V4): the E4M3 cache (see r4d_attn_decode_h256_gqa6.hip).
+#define O_KVFP8 131072
 // O_I4R (with O_V4 | O_K6): the rotated int4 cache (see r4d_attn_decode_h256_gqa6.hip). K staged
 // widened to its levels, V as fp8_v4's nibbles with one scale a key; the query rotated at load and
 // the output un-rotated at the store (the split form's merge un-rotates instead).
@@ -168,9 +170,11 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     static_assert(!I4R || !(OPT & (O_QK8 | O_PV8)), "the i4r cache has no e4m3 legs");
     static_assert(!I4R || HEAD_DIM == 256, "the rotated int4 cache's transforms are 256 wide");
     constexpr int R6    = (I4R && (OPT & O_R6)) ? 1 : 0;   // i6r: the high-pair planes
+    constexpr int FP8   = ((OPT & O_KVFP8) && V4 && !K6 && !I8 && !I4R) ? 1 : 0;  // the E4M3 cache
     // A token's row in a page, and where in it V's codes, V's scales and K's scales start (and,
     // i6r, K's and V's high-pair planes).
     constexpr int ROWB  = I8 ? 2 * HEAD_DIM + 4 : I4R ? HEAD_DIM * (R6 ? 6 : 4) / 4 + 4
+                        : FP8 ? 2 * HEAD_DIM
                         : K6 ? HEAD_DIM * 22 / 16 : V4 ? HEAD_DIM * 25 / 16 : 2 * HEAD_DIM;
     constexpr int VOFF  = I8 ? HEAD_DIM : I4R ? HEAD_DIM / 2 : K6 ? HEAD_DIM * 3 / 4 : HEAD_DIM;
     constexpr int KSOFF = I8 ? 2 * HEAD_DIM : I4R ? HEAD_DIM * (R6 ? 6 : 4) / 4 : HEAD_DIM * 5 / 4;
@@ -362,7 +366,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
         for (int i = 0; i < NB; ++i) m |= blks[i];
         return m < 0;
     };
-    uint32_t v4c[U4][I8 ? 4 : 2], v4s[U4][2], v4h[R6 ? U4 : 1][2];
+    uint32_t v4c[U4][(I8 || FP8) ? 4 : 2], v4s[U4][2], v4h[R6 ? U4 : 1][2];
     auto fetchV4_impl = [&](auto check_miss_tag, int k0, const int* blks) {
         constexpr bool CHECK_MISS = decltype(check_miss_tag)::value;
         #pragma unroll
@@ -379,7 +383,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                         // A missing page's key is masked below; zero its codes and scale. The clamped
                         // address stays only so the load target keeps a valid page.
                         if (bk_c < 0) {
-                            if constexpr (I8) v4c[r][2 * j] = v4c[r][2 * j + 1] = 0;
+                            if constexpr (I8 || FP8) v4c[r][2 * j] = v4c[r][2 * j + 1] = 0;
                             else              v4c[r][j] = 0;
                             if constexpr (R6) v4h[r][j] = 0;
                             sc[j] = 0;
@@ -388,11 +392,11 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                     }
                     const uint8_t* base = (const uint8_t*)a.kv + (size_t)bk_c * a.kv_block_stride
                                         + (size_t)kvh * a.kv_head_stride + (size_t)(kk % BS) * ROWB;
-                    if constexpr (I8) {
+                    if constexpr (I8 || FP8) {
                         const uint2 cw = *(const uint2*)(base + VOFF + o * 8);
                         v4c[r][2 * j]     = cw.x;
                         v4c[r][2 * j + 1] = cw.y;
-                        sc[j]             = *(const uint16_t*)(base + VSOFF);
+                        sc[j]             = I8 ? *(const uint16_t*)(base + VSOFF) : 0;
                     } else {
                         // i4r: one scale a key; k6_v4 / fp8_v4: one a 32-dim group.
                         v4c[r][j] = *(const uint32_t*)(base + VOFF + o * 4);
@@ -432,6 +436,20 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
             const int u = tid + r * NTHR;
             if (NP4 % NTHR == 0 || u < NP4) {
                 const int kp = u % (TILE / 2), o = u / (TILE / 2);
+                if constexpr (FP8) {
+                    // E4M3 V: the i8 staging layout, widened by E4M3 decode (no scale).
+                    uint16_t* dst = &sV16[(o * 8) * VSTR + 2 * kp];
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        const h2 vl = { (_Float16)__builtin_amdgcn_cvt_f32_fp8((v4c[r][0] >> (8 * b)) & 0xFFu, 0),
+                                        (_Float16)__builtin_amdgcn_cvt_f32_fp8((v4c[r][2] >> (8 * b)) & 0xFFu, 0) };
+                        const h2 vh = { (_Float16)__builtin_amdgcn_cvt_f32_fp8((v4c[r][1] >> (8 * b)) & 0xFFu, 0),
+                                        (_Float16)__builtin_amdgcn_cvt_f32_fp8((v4c[r][3] >> (8 * b)) & 0xFFu, 0) };
+                        *(uint32_t*)(dst + b * VSTR)       = __builtin_bit_cast(uint32_t, vl);
+                        *(uint32_t*)(dst + (4 + b) * VSTR) = __builtin_bit_cast(uint32_t, vh);
+                    }
+                    continue;
+                }
                 // Codes are two's complement nibbles; ^ 8 makes them offset binary (value + 8). i8:
                 // bytes, ^ 0x80; `n` is a key's dims 0-3 of the octet and `m` its dims 4-7.
                 const uint32_t n0 = I8 ? v4c[r][0] ^ 0x80808080u

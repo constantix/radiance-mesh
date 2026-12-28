@@ -62,6 +62,10 @@
 // each per token and head (a RAD_I8 group, abi/rad_builder.h). The codes are a byte wide and a key has
 // one scale where k6_v4 has one per 32 dims; they widen to value * scale the same way.
 #define O_I8    1073741824
+// O_KVFP8 (with O_V4, never with O_K6/O_I8/O_I4R): the E4M3 cache (a RAD_F8E4M3 group): E4M3 K
+// and V bytes, no scales -- a token's row is 2 * head_dim bytes. K takes the fp8_v4 load; V stages
+// like the i8 cache's bytes and widens by E4M3 decode instead of code * scale.
+#define O_KVFP8 131072
 // O_I4R (with O_V4 | O_K6, whose staging it takes, and never with O_I8): the rotated int4 cache
 // (kv-cache-dtype i4r, abi/rad_kv_i4r.h), a token's row head_dim + 4 bytes: K's nibbles, V's, K's
 // f16 scale, V's. K and V are stored rotated (y = H D x / 16), so the kernel rotates its query once
@@ -138,9 +142,11 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     constexpr int I4R   = ((OPT & O_I4R) && K6 && !I8) ? 1 : 0;
     static_assert(!I4R || HEAD_DIM == 256, "the rotated int4 cache's transforms are 256 wide");
     constexpr int R6    = (I4R && (OPT & O_R6)) ? 1 : 0;   // i6r: the high-pair planes
+    constexpr int FP8   = ((OPT & O_KVFP8) && V4 && !K6 && !I8 && !I4R) ? 1 : 0;  // the E4M3 cache
     // A token's row in a page, and where in it V's codes, V's scales and K's scales start (and,
     // i6r, K's and V's high-pair planes).
     constexpr int ROWB  = I8 ? 2 * HEAD_DIM + 4 : I4R ? HEAD_DIM * (R6 ? 6 : 4) / 4 + 4
+                        : FP8 ? 2 * HEAD_DIM
                         : K6 ? HEAD_DIM * 22 / 16 : V4 ? HEAD_DIM * 25 / 16 : 2 * HEAD_DIM;
     constexpr int VOFF  = I8 ? HEAD_DIM : I4R ? HEAD_DIM / 2 : K6 ? HEAD_DIM * 3 / 4 : HEAD_DIM;
     constexpr int KSOFF = I8 ? 2 * HEAD_DIM : I4R ? HEAD_DIM * (R6 ? 6 : 4) / 4 : HEAD_DIM * 5 / 4;
@@ -328,7 +334,7 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     // i8: a key's 8 dims are two code words, so a pair's are four. i6r: a key's scale word carries
     // the octet's sixteen high-pair bits in its top half (packed at the fetch: a separate word a
     // key spilled the one- and three-wave forms).
-    uint32_t v4c[U4][I8 ? 4 : 2], v4s[U4][2];
+    uint32_t v4c[U4][(I8 || FP8) ? 4 : 2], v4s[U4][2];
     auto fetchV4 = [&](int k0, const int* blks) {
         #pragma unroll
         for (int r = 0; r < U4; ++r) {
@@ -347,11 +353,11 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
                     const int bk = BTS ? blks[(kk - k0) / BS] : bt[kk / BS];
                     const uint8_t* base = (const uint8_t*)a.kv + (size_t)bk * a.kv_block_stride
                                         + (size_t)kvc * a.kv_head_stride + (size_t)(kk % BS) * ROWB;
-                    if constexpr (I8) {
+                    if constexpr (I8 || FP8) {
                         const uint2 cw = *(const uint2*)(base + VOFF + o * 8);
                         v4c[r][2 * j]     = cw.x;
                         v4c[r][2 * j + 1] = cw.y;
-                        sc[j]             = *(const uint16_t*)(base + VSOFF);
+                        sc[j]             = I8 ? *(const uint16_t*)(base + VSOFF) : 0;
                     } else {
                         // i4r: one scale a key; k6_v4 / fp8_v4: one a 32-dim group.
                         v4c[r][j] = *(const uint32_t*)(base + VOFF + o * 4);
@@ -393,6 +399,21 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
                 || (NP4 % 32 == 0 ? __builtin_amdgcn_readfirstlane(warp) * 32 < NP4 - r * NTHR
                                   : u < NP4)) : u < NP4)) {
                 const int kp = u % (TILE / 2), o = u / (TILE / 2);
+                if constexpr (FP8) {
+                    // E4M3 V: the i8 staging layout, widened by E4M3 decode (no scale).
+                    uint16_t* dst = &sV16[(o * 8) * VSTR + 2 * kp
+                                        + (VSK ? 16 * (o & 3) + 8 * ((o >> 2) & 1) + 128 * (o >> 2) : 0)];
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        const h2 vl = { (_Float16)__builtin_amdgcn_cvt_f32_fp8((v4c[r][0] >> (8 * b)) & 0xFFu, 0),
+                                        (_Float16)__builtin_amdgcn_cvt_f32_fp8((v4c[r][2] >> (8 * b)) & 0xFFu, 0) };
+                        const h2 vh = { (_Float16)__builtin_amdgcn_cvt_f32_fp8((v4c[r][1] >> (8 * b)) & 0xFFu, 0),
+                                        (_Float16)__builtin_amdgcn_cvt_f32_fp8((v4c[r][3] >> (8 * b)) & 0xFFu, 0) };
+                        *(uint32_t*)(dst + b * VSTR)       = __builtin_bit_cast(uint32_t, vl);
+                        *(uint32_t*)(dst + (4 + b) * VSTR) = __builtin_bit_cast(uint32_t, vh);
+                    }
+                    continue;
+                }
                 // Two's complement nibbles; ^ 8 makes them offset binary (value + 8). i8: bytes,
                 // ^ 0x80 (value + 128); `n` is a key's dims 0-3 of the octet and `m` its dims 4-7.
                 const uint32_t n0 = I8 ? v4c[r][0] ^ 0x80808080u

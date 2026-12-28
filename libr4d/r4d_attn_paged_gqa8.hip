@@ -811,6 +811,9 @@ G8_I8_ENTRIES(i8, 516, O_KVI8)
 #if G8_BLOCK_SIZE == 4
 G8_I8_ENTRIES(i4r, 260, O_KVI4R)
 G8_I8_ENTRIES(i6r, 388, O_KVI6R)
+/* The E4M3 cache (kv-cache-dtype fp8): a token's row is 2 * 256 = 512 bytes, no scales. Same
+ * staging as the i8 cache (O_V4's), widened by E4M3 decode in the V store. */
+G8_I8_ENTRIES(fp8, 512, (O_V4 | O_KVFP8))
 #endif
 #undef G8_I8_ENTRIES
 #endif
