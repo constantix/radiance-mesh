@@ -1241,7 +1241,8 @@ struct Config {
      * a plugin that asks for them serves them (rad_kv_cache_dtype_i4r), every other refuses them at
      * declare. fp8 is an E4M3 cache, served only where the plugin's probe says so
      * (RadArchProbe::kv_fp8_ok: GLM-5.3's latent attention; DeepSeek-V4.1's compressed latent
-     * and index keys, which E4M3 entries hold exactly). i8, i6r, i4r and GLM-5.3's fp8 change the
+     * and index keys, which E4M3 entries hold exactly; Qwen4-35B-A3B's QSA layers at head_dim
+     * 256). i8, i6r, i4r and GLM-5.3's fp8 change the
      * model's output slightly, so the dtype is explicit and bf16 is the default. No "auto": it
      * would always resolve to bf16 and only add another name. */
     std::string kv_cache_dtype = "bf16";
