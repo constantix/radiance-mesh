@@ -164,6 +164,26 @@ __device__ __forceinline__ void rq_x8_to_f16x4w_mr(uint32_t lo, uint32_t hb, int
     else                     i4x8_to_f16x4w_mr(lo, s2, w4);
 }
 
+// An E2M1 FP4 code's signed level (abi/rad_kv_nvfp4.h's magnitudes).
+__device__ __forceinline__ float r4d_e2m1_level(uint32_t nib) {
+    const uint32_t idx = nib & 7u;
+    const float mag = idx == 0u ? 0.0f : idx == 1u ? 0.5f : idx == 2u ? 1.0f : idx == 3u ? 1.5f
+                    : idx == 4u ? 2.0f : idx == 5u ? 3.0f : idx == 6u ? 4.0f : 6.0f;
+    return (nib & 8u) ? -mag : mag;
+}
+
+// Eight NVFP4 codes (one dword, element 2i in bits 8i..8i+3 and 2i+1 in 8i+4..8i+7) as four
+// 16-bit dwords, dims (2i, 2i+1) in dword i, each level times the block's E4M3 scale byte.
+template<class D>
+__device__ __forceinline__ void nvfp4x8_to_16x4w(uint32_t c, uint32_t scale_byte, uint32_t* w4) {
+    const float scale = __builtin_amdgcn_cvt_f32_fp8(scale_byte, 0);
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const uint32_t lo = (c >> (8 * b)) & 15u, hi = (c >> (8 * b + 4)) & 15u;
+        w4[b] = D::pk(r4d_e2m1_level(lo) * scale, r4d_e2m1_level(hi) * scale);
+    }
+}
+
 template<class D>
 __device__ __forceinline__ void fp8x8_to_16x4w(uint2 raw, uint32_t* w4) {
     #pragma unroll

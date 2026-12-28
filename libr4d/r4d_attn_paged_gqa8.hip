@@ -814,6 +814,9 @@ G8_I8_ENTRIES(i6r, 388, O_KVI6R)
 /* The E4M3 cache (kv-cache-dtype fp8): a token's row is 2 * 256 = 512 bytes, no scales. Same
  * staging as the i8 cache (O_V4's), widened by E4M3 decode in the V store. */
 G8_I8_ENTRIES(fp8, 512, (O_V4 | O_KVFP8))
+/* The NVFP4 cache (kv-cache-dtype nvfp4): a token's row is 9 * 256 / 8 = 288 bytes (E2M1 codes
+ * and per-16-dim E4M3 scales, abi/rad_kv_nvfp4.h). */
+G8_I8_ENTRIES(nvfp4, 288, (O_V4 | O_KVNFP4))
 #endif
 #undef G8_I8_ENTRIES
 #endif
