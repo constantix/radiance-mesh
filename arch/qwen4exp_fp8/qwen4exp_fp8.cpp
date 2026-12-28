@@ -2895,6 +2895,9 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     /* The gated attention block declares the streamed store and the resolve
      * (rad_block_attn_gated_q.h). */
     out->kv_stream_ok = 1;
+    /* The E4M3 cache: libr4d's h256 paged rows (prefill/decode, gate and gate_had variants at
+     * gqa 4 and 8, page 4) read it, and libgeneric's gated store writes it. */
+    out->kv_fp8_ok = 1;
     out->draft_depth = 0;
     /* A DFlash2 drafter in the container, found by its declared `draft.architectures`: its
      * trained block size, as in qwen35_fp8. declare() also serves other power-of-two blocks.
