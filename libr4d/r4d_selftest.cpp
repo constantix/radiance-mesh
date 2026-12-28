@@ -2379,11 +2379,13 @@ static void attn_decode_scratch_band_case(const Plugin& pl) {
         if (!sel(r->name) && !sel("attn_decode_scratch")) continue;
         const char* kvs = std::strrchr(r->name, '_') + 1;
         const bool bf = !std::strcmp(kvs, "bf16kv");
+        const bool nv = !std::strcmp(kvs, "nvfp4");
         const int64_t rowe = !std::strcmp(kvs, "fp8v4") ? 25 * hd / 16
                            : !std::strcmp(kvs, "k6v4") ? 22 * hd / 16
                            : !std::strcmp(kvs, "i8") ? 2 * hd + 4
                            : !std::strcmp(kvs, "i4r") ? hd + 4          /* abi/rad_kv_i4r.h rows */
-                           : !std::strcmp(kvs, "i6r") ? 3 * hd / 2 + 4 : 2 * hd;
+                           : !std::strcmp(kvs, "i6r") ? 3 * hd / 2 + 4
+                           : nv ? 9 * hd / 8 : 2 * hd;                   /* abi/rad_kv_nvfp4.h rows */
         const int64_t bs = std::strstr(r->name, "_bs4_") ? 4 : 16;
         const int64_t max_seqs = 32, max_ctx = 200000, mb = (max_ctx + bs - 1) / bs;
         const int top = std::max(1, 64 / gqa);
@@ -2397,7 +2399,7 @@ static void attn_decode_scratch_band_case(const Plugin& pl) {
                     PI("q_len", band), PI("head_dim", hd), PI("gqa", gqa), PI("n_head", n_head),
                     PI("max_seqs", max_seqs), PI("max_ctx", max_ctx), PI("block_size", bs),
                     PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"),
-                    PS("kv_dtype", bf ? "bf16" : "fp8_e4m3") };
+                    PS("kv_dtype", bf ? "bf16" : nv ? "nvfp4" : "fp8_e4m3") };
                 RadArgs d;
                 std::memset(&d, 0, sizeof(d));
                 d.p = ps.data(); d.n_p = (int)ps.size(); d.world_size = 1;
@@ -2412,7 +2414,8 @@ static void attn_decode_scratch_band_case(const Plugin& pl) {
                     for (int64_t n = 1; n <= max_seqs; ++n) {
                         std::vector<RadTensor> ts = {
                             T(fake, RAD_BF16, { n * q, n_head, hd }),
-                            T(fake, bf ? RAD_BF16 : RAD_F8E4M3, { n * mb, kv, bs, rowe }),
+                            T(fake, bf ? RAD_BF16 : nv ? (uint32_t)RAD_NVFP4 : RAD_F8E4M3,
+                              { n * mb, kv, bs, rowe }),
                             T(fake, RAD_I32, { n, mb }), T(fake, RAD_I32, { n }),
                             T(fake, RAD_F32, { n, kv }), T(fake, RAD_F32, { n, kv }),
                             T(nullptr, RAD_I32, { n + 1 }),
