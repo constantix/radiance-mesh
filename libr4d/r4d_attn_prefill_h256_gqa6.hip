@@ -461,18 +461,24 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                 }
                 if constexpr (NVFP4) {
                     // E2M1 V: the pair's block scales ride packed in v4s[r][0] (OLDV4's packing).
+                    // Each key's octet widens to bf16 levels first; a row pair then crosses the
+                    // keys at one dim, each half scaled by its key's block scale.
                     const float s0 = __builtin_amdgcn_cvt_f32_fp8(v4s[r][0] & 0xFFu, 0);
                     const float s1 = __builtin_amdgcn_cvt_f32_fp8((v4s[r][0] >> 16) & 0xFFu, 0);
+                    uint32_t k0w[4], k1w[4];
+                    nvfp4x8_to_bf16x4w(v4c[r][0], k0w);
+                    nvfp4x8_to_bf16x4w(v4c[r][1], k1w);
                     uint16_t* dst = &sV16[(o * 8) * VSTR + 2 * kp];
                     #pragma unroll
                     for (int b = 0; b < 4; ++b) {
-                        const uint32_t n0 = v4c[r][0] >> (8 * b), n1 = v4c[r][1] >> (8 * b);
-                        const uint32_t vl = D::pk(r4d_e2m1_level(n0 & 15u) * s0,
-                                                    r4d_e2m1_level(n1 & 15u) * s1);
-                        const uint32_t vh = D::pk(r4d_e2m1_level((n0 >> 4) & 15u) * s0,
-                                                    r4d_e2m1_level((n1 >> 4) & 15u) * s1);
-                        *(uint32_t*)(dst + (2 * b) * VSTR)       = vl;
-                        *(uint32_t*)(dst + (2 * b + 1) * VSTR)   = vh;
+                        const uint32_t vl = __builtin_amdgcn_perm(k1w[b], k0w[b], 0x05040100u);
+                        const uint32_t vh = __builtin_amdgcn_perm(k1w[b], k0w[b], 0x07060302u);
+                        *(uint32_t*)(dst + (2 * b) * VSTR) =
+                            D::pk(__builtin_bit_cast(float, vl << 16) * s0,
+                                  __builtin_bit_cast(float, vl & 0xFFFF0000u) * s1);
+                        *(uint32_t*)(dst + (2 * b + 1) * VSTR) =
+                            D::pk(__builtin_bit_cast(float, vh << 16) * s0,
+                                  __builtin_bit_cast(float, vh & 0xFFFF0000u) * s1);
                     }
                     continue;
                 }

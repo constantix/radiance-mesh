@@ -173,15 +173,42 @@ __device__ __forceinline__ float r4d_e2m1_level(uint32_t nib) {
 }
 
 // Eight NVFP4 codes (one dword, element 2i in bits 8i..8i+3 and 2i+1 in 8i+4..8i+7) as four
-// 16-bit dwords, dims (2i, 2i+1) in dword i, each level times the block's E4M3 scale byte.
+// bf16x2 levels, dims (2i, 2i+1) in dword i, by permuted table gathers: the levels are exact
+// in bf16, so their hi/lo bytes for idx 0..7 (0, .5, 1, 1.5, 2, 3, 4, 6) ride in two perm
+// sources each and one dword's nibbles gather a byte lane apiece -- twelve perms against eight
+// select chains. Signs fold into the hi bytes before the interleaves: element 2i's sign sits
+// at c bit 8i+3, so <<4 lands it on byte i's bit 7; the odd elements' at 8i+7, already there.
+__device__ __forceinline__ void nvfp4x8_to_bf16x4w(uint32_t c, uint32_t* w4) {
+    constexpr uint32_t HA = 0x3F3F3F00u, HB = 0x40404040u;   /* hi bytes, idx 0..3 / 4..7 */
+    constexpr uint32_t LA = 0xC0800000u, LB = 0xC0804000u;   /* lo bytes, idx 0..3 / 4..7 */
+    const uint32_t e  = c & 0x07070707u;                     /* even elements' idx, a byte lane each */
+    const uint32_t o  = (c >> 4) & 0x07070707u;              /* odd elements' idx */
+    const uint32_t pHe = __builtin_amdgcn_perm(HB, HA, e) ^ ((c << 4) & 0x80808080u);
+    const uint32_t pHo = __builtin_amdgcn_perm(HB, HA, o) ^ (c & 0x80808080u);
+    const uint32_t pLe = __builtin_amdgcn_perm(LB, LA, e);
+    const uint32_t pLo = __builtin_amdgcn_perm(LB, LA, o);
+    const uint32_t e01 = __builtin_amdgcn_perm(pHe, pLe, 0x05010400u);  /* elements 0, 2 */
+    const uint32_t e23 = __builtin_amdgcn_perm(pHe, pLe, 0x07030602u);  /* elements 4, 6 */
+    const uint32_t o01 = __builtin_amdgcn_perm(pHo, pLo, 0x05010400u);  /* elements 1, 3 */
+    const uint32_t o23 = __builtin_amdgcn_perm(pHo, pLo, 0x07030602u);  /* elements 5, 7 */
+    w4[0] = __builtin_amdgcn_perm(o01, e01, 0x05040100u);
+    w4[1] = __builtin_amdgcn_perm(o01, e01, 0x07060302u);
+    w4[2] = __builtin_amdgcn_perm(o23, e23, 0x05040100u);
+    w4[3] = __builtin_amdgcn_perm(o23, e23, 0x07060302u);
+}
+
+// Eight NVFP4 codes as four 16-bit dwords, dims (2i, 2i+1) in dword i, each level times the
+// block's E4M3 scale byte. The levels are bf16-exact, so a pair widens by shifting its halves
+// up into f32 (the lo half's shift drops the hi half away).
 template<class D>
 __device__ __forceinline__ void nvfp4x8_to_16x4w(uint32_t c, uint32_t scale_byte, uint32_t* w4) {
     const float scale = __builtin_amdgcn_cvt_f32_fp8(scale_byte, 0);
+    uint32_t lv[4];
+    nvfp4x8_to_bf16x4w(c, lv);
     #pragma unroll
-    for (int b = 0; b < 4; ++b) {
-        const uint32_t lo = (c >> (8 * b)) & 15u, hi = (c >> (8 * b + 4)) & 15u;
-        w4[b] = D::pk(r4d_e2m1_level(lo) * scale, r4d_e2m1_level(hi) * scale);
-    }
+    for (int b = 0; b < 4; ++b)
+        w4[b] = D::pk(__builtin_bit_cast(float, lv[b] << 16) * scale,
+                      __builtin_bit_cast(float, lv[b] & 0xFFFF0000u) * scale);
 }
 
 template<class D>
