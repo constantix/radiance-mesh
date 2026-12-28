@@ -1273,6 +1273,7 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.kv_dtype = cfg_.kv_cache_dtype == "i8" ? RAD_I8
                 : cfg_.kv_cache_dtype == "i4r" ? RAD_I4R
                 : cfg_.kv_cache_dtype == "i6r" ? RAD_I6R
+                : cfg_.kv_cache_dtype == "nvfp4" ? RAD_NVFP4
                 : cfg_.kv_cache_dtype == "fp8" ? RAD_F8E4M3 : RAD_BF16;
     bc.tp_attn_rows = cfg_.tp_attn_rows;
     bc.weight_prefetch_off = cfg_.weight_prefetch ? 0 : 1;

@@ -1234,7 +1234,7 @@ struct Config {
     /* --gpu-memory-mib: claim this much of every card; 0 uses gpu_headroom_mib. Inverse of
      * headroom: N + headroom = the card, in MiB. Not with --gpu-headroom-mib. */
     int64_t gpu_memory_mib = 0;
-    /* --kv-cache-dtype bf16|i8|i6r|i4r|fp8. i8 keeps K and V as int8 codes with one f16 scale each
+    /* --kv-cache-dtype bf16|i8|i6r|i4r|fp8|nvfp4. i8 keeps K and V as int8 codes with one f16 scale each
      * per (token, head) (abi/rad_builder.h); it halves the per-token cost, most of the KV pool at
      * production context. i6r/i4r keep them rotated (a signed Hadamard) at 6 or 4 bits with one f16
      * scale each (abi/rad_kv_i4r.h), 1.5 head_dim + 4 and head_dim + 4 bytes a token and head; only
@@ -1242,7 +1242,8 @@ struct Config {
      * declare. fp8 is an E4M3 cache, served only where the plugin's probe says so
      * (RadArchProbe::kv_fp8_ok: GLM-5.3's latent attention; DeepSeek-V4.1's compressed latent
      * and index keys, which E4M3 entries hold exactly; Qwen4-35B-A3B's QSA layers at head_dim
-     * 256). i8, i6r, i4r and GLM-5.3's fp8 change the
+     * 256). nvfp4 keeps E2M1 codes with a per-16-dim E4M3 block scale each (abi/rad_kv_nvfp4.h),
+     * served where a plugin asks for it by name (qwen4exp), like the rotated caches. i8, i6r, i4r and GLM-5.3's fp8 change the
      * model's output slightly, so the dtype is explicit and bf16 is the default. No "auto": it
      * would always resolve to bf16 and only add another name. */
     std::string kv_cache_dtype = "bf16";

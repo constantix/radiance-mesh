@@ -140,6 +140,9 @@ enum {
      * are those bytes. */
     RAD_I4R     = 38,
     RAD_I6R     = 39,
+    /* The NVFP4 KV cache (abi/rad_kv_nvfp4.h): E2M1 codes with a per-16-dim E4M3 block scale,
+     * 9 * head_dim / 8 bytes a token and head. A cache row, like the rotated caches above. */
+    RAD_NVFP4   = 40,
 
     RAD_DT_PLUGIN_BASE = 256
 };
@@ -186,6 +189,7 @@ static const RadDtRow rad_dt_table[] = {
     { RAD_U16,     "u16",      16 },
     { RAD_I4R,     "i4r",       8 },
     { RAD_I6R,     "i6r",       8 },
+    { RAD_NVFP4,   "nvfp4",     8 },
 };
 enum { RAD_DT_TABLE_N = (int)(sizeof(rad_dt_table) / sizeof(rad_dt_table[0])) };
 

@@ -1120,7 +1120,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* The rotated int4 and int6 caches (abi/rad_kv_i4r.h) are served here: libr4d's head_dim
          * 256, 4-token page rows at six and twelve queries a KV head read them, and so do libref
          * and libavx. */
-        fd.dtype     = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
+        /* The NVFP4 cache is served here by name (the rotated rows' sibling at the same
+         * geometries); every other dtype goes through the shared resolver. */
+        fd.dtype     = (ctx && ctx->kv_dtype == RAD_NVFP4) ? RAD_NVFP4
+                                                          : rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
+        if (fd.dtype == RAD_NVFP4 && g.head_dim != 256) {
+            fprintf(stderr, "radiance: --kv-cache-dtype nvfp4: the NVFP4 cache's attention rows "
+                            "are at head_dim 256, this model's is %lld; i8 is the 8-bit cache\n",
+                    (long long)g.head_dim);
+            return RAD_E_UNSUPPORTED;
+        }
         if ((fd.dtype == RAD_I4R || fd.dtype == RAD_I6R) && g.head_dim != 256) {
             fprintf(stderr, "radiance: --kv-cache-dtype %s: the rotated cache's attention rows "
                             "are at head_dim 256, this model's is %lld; i8 is the 8-bit cache\n",

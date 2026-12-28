@@ -428,8 +428,8 @@ bool parse_kv_cache_dtype(const char*, const char* v, Config* c, ParseCtx*) {
         return false;
     }
     if (std::strcmp(v, "bf16") && std::strcmp(v, "i8") && std::strcmp(v, "i6r") &&
-        std::strcmp(v, "i4r") && std::strcmp(v, "fp8")) {
-        RAD_ERR("--kv-cache-dtype takes bf16, i8, i6r, i4r or fp8, not '%s'", v);
+        std::strcmp(v, "i4r") && std::strcmp(v, "fp8") && std::strcmp(v, "nvfp4")) {
+        RAD_ERR("--kv-cache-dtype takes bf16, i8, i6r, i4r, fp8 or nvfp4, not '%s'", v);
         return false;
     }
     c->kv_cache_dtype = v;
