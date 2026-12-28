@@ -316,6 +316,8 @@ static const RadConstraint cKvF16[]  = { C_IN("kv_dtype", "f16"), C_DIV("head_di
                                          C_DIV("block_size", 16) };
 static const RadConstraint cKvFp8[]  = { C_IN("kv_dtype", "fp8_e4m3"), C_DIV("head_dim", 2),
                                          C_DIV("block_size", 16) };
+static const RadConstraint cKvNvfp4[] = { C_IN("kv_dtype", "nvfp4"), C_DIV("head_dim", 16),
+                                          C_LE("head_dim", 1024), C_GE("block_size", 1) };
 static const RadConstraint cKvStore[]   = { C_GE("block_size", 1), C_IN("kv_dtype", "bf16") };
 static const RadConstraint cKvStoreStreamedI8[] = { C_GE("block_size", 1), C_DIV("head_dim", 4),
                                                     C_LE("head_dim", 1024),
@@ -2441,6 +2443,12 @@ ROW_DEV_NOTUNE("kv_store_fp8", "kv_store", "attn",
     "any head_dim and block size; a wave a (token, head) pair; the scale divides before the encode",
     "bf16 k and v, i32 slot mapping, fp8_e4m3 cache",
     GEN_PRIO_ONLY, cKvFp8, gen_rad_kv_store, nullptr, nullptr, nullptr, gen_shape_kv_store),
+
+ROW_DEV_NOTUNE("kv_store_nvfp4", "kv_store", "attn",
+    "scatter k and v into a paged NVFP4 cache, one workgroup a token and head",
+    "cache exactly [n_blocks, kv_heads, block_size, 9*head_dim/8]; head_dim a multiple of 16, at most 1024; a negative or out-of-range slot stores nothing",
+    "bf16 k and v, NVFP4 K and V (E2M1 codes, per-16-dim E4M3 block scales, abi/rad_kv_nvfp4.h), i32 slot mapping",
+    GEN_PRIO_ONLY, cKvNvfp4, gen_rad_kv_store, nullptr, nullptr, nullptr, gen_shape_kv_store),
 
 ROW_DEV_NOTUNE("norm_add_norm_bf16", "norm_add_norm", "norm",
     "post-norm, residual add, next pre-norm: one block a row, rounding where the chain rounds",

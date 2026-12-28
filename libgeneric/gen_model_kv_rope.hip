@@ -1,11 +1,12 @@
 /* gen_model_kv_rope.hip -- hardware-neutral RoPE (bf16 + f32 encoder_rope, neox/gptj/mrope/imrope/axial)
- * and paged KV store (bf16, int8, streamed bf16/int8).
+ * and paged KV store (bf16, int8, nvfp4, streamed bf16/int8).
  * Backend-only tails (kv_store_i4r/i6r in libr4d, kv_store_fp8/fp8v4/k6v4 in libr4d/libhalo) remain in place. */
 #include "gen_common.h"
 #include <hip/hip_fp16.h>
 #include "gen_chain.h"
 #include "gen_fwht.h"
 #include "rad_yarn.h"
+#include "rad_kv_nvfp4.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -775,7 +776,74 @@ __global__ void kv_store_fp8_kernel(
     }
 }
 
+/* The NVFP4 plain store (abi/rad_kv_nvfp4.h): a head's K and V each as E2M1 codes with a
+ * per-16-dim E4M3 block scale -- the gated prologue's bytes (gen_qk_norm_rope_gate.hip) from a
+ * plain scatter. One workgroup a (token, head), one dim a lane; 16-dim blocks align in a wave
+ * (head_dim a multiple of 16), so the block amax is a butterfly over the wave, the even lane
+ * packs its pair's byte and the block's first lane its scale byte. */
+__global__ __launch_bounds__(1024) void kv_store_nvfp4_kernel(
+    const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+    const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
+    uint32_t head_dim, uint32_t kv_heads, uint32_t block_size, uint32_t n_blocks,
+    uint32_t k_ld, uint32_t v_ld) {
+    const uint32_t t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+    const bool in = d < head_dim;
+    const float kf = in ? bf16_to_f32(k[(size_t)t * k_ld + (size_t)h * head_dim + d]) : 0.0f;
+    const float vf = in ? bf16_to_f32(v[(size_t)t * v_ld + (size_t)h * head_dim + d]) : 0.0f;
+    auto blkmax = [](float x) {
+        #pragma unroll
+        for (int o = 1; o < 16; o <<= 1) x = fmaxf(x, __shfl_xor(x, o, 32));
+        return x;
+    };
+    auto scaleb = [](float amax) -> uint32_t {
+        if (!(amax > 0.0f)) return 0;
+        const float want = amax / 6.0f;
+        uint32_t b = gen_f32_to_e4m3(want);
+        while (b < 0x7Eu && gen_e4m3_to_f32(b) < want) ++b;
+        return b;
+    };
+    const uint32_t ksb = scaleb(blkmax(fabsf(kf))), vsb = scaleb(blkmax(fabsf(vf)));
+    const uint32_t kn = rad_kvn_encode(kf, gen_e4m3_to_f32(ksb));
+    const uint32_t vn = rad_kvn_encode(vf, gen_e4m3_to_f32(vsb));
+    const uint32_t kn1 = (uint32_t)__shfl_xor((int)kn, 1, 32);
+    const uint32_t vn1 = (uint32_t)__shfl_xor((int)vn, 1, 32);
+    const int32_t s = slot[t];
+    if (!in || s < 0 || (uint32_t)s / block_size >= n_blocks) return;
+    const uint32_t blk = (uint32_t)s / block_size, off = (uint32_t)s % block_size;
+    uint8_t* __restrict__ c =
+        kv + (((size_t)blk * kv_heads + h) * block_size + off) * (9u * head_dim / 8u);
+    if ((d & 1u) == 0u) {
+        c[d / 2]                = (uint8_t)(kn | (kn1 << 4));
+        c[head_dim / 2 + d / 2] = (uint8_t)(vn | (vn1 << 4));
+    }
+    if ((d & 15u) == 0u) {
+        c[head_dim + d / 16]                 = (uint8_t)ksb;
+        c[head_dim + head_dim / 16 + d / 16] = (uint8_t)vsb;
+    }
+}
+
+static int kv_store_nvfp4_emit(const RadArgs* a, RadStream stream) {
+    KvStoreGeom g{};
+    const int rc = kv_store_geom(a, &g, 18, 0);   /* a row is 9 * head_dim / 8 bytes */
+    if (rc != RAD_OK) return rc;
+    if (g.kv->dtype != RAD_NVFP4) return GEN_NO(RAD_E_DTYPE);
+    if (g.head_dim % 16 || g.head_dim > 1024) return GEN_NO(RAD_E_SHAPE);
+    const long long k_ld = g.k_ld ? g.k_ld : g.kv_heads * g.head_dim;
+    const long long v_ld = g.v_ld ? g.v_ld : g.kv_heads * g.head_dim;
+    const uint32_t thr = (uint32_t)((g.head_dim + 31) / 32 * 32);
+    return GEN_EMIT(stream, kv_store_nvfp4_kernel, dim3((uint32_t)g.T, (uint32_t)g.kv_heads),
+                    dim3(thr), 0,
+                    (const uint16_t*)gen_addr(g.k), (const uint16_t*)gen_addr(g.v),
+                    (const int32_t*)gen_addr(g.sm), (uint8_t*)gen_addr(g.kv),
+                    (uint32_t)g.head_dim, (uint32_t)g.kv_heads, (uint32_t)g.block_size,
+                    (uint32_t)g.n_blocks, (uint32_t)k_ld, (uint32_t)v_ld) == RAD_OK
+        ? RAD_OK
+        : RAD_E_DEVICE;
+}
+
 extern "C" int gen_rad_kv_store(const RadArgs* a, RadStream s) {
+    const RadTensor* kvt = gen_opt(a, KS_CACHE);
+    if (kvt && kvt->dtype == RAD_NVFP4) return kv_store_nvfp4_emit(a, s);
     KvStoreGeom g{};
     const int rc = kv_store_geom(a, &g);
     if (rc != RAD_OK) return rc;
