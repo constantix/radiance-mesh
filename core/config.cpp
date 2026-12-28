@@ -823,12 +823,14 @@ const std::vector<ConfigOpt>& config_opts() {
                 "VRAM left unclaimed on every card (default 96).\n"
                 "Not with --gpu-memory-mib", &Config::gpu_headroom_mib, 0, INT64_MAX / ((int64_t)1 << 20), nullptr, "--gpu-headroom"),
         opt_custom("--kv-cache-dtype", "T",
-                "bf16 (default) | i8 | i6r | i4r | fp8 -- i8 halves what a\n"
+                "bf16 (default) | i8 | i6r | i4r | fp8 | nvfp4 -- i8 halves what a\n"
                 "token of context costs: K and V as int8 with one scale each per\n"
                 "token and head. i6r/i4r: the rotated caches at 6/4-bit codes,\n"
                 "3/4 and half of i8's bytes, where a plugin serves them. fp8\n"
                 "(E4M3): GLM-5.3's latent cache; DeepSeek-V4.1's compressed\n"
-                "latent and index keys, exact (the bf16 cache's bits)",
+                "latent and index keys, exact (the bf16 cache's bits). nvfp4:\n"
+                "E2M1 codes with a per-16-dim E4M3 block scale, where a plugin\n"
+                "serves it by name (qwen4exp)",
                 parse_kv_cache_dtype, [](const Config& c) { return c.kv_cache_dtype; }),
         opt_str_enum("--state-cache-dtype", "T",
                 "f32 (default) | f16 -- the recurrent state cache (delta net):\n"
