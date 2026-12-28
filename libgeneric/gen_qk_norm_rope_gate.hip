@@ -114,14 +114,8 @@ __device__ __forceinline__ void gen_qk_norm_rope_gate_body(GEN_QK_NORM_ROPE_GATE
         for (int o = 1; o < 16; o <<= 1) v = fmaxf(v, __shfl_xor(v, o, 32));
         return v;
       };
-      auto scaleb = [](float amax) -> uint32_t {
-        if (!(amax > 0.0f)) return 0;
-        const float want = amax / 6.0f;
-        uint32_t b = gen_f32_to_e4m3(want);
-        while (b < 0x7Eu && gen_e4m3_to_f32(b) < want) ++b;
-        return b;
-      };
-      const uint32_t ksb = scaleb(blkmax(fabsf(kf))), vsb = scaleb(blkmax(fabsf(vf)));
+      const uint32_t ksb = rad_kvn_block_scale(blkmax(fabsf(kf)));
+      const uint32_t vsb = rad_kvn_block_scale(blkmax(fabsf(vf)));
       const uint32_t kn = rad_kvn_encode(kf, gen_e4m3_to_f32(ksb));
       const uint32_t vn = rad_kvn_encode(vf, gen_e4m3_to_f32(vsb));
       const uint32_t kn1 = (uint32_t)__shfl_xor((int)kn, 1, 32);
