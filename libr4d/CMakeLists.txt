@@ -77,6 +77,7 @@ set(R4D_UNITS
   "r4d_attn_paged_h256_gqa4_bs4|"
   "r4d_attn_paged_h256_gqa8_bs4|"
   "r4d_attn_qsa_pair_i8|"
+  "r4d_attn_qsa_pair_fp8|"
   "r4d_attn_qsa_pair_nvfp4|"
   "r4d_attn_qsa_pair_bf16|"
   # head_dim 128/256 and 512 at 1, 2, 4 or 8 queries per KV head with any window: Gemma 4's sliding

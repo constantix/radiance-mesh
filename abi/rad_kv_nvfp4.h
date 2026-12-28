@@ -86,4 +86,16 @@ static inline RAD_KVN_HD uint32_t rad_kvn_encode(float v, float scale) {
     return (v < 0.0f ? 8u : 0u) | (hi << 2) | (mid << 1) | lo;
 }
 
+/* Reciprocal-multiply form for GPU stores: pass rcp = (scale > 0) ? (1.0f / scale) : 0.0f
+ * computed once per 16-dim block. Matches FlashInfer's rcp.approx * v form (<=1 ulp vs divide,
+ * flips a code only within 1 ulp of a midpoint). */
+static inline RAD_KVN_HD uint32_t rad_kvn_encode_rcp(float v, float rcp) {
+    if (!(rcp > 0.0f)) return 0;
+    const float a = (v < 0.0f ? -v : v) * rcp;
+    const uint32_t hi  = a >= 1.75f;
+    const uint32_t mid = hi ? (a >= 3.5f) : (a >= 0.75f);
+    const uint32_t lo  = a > (hi ? (mid ? 5.0f : 2.5f) : (mid ? 1.25f : 0.25f));
+    return (v < 0.0f ? 8u : 0u) | (hi << 2) | (mid << 1) | lo;
+}
+
 #endif

@@ -116,8 +116,11 @@ __device__ __forceinline__ void gen_qk_norm_rope_gate_body(GEN_QK_NORM_ROPE_GATE
       };
       const uint32_t ksb = rad_kvn_block_scale(blkmax(fabsf(kf)));
       const uint32_t vsb = rad_kvn_block_scale(blkmax(fabsf(vf)));
-      const uint32_t kn = rad_kvn_encode(kf, gen_e4m3_to_f32(ksb));
-      const uint32_t vn = rad_kvn_encode(vf, gen_e4m3_to_f32(vsb));
+      const float ksc = gen_e4m3_to_f32(ksb), vsc = gen_e4m3_to_f32(vsb);
+      const float krcp = ksc > 0.0f ? (1.0f / ksc) : 0.0f;
+      const float vrcp = vsc > 0.0f ? (1.0f / vsc) : 0.0f;
+      const uint32_t kn = rad_kvn_encode_rcp(kf, krcp);
+      const uint32_t vn = rad_kvn_encode_rcp(vf, vrcp);
       const uint32_t kn1 = (uint32_t)__shfl_xor((int)kn, 1, 32);
       const uint32_t vn1 = (uint32_t)__shfl_xor((int)vn, 1, 32);
       const int32_t sl = kvs.slot[tok];
