@@ -5,6 +5,7 @@
 #include "gen_common.h"
 #include "gen_chain.h"
 #include "rad_yarn.h"
+#include "rad_kv_nvfp4.h"
 #include <hip/hip_bf16.h>
 #include <cstdint>
 #include <cmath>
@@ -24,7 +25,8 @@ struct QkKvStore {
 };
 
 enum { QK_KV_NONE = 0, QK_KV_FP8 = 1, QK_KV_BF16 = 2,
-       QK_KV_STREAMED = 5, QK_KV_STREAMED_BF16 = 6, QK_KV_I8 = 7, QK_KV_STREAMED_I8 = 8 };
+       QK_KV_STREAMED = 5, QK_KV_STREAMED_BF16 = 6, QK_KV_I8 = 7, QK_KV_STREAMED_I8 = 8,
+       QK_KV_NVFP4 = 9, QK_KV_STREAMED_NVFP4 = 10 };
 
 #define GEN_QK_NORM_ROPE_GATE_PARAMS                                                            \
     const __hip_bfloat16* __restrict__ QG, const __hip_bfloat16* __restrict__ K,                \
@@ -100,7 +102,62 @@ __device__ __forceinline__ void gen_qk_norm_rope_gate_body(GEN_QK_NORM_ROPE_GATE
     if (!isk && GO) GO[((size_t)tok * nq + lh) * HD + t] = in[HD + t];
   }
 
-  if constexpr (KV == QK_KV_I8 || KV == QK_KV_STREAMED_I8) {
+  if constexpr (KV == QK_KV_NVFP4 || KV == QK_KV_STREAMED_NVFP4) {
+    if (isk) {
+      const bool in_h = t < HD;
+      const float kf = in_h ? __bfloat162float(__float2bfloat16(res)) : 0.0f;
+      const float vf =
+          in_h ? __bfloat162float(kvs.v[(size_t)tok * kvs.v_pitch + (size_t)lh * HD + t]) : 0.0f;
+      // The block amax over this lane's 16-dim block (lanes are dims; blocks align in the wave).
+      auto blkmax = [](float v) {
+        #pragma unroll
+        for (int o = 1; o < 16; o <<= 1) v = fmaxf(v, __shfl_xor(v, o, 32));
+        return v;
+      };
+      auto scaleb = [](float amax) -> uint32_t {
+        if (!(amax > 0.0f)) return 0;
+        const float want = amax / 6.0f;
+        uint32_t b = gen_f32_to_e4m3(want);
+        while (b < 0x7Eu && gen_e4m3_to_f32(b) < want) ++b;
+        return b;
+      };
+      const uint32_t ksb = scaleb(blkmax(fabsf(kf))), vsb = scaleb(blkmax(fabsf(vf)));
+      const uint32_t kn = rad_kvn_encode(kf, gen_e4m3_to_f32(ksb));
+      const uint32_t vn = rad_kvn_encode(vf, gen_e4m3_to_f32(vsb));
+      const uint32_t kn1 = (uint32_t)__shfl_xor((int)kn, 1, 32);
+      const uint32_t vn1 = (uint32_t)__shfl_xor((int)vn, 1, 32);
+      const int32_t sl = kvs.slot[tok];
+      constexpr bool STREAMED = KV == QK_KV_STREAMED_NVFP4;
+      const uint32_t id_space = (uint32_t)(STREAMED ? kvs.blocks : kvs.n_blocks);
+      if (in_h && sl >= 0 && (uint32_t)sl / (uint32_t)kvs.block_size < id_space) {
+        const uint32_t blk = (uint32_t)sl / (uint32_t)kvs.block_size;
+        const uint32_t off = (uint32_t)sl % (uint32_t)kvs.block_size;
+        const size_t rowb = (size_t)(HD + HD / 8);
+        auto put = [&](unsigned char* c_dst) {
+          if ((t & 1) == 0) {
+            c_dst[t / 2]          = (unsigned char)(kn | (kn1 << 4));
+            c_dst[HD / 2 + t / 2] = (unsigned char)(vn | (vn1 << 4));
+          }
+          if ((t & 15) == 0) {
+            c_dst[HD + t / 16]           = (unsigned char)ksb;
+            c_dst[HD + HD / 16 + t / 16] = (unsigned char)vsb;
+          }
+        };
+        if constexpr (STREAMED) {
+          const size_t o = ((size_t)lh * kvs.block_size + off) * rowb;
+          const size_t brow = (size_t)nkv * kvs.block_size * rowb;
+          put((unsigned char*)kvs.host + (size_t)blk * brow + o);
+          const int32_t rs = gen_kv_stream_claim(kvs.res, kvs.slot_block, blk,
+                                                 (uint32_t)kvs.n_blocks, kvs.res[blk],
+                                                 gen_kv_stream_first(kvs.slot, tok, sl, off));
+          if (rs >= 0 && (uint32_t)rs < (uint32_t)kvs.n_blocks)
+            put((unsigned char*)kvs.cache + (size_t)rs * brow + o);
+        } else {
+          put((unsigned char*)kvs.cache + (((size_t)blk * nkv + lh) * kvs.block_size + off) * rowb);
+        }
+      }
+    }
+  } else if constexpr (KV == QK_KV_I8 || KV == QK_KV_STREAMED_I8) {
     if (isk) {
       __shared__ float s_m[2][THR / 32];
       const bool in_h = t < HD;
@@ -359,17 +416,19 @@ extern "C" int gen_rad_qk_norm_rope_gate_kv_store(const RadArgs* args, RadStream
   const char* kvd = gen_gets(args, "kv_dtype");
   const uint32_t want = kvd ? rad_dtype_parse(kvd) : (uint32_t)RAD_DT_INVALID;
   if (v->dtype != RAD_BF16 || sm->dtype != RAD_I32 || kv->dtype != want ||
-      (kv->dtype != RAD_F8E4M3 && kv->dtype != RAD_BF16 && kv->dtype != RAD_I8))
+      (kv->dtype != RAD_F8E4M3 && kv->dtype != RAD_BF16 && kv->dtype != RAD_I8 &&
+       kv->dtype != RAD_NVFP4))
     return GEN_NO(RAD_E_DTYPE);
   if (!gen_contig(sm) || !gen_contig(kv)) return GEN_NO(RAD_E_STRIDE);
   const bool i8 = kv->dtype == RAD_I8;
+  const bool nvfp4 = kv->dtype == RAD_NVFP4;
 
   const long long hd  = gen_geti_or(args, "head_dim", 0);
   const long long nkv = gen_geti_or(args, "n_head_kv", 0);
   const long long bs  = gen_geti_or(args, "block_size", 0);
   if (hd <= 0 || nkv <= 0 || bs <= 0) return GEN_NO(RAD_E_SHAPE);
   if (kv->rank != 4 || kv->shape[1] != nkv || kv->shape[2] != bs ||
-      kv->shape[3] != (i8 ? 2 * hd + 4 : 2 * hd))
+      kv->shape[3] != (i8 ? 2 * hd + 4 : nvfp4 ? 9 * hd / 8 : 2 * hd))
     return GEN_NO(RAD_E_SHAPE);
   const long long M = qg ? qg->shape[0] : k->shape[0];
   long long Mv = 0;
@@ -391,6 +450,7 @@ extern "C" int gen_rad_qk_norm_rope_gate_kv_store(const RadArgs* args, RadStream
   kvs.k_inv      = 1.0f / (float)ks;
   kvs.v_inv      = 1.0f / (float)vs;
   if (i8) return qk_body<QK_KV_I8>(args, stream, kvs);
+  if (nvfp4) return qk_body<QK_KV_NVFP4>(args, stream, kvs);
   return kv->dtype == RAD_BF16 ? qk_body<QK_KV_BF16>(args, stream, kvs)
                                : qk_body<QK_KV_FP8>(args, stream, kvs);
 }
@@ -408,20 +468,22 @@ extern "C" int gen_rad_qk_norm_rope_gate_kv_store_streamed(const RadArgs* args, 
   const char* kvd = gen_gets(args, "kv_dtype");
   const uint32_t want = kvd ? rad_dtype_parse(kvd) : (uint32_t)RAD_DT_INVALID;
   if (v->dtype != RAD_BF16 || sm->dtype != RAD_I32 || kv->dtype != want ||
-      (kv->dtype != RAD_F8E4M3 && kv->dtype != RAD_BF16 && kv->dtype != RAD_I8) ||
+      (kv->dtype != RAD_F8E4M3 && kv->dtype != RAD_BF16 && kv->dtype != RAD_I8 &&
+       kv->dtype != RAD_NVFP4) ||
       res->dtype != RAD_I32 || ho->dtype != RAD_U8 || (sb && sb->dtype != RAD_I32))
     return GEN_NO(RAD_E_DTYPE);
   if (!gen_contig(sm) || !gen_contig(kv) || !gen_contig(res) || !gen_contig(ho) ||
       ho->rank != 2 || (sb && !gen_contig(sb)))
     return GEN_NO(RAD_E_STRIDE);
   const bool i8 = kv->dtype == RAD_I8;
+  const bool nvfp4 = kv->dtype == RAD_NVFP4;
 
   const long long hd  = gen_geti_or(args, "head_dim", 0);
   const long long nkv = gen_geti_or(args, "n_head_kv", 0);
   const long long bs  = gen_geti_or(args, "block_size", 0);
   if (hd <= 0 || nkv <= 0 || bs <= 0) return GEN_NO(RAD_E_SHAPE);
   if (kv->rank != 4 || kv->shape[1] != nkv || kv->shape[2] != bs ||
-      kv->shape[3] != (i8 ? 2 * hd + 4 : 2 * hd))
+      kv->shape[3] != (i8 ? 2 * hd + 4 : nvfp4 ? 9 * hd / 8 : 2 * hd))
     return GEN_NO(RAD_E_SHAPE);
   const long long M = qg ? qg->shape[0] : k->shape[0];
   long long Mv = 0;
@@ -430,6 +492,7 @@ extern "C" int gen_rad_qk_norm_rope_gate_kv_store_streamed(const RadArgs* args, 
   if (Mv < M || gen_numel(sm) != M) return GEN_NO(RAD_E_SHAPE);
 
   const long long row    = i8 ? nkv * bs * (2 * hd + 4)
+                               : nvfp4 ? nkv * bs * (9 * hd / 8)
                                : nkv * bs * 2 * hd * (kv->dtype == RAD_BF16 ? 2 : 1);
   const long long blocks = ho->shape[0], slots = kv->shape[0];
   if (blocks <= 0 || slots <= 0 || row <= 0) return GEN_NO(RAD_E_SHAPE);
@@ -455,6 +518,7 @@ extern "C" int gen_rad_qk_norm_rope_gate_kv_store_streamed(const RadArgs* args, 
   kvs.host       = gen_wp(ho);
   kvs.blocks     = (int)blocks;
   if (i8) return qk_body<QK_KV_STREAMED_I8>(args, stream, kvs);
+  if (nvfp4) return qk_body<QK_KV_STREAMED_NVFP4>(args, stream, kvs);
   return kv->dtype == RAD_BF16 ? qk_body<QK_KV_STREAMED_BF16>(args, stream, kvs)
                                : qk_body<QK_KV_STREAMED>(args, stream, kvs);
 }

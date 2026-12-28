@@ -17,13 +17,13 @@
 #define RAD_KVN_HD
 #endif
 
-static inline int64_t rad_kvn_row_bytes(int64_t head_dim) { return head_dim + head_dim / 8; }
-static inline int64_t rad_kvn_voff(int64_t head_dim) { return head_dim / 2; }
-static inline int64_t rad_kvn_ksoff(int64_t head_dim) { return head_dim; }
-static inline int64_t rad_kvn_vsoff(int64_t head_dim) { return head_dim + head_dim / 16; }
+static inline RAD_KVN_HD int64_t rad_kvn_row_bytes(int64_t head_dim) { return head_dim + head_dim / 8; }
+static inline RAD_KVN_HD int64_t rad_kvn_voff(int64_t head_dim) { return head_dim / 2; }
+static inline RAD_KVN_HD int64_t rad_kvn_ksoff(int64_t head_dim) { return head_dim; }
+static inline RAD_KVN_HD int64_t rad_kvn_vsoff(int64_t head_dim) { return head_dim + head_dim / 16; }
 
 /* An E2M1 code's level, signed. */
-static inline float rad_kvn_level(uint32_t nib) {
+static inline RAD_KVN_HD float rad_kvn_level(uint32_t nib) {
     float mag;
     switch (nib & 7u) {
         case 0:  mag = 0.0f; break;
@@ -40,7 +40,7 @@ static inline float rad_kvn_level(uint32_t nib) {
 
 /* The E2M1 code nearest v / scale (ties to the larger level), sign in bit 3. scale <= 0 (an
  * all-zero block) encodes 0. */
-static inline uint32_t rad_kvn_encode(float v, float scale) {
+static inline RAD_KVN_HD uint32_t rad_kvn_encode(float v, float scale) {
     if (!(scale > 0.0f)) return 0;
     const float a = (v < 0.0f ? -v : v) / scale;
     const uint32_t idx = a < 0.25f ? 0 : a < 0.75f ? 1 : a < 1.25f ? 2 : a < 1.75f ? 3
