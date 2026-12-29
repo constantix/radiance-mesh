@@ -64,6 +64,42 @@ MODELS = {
         "depth_lens": {"32k": 128000, "64k": 256000},
         "concs": [8, 32],
     },
+    "qfn-iqr-v4-tp4": {
+        "served_name": "qwen3.8-next-flash-iqr-v4",
+        "model": "/mnt/gostar_data/models/StillDeadcode/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad",
+        "gpus": GPUS,
+        "args": [
+            "--tp", "4", "--tp-wire", "exact",
+            "--ngram-placement", "disk", "--vision-tower-placement", "vram", "--kv-cache-dtype", "bf16",
+            "--max-num-seqs", "16", "--max-model-len", "262144",
+            "--max-num-batched-tokens", "2048", "--prefix-cache-mib", "16384", "--prefix-cache-ttl", "0",
+            "--checkpoint-policy", "tip-only", "--checkpoint-interval", "2048", "--checkpoint-slots", "auto",
+            "--num-speculative-tokens", "6", "--draft-window", "adaptive", "--draft-coupling", "on",
+            "--prefix-resume", "nearest",
+        ],
+        "prefill_lens": {"32k": 128000, "128k": 512000},
+        "depth_lens": {"32k": 128000, "64k": 256000},
+        "concs": [4, 8, 16],
+    },
+    "qfn-iqr-v4-tp2": {
+        "served_name": "qwen3.8-next-flash-iqr-v4",
+        "model": "/mnt/gostar_data/models/StillDeadcode/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad",
+        "gpus": GPUS[:2],
+        "args": [
+            "--tp", "2", "--tp-wire", "exact", "--p2p", "on",
+            "--placement", "expert_tiered", "--weights-disk-tier",
+            "--ngram-placement", "disk", "--vision-tower-placement", "vram",
+            "--host-pool-mib", "56320", "--kv-cache-dtype", "bf16",
+            "--max-num-seqs", "16", "--max-model-len", "262144",
+            "--max-num-batched-tokens", "6144", "--prefix-cache-mib", "16384", "--prefix-cache-ttl", "0",
+            "--checkpoint-policy", "tip-only", "--checkpoint-interval", "6144", "--checkpoint-slots", "auto",
+            "--num-speculative-tokens", "6", "--draft-window", "adaptive", "--draft-coupling", "on",
+            "--prefix-resume", "nearest",
+        ],
+        "prefill_lens": {"32k": 128000, "128k": 512000},
+        "depth_lens": {"32k": 128000, "64k": 256000},
+        "concs": [4, 8, 16],
+    },
     "qfn-iq5r-v4-pp2": {
         "served_name": "qwen3.8-flash-next-iq5r-v4",
         "model": "/mnt/gostar_data/models/qwen3.8-flash-next-iq5r-v4/qwen3.8-flash-next-iq5r-v4.rad",
@@ -379,9 +415,10 @@ def bench_one(version, model_key, build_dir, repo_root, port, out_root):
 
     print(f"=== BENCH {version} | {model_key} ({build_dir}) ===", flush=True)
     scope_name = re.sub(r"[^a-zA-Z0-9_-]", "-", f"mesh-std-{version}-{model_key}-{port}")
+    scope_gpus = spec.get("gpus", GPUS)
     with open(log_path, "w") as lf:
         p = subprocess.Popen(
-            [GPU_SCOPE, scope_name, *GPUS, "--",
+            [GPU_SCOPE, scope_name, *scope_gpus, "--",
              f"{build_dir}/bin/radiance", "--config", cfg_path],
             stdout=lf, stderr=subprocess.STDOUT, preexec_fn=os.setsid,
         )

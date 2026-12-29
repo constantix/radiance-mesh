@@ -13,8 +13,10 @@ Constantin ([`constantix`](https://github.com/constantix)): **pipeline paralleli
 
 | branch / tag | contents |
 |---|---|
-| `main` (`2.12.0+mesh`) | upstream **2.12.0** + PP × TP + DP × TP/EP + [PR #1613](https://codeberg.org/StillDeadcode/radiance/pulls/1613) (`moe_iqr_kernel` fast-path); keeps upstream `#1008` safety barrier |
-| `2.10.1+mesh` (tag) | upstream **2.10.1** + PP × TP + DP × TP/EP (faster decode baseline; predates upstream `#1008` peer barrier) |
+| `main` (`feat/mesh-r214`) | upstream **2.14.0** + PP × TP + DP × TP/EP + QFN IQ4R performance recovery (12 kernel/host commits + `hybrid_active()` batch fix) |
+| `2.14.0+mesh` (tag) | upstream **2.14.0** + PP × TP + DP × TP/EP baseline (`32fdffc7d`) |
+| `2.12.1+mesh-v5` (tag) | upstream **2.12.1** + mesh baseline (`V5`) |
+| `2.10.1+mesh` (tag) | upstream **2.10.1** + PP × TP + DP × TP/EP (predates upstream `#1008` peer barrier) |
 | `feat/pp2-tp2` | PP × TP only |
 | `feat/dp-ep-mesh` | DP × TP/EP only |
 
@@ -22,26 +24,54 @@ The two meshes are exclusive: `--pp` with `--dp-attn`/`--dp-size` is refused.
 
 ## Benchmarks
 
-Standard model-specific PP2×TP2 benchmark: [`scripts/bench_mesh_models.py`](scripts/bench_mesh_models.py).
-Each tagged version publishes JSON results under `bench/results/<version>/` and updates
+Standard model-specific benchmark: [`scripts/bench_mesh_models.py`](scripts/bench_mesh_models.py) (PP2×TP2 profiles plus `qfn-iqr-v4-tp4` and `qfn-iqr-v4-tp2`).
+Each published run writes JSON results under `bench/results/<version>/` and updates
 [`bench/results/SUMMARY.md`](bench/results/SUMMARY.md):
 
 ```sh
 python3 scripts/bench_mesh_models.py \
-  --version 2.12.0+mesh \
+  --version 2.14.0+mesh-v2 \
   --build /path/to/build \
-  --models qwen4-iq6r-pp2,qfn-iqr-v4-pp2,qfn-iq5r-v4-pp2
+  --models qfn-iqr-v4-tp4,qfn-iqr-v4-tp2,qfn-iqr-v4-pp2
 ```
 
-Every model runs: memory/VRAM split, cold `32K` and `128K` prefills, `3× C=1` shallow decode, **`32K`-depth and
-`64K`-depth decode**, and concurrent `C=8` / `C=32` decode (`256` tokens each, `0` errors).
+Every model runs: memory/VRAM split, cold `32K` and `128K` prefills, `C=1` prose/code decode, **`32K`-depth and
+`64K`-depth decode**, and concurrent decode (`C=8`/`C=32` on PP2, `C=4`/`C=8`/`C=16` on TP2/TP4, `256` tokens each,
+`0` errors).
 
-See [`bench/results/SUMMARY.md`](bench/results/SUMMARY.md) and the GitHub Releases for `2.10.1+mesh` and
-`2.12.0+mesh` for the full side-by-side numbers. Summary of `2.12.0+mesh` vs `2.10.1+mesh`:
-- Upstream 2.11/2.12 intentionally kept a hardware AQL barrier behind every `peer_inflight` collective to avoid
-  open issue [`#1008`](https://codeberg.org/StillDeadcode/radiance/issues/1008) (single-engine `gfx1201` TP2 hang
-  requiring MODE1 reset). An experimental revert recovered `+18.3%` on Qwen4-35B `C=32`, but was reverted for safety.
-- No extra context-depth collapse on either version: `ms/step` scales smoothly from shallow `C=1` → `32K` → `64K`.
+*(Note: `2.14.0+mesh-v2` ran at default `0 mV` card voltage offset after host reboot, whereas the earlier `2.14.0+mesh`
+run had `-50 mV`; `bench_mesh_models.py` runs `C=1` immediately after cold `128K` prefill without warmup, so see the
+warmed table below for steady-state `C=1` and concurrency comparisons.)*
+
+### QFN IQ4R (`qwen3.8-next-flash-iqr-v4`) vs `v2.2.0` (warmed, `--warmup 2`, exact BF16 KV, `tp-wire: exact`)
+
+**TP4 `adaptive+on` (`gen=2048, conc=1024`)**
+| Build | Prefill `w_tps` | PROSE `ms/st (tps)` | CODE `ms/st (tps)` | C2 `w_tps (ms/st)` | C4 `w_tps (ms/st)` | C8 `w_tps (ms/st)` | C16 `w_tps (ms/st)` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `v2.2.0` | 6493.7 | 12.996 (292.36) | 13.001 (424.60) | 407.1 (13.53) | 595.2 (18.55) | 831.3 (25.97) | **1085.2** (40.21) |
+| **`2.14.0+mesh-v2`** | **7457.5 (+14.8%)** | **11.785 (297.07)** | **12.451** (423.94) | **419.7** (13.72) | **632.1** (19.90) | **840.2** (26.08) | 1064.0 (**38.63**) |
+
+**TP2 `adaptive+on` (`gen=2048, conc=1024`)**
+| Build | Prefill `w_tps` | PROSE `ms/st (tps)` | CODE `ms/st (tps)` | C2 `w_tps (ms/st)` | C4 `w_tps (ms/st)` | C8 `w_tps (ms/st)` | C16 `w_tps (ms/st)` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `v2.2.0` | 5414.0 | 16.641 (212.18) | 17.804 (**320.43**) | **340.9** (17.41) | 477.3 (23.26) | 616.7 (31.95) | 801.3 (50.22) |
+| **`2.14.0+mesh-v2`** | **5477.9 (+1.2%)** | **16.603 (224.68)** | **17.757** (318.61) | 299.6 (**16.74**) | **496.9 (22.73)** | **621.5** (35.98) | **836.8** (52.98) |
+
+Key fixes on top of `2.14.0+mesh` (`32fdffc7d`): dirty-VRAM karg tracking + batched multi-rank HDP flush/doorbell,
+`gdn_recurrent_update` wave-uniform bounds exit (`priv 148 -> 88 B`), race-free per-reader bloom+Dekker epoch in
+`avx_ngram`, `HAS_SKIP` specialization + `C_zero` spill removal in `moe_gemm_q`, `M <= 64` chaining in
+`gemm_i8a8`/`moe_down_dec`, `moe_iqr` compact path/fast grid div/`dec_map` off, `O_LDSB` on KVP prefill split, AR
+micro-opts, and `hybrid_active()` (`running_.size() <= 2`) eliminating `D6->V` issue-ahead stalls (`28/159 -> 1/155`
+`>1500 µs`, mean `1442.8 -> 735.5 µs` at C8) while preserving `draft-hybrid`'s `C=1` code boost.
+
+*(C16 TP4 `w_tps` `1064.0 vs 1085.2` and C2 TP2 `w_tps` `299.6 vs 340.9` track lower `tok/st` from adaptive
+draft-window FP divergence; raw `ms/st` beat `v2.2.0` on both (`38.63 vs 40.21 ms` and `16.74 vs 17.41 ms`).
+`2.14.0+mesh-v2` PP2 `C32` improved from `1948.1 (20.03 ms/st)` to `1973.3 (13.90 ms/st)` in `bench_mesh_models.py`.)*
+
+See [`bench/results/SUMMARY.md`](bench/results/SUMMARY.md) for the full side-by-side table across all versions.
+Upstream 2.11–2.14 intentionally keeps a hardware AQL barrier behind every `peer_inflight` collective for open issue
+[`#1008`](https://codeberg.org/StillDeadcode/radiance/issues/1008) (`gfx1201` TP2 hang), and `r4d_ar_seq.h` retains
+`s_wait_storecnt 0x0` for safety.
 
 ## 2-stage pipeline × TP2 (`--tp 4 --pp 2`)
 
