@@ -4137,7 +4137,7 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
     const int form = g_moe_prefill_form;
     /* The decode band's launch has a chained form (r4d_chain.h); the prefill forms have none. */
     const long long n_tok = a_sorted ? (T + top_k - 1) / top_k : M;
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(n_tok);
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && n_tok <= 64;
     if ((form == 0 && r4d_moe_decode_band(T, n_expert)) || form == 2) {
         /* Dedicated zero-s_b-LDS sdot4 decode kernel for W4 == 0, I8 gate_up (!a_sorted).
          * Sorted down stays on moe_down_dec_kernel, which already hits 680-900 GB/s via IC. */
