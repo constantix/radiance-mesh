@@ -298,8 +298,12 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
   if (empty && !ANC) return;
   const int nacc = naccept ? naccept[n] : 1;
   // Bound T and nacc before touching conv LDS (CVT) or anchor factor slots (RU_TMAX = 16).
-  if (CV && !empty && T > (TREE ? RU_TMAX : RU_CVT)) return;
-  if (ANC && ((!empty && T > RU_TMAX) || nacc < 0 || nacc > RU_TMAX)) return;
+  /* Collapse both workgroup-uniform bounds checks via readfirstlane so LLVM emits one scalar
+   * early exit instead of keeping divergent state live across the prologue (+56-136 B spill). */
+  const int bad_bounds = __builtin_amdgcn_readfirstlane((int)(
+      (CV && !empty && T > CVT) ||
+      (ANC && ((!empty && T > RU_TMAX) || nacc < 0 || nacc > RU_TMAX))));
+  if (__builtin_expect(bad_bounds != 0, 0)) return;
   // Staged L2-norm LDS (spart[64], sscl[32]) holds at most RU_TMAX tokens; fall back inline above.
   const bool use_stg = STG && T <= RU_TMAX;
 
