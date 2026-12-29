@@ -967,6 +967,12 @@ private:
     int     hybrid_match_ = LookupGate::kLongMatch;
     int64_t hybrid_lookup_ = 0, hybrid_head_ = 0, hybrid_unahead_ = 0;
     bool    hybrid_on() const { return hybrid_ && draft_head_ && debug_oracle_.empty(); }
+    /* At 3+ concurrent running sequences, aborting issue-ahead for the whole batch whenever one
+     * sequence hits a long match or may_repeat() costs more in D6->V stalls (+743 us/step mean at
+     * C8) than lookup replacement saves. Keep the hybrid active for 1-2 concurrent sequences where
+     * single-stream code/copy acceleration wins without stalling large batches. */
+    static constexpr size_t kHybridMaxRunning = 2;
+    bool    hybrid_active() const { return hybrid_on() && running_.size() <= kHybridMaxRunning; }
     /* The deployment declares a draft head (serial or block) that drafts chains. Not a tree head:
      * a tree is verified only on a step issued ahead (Engine::step_loop), and the hybrid plans the
      * steps behind a long match after the commit, where a neighbour's tree could not be verified. */

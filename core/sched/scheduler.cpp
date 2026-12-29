@@ -3383,7 +3383,7 @@ const RadBatch* Scheduler::step(int* status) {
                         ngram = false;
                     }
                 }
-            } else if (hybrid_on() && draft_.head_runs()) {
+            } else if (hybrid_active() && draft_.head_runs()) {
                 /* The hybrid (scheduler.h): the head proposed; a long lookup match takes the
                  * window instead, the whole of it. */
                 int32_t look[RAD_SCHED_MAX_SPEC];
@@ -4337,7 +4337,7 @@ const RadBatch* Scheduler::build_ahead_locked(StepPlan& p, const std::vector<int
      * current draft plus the target's bonus token, so a new H-token match needs a repeated (H-1)
      * suffix after some accepted prefix. Hold back only in those cases. Off, this is never
      * entered and no step is held back from issuing ahead. */
-    if (hybrid_on() && draft_.head_runs()) {
+    if (hybrid_active() && draft_.head_runs()) {
         for (int32_t slot : slots) {
             if (slot < 0 || (size_t)slot >= reqs_.size()) continue;
             SchedReq& s = *reqs_[(size_t)slot];
