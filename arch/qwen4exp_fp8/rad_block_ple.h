@@ -135,6 +135,11 @@ struct PleLayer {
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& cfg, int layer,
                  const Wire& wire, const Src& src);
+    /* The two rolling windows alone, bound at `layer`; declare() makes them unless this came
+     * first. Under --pp every stage declares them, ahead of its layers, so each stage's program
+     * lists the same KV groups in the same order (one block table serves every rank), though only
+     * the stage holding `layer` reads them. */
+    int  declare_groups(RadBuilder* b, Names& nm, const Geom& geom, const Config& cfg, int layer);
     /* The hash, issued at the top of the step; the rest at the layer (see ids()). */
     void ids(RadCtx* c_, const RadBatch* batch) const;
     void step(RadCtx* c_, const RadBatch* batch) const;
@@ -147,6 +152,50 @@ struct PleLayer {
                (batch->draft_pass > 1 || (batch->draft_pass < 0 && batch->n_draft_out > 0));
     }
 };
+
+inline int PleLayer::declare_groups(RadBuilder* b, Names& nm, const Geom& geom, const Config& cfg,
+                                    int layer) {
+    if (kv_tok && kv_conv) return RAD_OK;
+    g = geom; c = cfg;
+    const int64_t HN = hn();
+    /* ---- the two rolling windows ------------------------------------------------------------ */
+    /* RAD_KV_CONV is a per-sequence rolling window of width-1 + num_spec entries. The token
+     * window's `conv_width` is ngram, so its window is ngram - 1 + n_spec.
+     *
+     * The channel count is n_head_kv * head_dim, not `state_dim` (RAD_KV_LINEAR's per-head
+     * geometry, ignored by the CONV kind). Set via state_dim, both groups would size to zero and
+     * the KV manager would refuse the model; rad-kbench would not catch it, since it synthesises
+     * the state operand from the op's shape function. */
+    {
+        RadKVGroupDecl td{};
+        td.kind = RAD_KV_CONV;
+        td.dtype = RAD_I32;
+        td.conv_width = c.ngram;
+        td.n_head_kv = 1;
+        td.head_dim = 1;            /* one token id a slot */
+        kv_tok = rad_decl_kv_group(b, nm.f("kv_ple_tok"), &td);
+
+        RadKVGroupDecl cd{};
+        cd.kind = RAD_KV_CONV;
+        cd.dtype = g.act_dtype;
+        /* The conv's history is (width-1)*dilation deep, so the group's width (window =
+         * conv_width - 1 + n_spec) is that plus one; the raw conv_width would size an undilated
+         * window and the deepest tap would read unwritten data. */
+        cd.conv_width = c.hist() + 1;
+        cd.n_head_kv = 1;
+        cd.head_dim = HN;           /* [n_states, hc*n_embd, hist + n_spec] */
+        kv_conv = rad_decl_kv_group(b, nm.f("kv_ple_conv"), &cd);
+    }
+    if (!kv_tok || !kv_conv) return RAD_E_INVAL;
+    /* Both windows are whole on every rank (token ids, and hc * n_embd of the replicated residual
+     * stream): say so, so a parcel copies them to each rank instead of laying the ranks' copies
+     * end to end as if they were shards. */
+    RAD_ARCH_TRY(rad_kv_group_head_span(b, kv_tok, 0, 1));
+    RAD_ARCH_TRY(rad_kv_group_head_span(b, kv_conv, 0, 1));
+    RAD_ARCH_TRY(rad_bind_layer_kv(b, layer, kv_tok));
+    RAD_ARCH_TRY(rad_bind_layer_kv(b, layer, kv_conv));
+    return RAD_OK;
+}
 
 inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& cfg,
                              int layer, const Wire& wire, const Src& src) {
@@ -263,42 +312,7 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
     if (!w_table || (!table_bf16 && !w_scale) || !w_mult || !w_vsz || !w_off ||
         !w_nk || !w_nq || !w_nc || !w_conv) return RAD_E_INVAL;
 
-    /* ---- the two rolling windows ------------------------------------------------------------ */
-    /* RAD_KV_CONV is a per-sequence rolling window of width-1 + num_spec entries. The token
-     * window's `conv_width` is ngram, so its window is ngram - 1 + n_spec.
-     *
-     * The channel count is n_head_kv * head_dim, not `state_dim` (RAD_KV_LINEAR's per-head
-     * geometry, ignored by the CONV kind). Set via state_dim, both groups would size to zero and
-     * the KV manager would refuse the model; rad-kbench would not catch it, since it synthesises
-     * the state operand from the op's shape function. */
-    {
-        RadKVGroupDecl td{};
-        td.kind = RAD_KV_CONV;
-        td.dtype = RAD_I32;
-        td.conv_width = c.ngram;
-        td.n_head_kv = 1;
-        td.head_dim = 1;            /* one token id a slot */
-        kv_tok = rad_decl_kv_group(b, nm.f("kv_ple_tok"), &td);
-
-        RadKVGroupDecl cd{};
-        cd.kind = RAD_KV_CONV;
-        cd.dtype = g.act_dtype;
-        /* The conv's history is (width-1)*dilation deep, so the group's width (window =
-         * conv_width - 1 + n_spec) is that plus one; the raw conv_width would size an undilated
-         * window and the deepest tap would read unwritten data. */
-        cd.conv_width = c.hist() + 1;
-        cd.n_head_kv = 1;
-        cd.head_dim = HN;           /* [n_states, hc*n_embd, hist + n_spec] */
-        kv_conv = rad_decl_kv_group(b, nm.f("kv_ple_conv"), &cd);
-    }
-    if (!kv_tok || !kv_conv) return RAD_E_INVAL;
-    /* Both windows are whole on every rank (token ids, and hc * n_embd of the replicated residual
-     * stream): say so, so a parcel copies them to each rank instead of laying the ranks' copies
-     * end to end as if they were shards. */
-    RAD_ARCH_TRY(rad_kv_group_head_span(b, kv_tok, 0, 1));
-    RAD_ARCH_TRY(rad_kv_group_head_span(b, kv_conv, 0, 1));
-    RAD_ARCH_TRY(rad_bind_layer_kv(b, layer, kv_tok));
-    RAD_ARCH_TRY(rad_bind_layer_kv(b, layer, kv_conv));
+    RAD_ARCH_TRY(declare_groups(b, nm, geom, cfg, layer));
 
     /* ---- buffers ---------------------------------------------------------------------------- */
     /* The two buffers the gather touches are host domain. `ids` is written by ngram_ids and read by

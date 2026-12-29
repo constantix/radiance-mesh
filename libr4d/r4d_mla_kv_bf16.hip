@@ -488,8 +488,13 @@ __device__ __forceinline__ void kvq_body(const uint16_t* __restrict__ x, const u
         if constexpr (CH::on) r4d_chain_wait_vec();
         return;  // a head the cliff pad launched (r4d_cliff_rows)
     }
-    __shared__ float part[S][kQTiles][32][8];
-    __shared__ uint16_t ag[16][kQG];
+    /* The partial plane's 32-byte lane stride puts eight lanes on the same bank group (each
+     * 16-byte access leaves half the banks idle), and the 256-byte `ag` row stride puts all
+     * sixteen token rows on the same four banks. Stride 12 floats (48 B) makes the partial
+     * accesses bank-conflict-free; stride 136 bf16 (272 B) spreads the gate stores across all
+     * 32 banks. Only the LDS pitches change: values, order and stored bytes are identical. */
+    __shared__ float part[S][kQTiles][32][12];
+    __shared__ __align__(16) uint16_t ag[16][kQG + 8];
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, head = blockIdx.y;
     const int ct = wave % kQTiles, quarter = wave / kQTiles;
     const int o0 = (int)blockIdx.x * kQG + ct * 16, t0 = (int)blockIdx.z * (16 * MB), kq = quarter * K;

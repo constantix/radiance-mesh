@@ -77,6 +77,8 @@ set(R4D_UNITS
   "r4d_attn_paged_h256_gqa4_bs4|"
   "r4d_attn_paged_h256_gqa8_bs4|"
   "r4d_attn_qsa_pair_i8|"
+  "r4d_attn_qsa_pair_fp8|"
+  "r4d_attn_qsa_pair_nvfp4|"
   "r4d_attn_qsa_pair_bf16|"
   # head_dim 128/256 and 512 at 1, 2, 4 or 8 queries per KV head with any window: Gemma 4's sliding
   # (h256/gqa2, window 1024) and full (h512, gqa 8 at TP1/TP2) layers and Unlimited-OCR's h128 MHA
@@ -107,6 +109,7 @@ set(R4D_UNITS
   # NemoChonk-Nano's (mistrallarge5) elementwise ops: the clamped relu^2 between its expert GEMMs
   # and the wide residual's read and write ports.
   "r4d_nemochonk_elem_bf16|"
+        "r4d_ar_wres|"
   # The image generator: attention over a paged prefix plus the pass's own rows, the causal
   # head_dim-128 dense form and the 1152-wide decoder head; plus the sampler, adaptive norm,
   # implicit-GEMM convolution and pixel ops.
@@ -161,6 +164,8 @@ set(R4D_UNITS
   "r4d_ar_oneshot_Nrank_exact|"
   "r4d_ar_twoshot_Nrank_exact|"
   "r4d_ar_twoshot_Nrank_ti8|"
+  "r4d_ep_a2a|"
+  "r4d_p2p|"
   "r4d_gemm_bf16_nt_m16|"
   "r4d_gemm_bf16_nt_m64|"
   # The same GEMM over bf16x12 weights (a bf16 weight in 12.25 bits a value, losslessly), all three

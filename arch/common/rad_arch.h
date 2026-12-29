@@ -1221,6 +1221,11 @@ inline rad_op decl_all_reduce_exact(RadBuilder* b, const Geom& g, rad_buf x) {
  * declare with no word of why. The refusal returns RAD_DT_INVALID, which rad_decl_kv_group refuses
  * in turn. */
 static inline uint32_t rad_kv_cache_dtype(const RadBuildCtx* c, uint32_t dflt) {
+    if (c && c->kv_dtype == RAD_NVFP4) {
+        fprintf(stderr, "radiance: --kv-cache-dtype nvfp4: this model's attention has no "
+                        "NVFP4 cache; i8 is the 8-bit cache every paged attention serves\n");
+        return RAD_DT_INVALID;
+    }
     if (c && (c->kv_dtype == RAD_I4R || c->kv_dtype == RAD_I6R)) {
         const int six = c->kv_dtype == RAD_I6R;
         fprintf(stderr, "radiance: --kv-cache-dtype %s: this model's attention has no rotated "

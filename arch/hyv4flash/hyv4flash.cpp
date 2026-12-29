@@ -110,6 +110,9 @@ struct Model {
     rad_buf x0 = 0, dense_gu = 0, dense_ff = 0, dense_out = 0, final_hidden = 0, logit_input = 0,
             logits = 0;
     rad_kvgroup kv_sparse = 0, kv_sliding = 0, kv_index = 0, kv_tail = 0, kv_engram = 0;
+    /* First layer of each kind has validated its group's block size (rad_kv_block_size). Separate
+     * from the handle because pp>1 predeclares the groups before any layer. */
+    bool kv_sparse_seen = false, kv_sliding_seen = false, kv_index_seen = false;
     rad_weight token = 0, head = 0, final_gain = 0;
     rad_op embed = 0, op_stream = 0, op_norm = 0, op_gather = 0, op_head = 0;
     bool stream_hc_enter = false;
@@ -132,9 +135,14 @@ struct Model {
     int64_t proj_rank = 1; /* direction GROUPS per layer declared from ctx->cvec (clamped) */
     rad_op op_mm_scatter = 0, op_mm_copy = 0, op_mm_reduce = 0;
     rad_buf tail_meta = 0;
-    rad_op pack_h = 0, pack_post = 0, unpack_hidden = 0;
+    rad_buf host_flag = 0;
+    rad_op pack_h = 0, pack_post = 0, unpack_hidden = 0, op_host_wait = 0;
     Dfly df{};       /* DFly2, the block drafter (hyv4flash_dfly.h) */
     int arm = kArmBf16;   /* the routed arms' activation codes (Ffn::arm) */
+    /* --pp (RadBuildCtx::pp_size): this rank's stage, its [lo, hi) layer range and role. */
+    int pp = 1, stage = 0, lo = 0, hi = 0;
+    bool first = true, last = true;
+    rad_op op_p2p_send = 0, op_p2p_recv = 0;
 };
 static std::unique_ptr<Model> models[MAX_SLOTS];
 /* Where a sizing declare goes (RadBuildCtx::shape_probe): the engine declares again at smaller step
@@ -287,6 +295,7 @@ static int read_shape(Shape& s, const RadModelMeta* m) {
     }
 
     s.dfly_layers = top(m, "dfly_num_hidden_layers", 0);
+    s.dfly_hc = top(m, "dfly_enable_hidden_correction", 1) != 0;
     s.v_layers = top(m, "vision_config.num_hidden_layers", 0);
     s.v_embd = top(m, "vision_config.hidden_size", 0);
     s.v_ff = top(m, "vision_config.intermediate_size", 0);
@@ -621,12 +630,24 @@ static int drafter(RadBuilder* b, Model& m) {
         one.push_back({ "dfly.confidence.bias", "confidence_head.proj.bias", true, 1, 0, false, RAD_SHARD_NONE });
     }
     for (const auto& w : one) {
+        /* Hy4.1-flash disables hidden correction (`dfly_enable_hidden_correction: false`) and
+         * ships logit_correction instead. Skip the absent hidden_correction tensors and declare
+         * the manifest only, leaving speculation to prompt lookup. */
+        if (!s.dfly_hc && std::strncmp(w.name, "dfly.correct_", 13) == 0) {
+            m.df.refuse("the checkpoint disables hidden correction (dfly_enable_hidden_correction is false)");
+            continue;
+        }
         const char* name = nm.f("%s", w.name);
         RAD_ARCH_TRY(map_copy(b, name, nm.ckpt("%s.%s", dp, w.src)));
+        /* The confidence head is declared but not read; its input width is E + 128 in Hy4.1-flash
+         * (logit-correction slots included) and E in earlier releases. Take the checkpoint's own
+         * width now that the name map is registered, else E for a builder with no model. */
+        const int64_t cols = std::strcmp(w.name, "dfly.confidence.weight") == 0
+                                 ? d.extent(name, 1, w.cols) : w.cols;
         Decl& dd = w.shard == RAD_SHARD_NONE ? d : ds;
         if (w.gain) RAD_ARCH_TRY(dd.f32(name, { w.rows }));
-        else RAD_ARCH_TRY(w.linear ? dd.linear(name, { w.rows, w.cols }, w.shard)
-                                   : dd.mat(name, { w.rows, w.cols }, w.shard));
+        else RAD_ARCH_TRY(w.linear ? dd.linear(name, { w.rows, cols }, w.shard)
+                                   : dd.mat(name, { w.rows, cols }, w.shard));
     }
     /* A draft-owned embedding (vLLM loads `dfly_layers.embed_tokens` where the checkpoint has
      * one, else shares the target's). Declared only where the model has it. */
@@ -655,8 +676,11 @@ static std::string dfly_layers_str(const Dfly& d) {
 }
 
 /* ------------------------------------------------------------------ declare */
-/* The KV groups, each declared right before the first op that claims its block size (the first
- * op after a group that carries `block_size` binds it, rad_builder.cpp find_kv_consumer). */
+/* The KV groups: at m.pp <= 1 each is declared right before the first op that claims its block
+ * size (the first op after a group that carries `block_size` binds it, rad_builder.cpp
+ * find_kv_consumer). At m.pp > 1 every stage predeclares all of them in one fixed order and pins
+ * the paged groups' block sizes, because stages split the layer list and a group declared by the
+ * first layer would otherwise move with the stage's first layer kind. */
 static rad_kvgroup latent_group(RadBuilder* b, Names& nm, bool sliding, int64_t window,
                                 int64_t row, bool i8 = false, int64_t L = 0, int64_t R = 0) {
     RadKVGroupDecl d{};
@@ -675,6 +699,33 @@ static rad_kvgroup latent_group(RadBuilder* b, Names& nm, bool sliding, int64_t 
     return rad_decl_kv_group(b, nm.f(sliding ? "kv_latent_sliding" : "kv_latent_sparse"), &d);
 }
 
+static rad_kvgroup index_tail_group(RadBuilder* b, Names& nm, const Shape& s, int64_t ring) {
+    RadKVGroupDecl d{};
+    d.kind = RAD_KV_LINEAR;
+    d.dtype = RAD_BF16;
+    d.n_head_kv = 1;
+    d.state_dim[0] = ring;
+    d.state_dim[1] = s.ix_dim;
+    return rad_decl_kv_group(b, nm.f("kv_index_tail"), &d);
+}
+
+static rad_kvgroup index_keys_group(RadBuilder* b, Names& nm, const Shape& s) {
+    /* One pooled key of ix_dim a page of four token slots: four rows of ix_dim / 4, K and V
+     * halves of ix_dim / 8 each. */
+    RadKVGroupDecl d{};
+    d.kind = RAD_KV_FULL;
+    d.dtype = RAD_BF16;
+    d.n_head_kv = 1;
+    d.head_dim = s.ix_dim / 8;
+    if (s.ix_fp8) {
+        /* dsa_pool's packed page: 128 E4M3 (or int8) codes and the f32 scale, four rows of
+         * 34 bytes (GLM's kv_dsa_index). */
+        d.dtype = RAD_U8;
+        d.head_dim = 17;
+    }
+    return rad_decl_kv_group(b, nm.f("kv_index_keys"), &d);
+}
+
 static int buffers(RadBuilder* b, Model& m) {
     auto& s = m.s;
     auto& g = m.g;
@@ -688,20 +739,23 @@ static int buffers(RadBuilder* b, Model& m) {
     m.tr.post = decl_b(b, nm.f("hc_post"), RAD_F32, { T, s.hc });
     m.tr.xn = bf("block_in", { T, E });
     m.tr.y = bf("block_out", { T, E });
-    m.x0 = bf("embed", { T, E });
-    /* the drafter's query pass reads this plane's anchor rows written by an earlier trunk
-     * step, so it persists only when the drafter is served; without a drafter every reader
-     * (head, taps, unpack, calibration) reads it inside its own step. */
-    m.final_hidden = decl_b(b, nm.f("final_hidden"), RAD_BF16, { T, E },
-                            m.df.served ? RAD_BUF_PERSIST : RAD_BUF_TRANSIENT);
-    m.logit_input = bf("logit_input", { g.max_logit_rows, E });
-    m.logits = decl_b(b, nm.f("logits"), RAD_F32, { g.max_logit_rows, g.n_vocab });
-    if (!m.tr.h || !m.tr.x || !m.tr.post || !m.tr.xn || !m.tr.y || !m.x0 || !m.final_hidden ||
-        !m.logit_input || !m.logits)
+    /* Under --pp the first stage embeds, the last stage owns the trunk tail and the drafter. */
+    if (m.first) m.x0 = bf("embed", { T, E });
+    if (m.last) {
+        /* the drafter's query pass reads this plane's anchor rows written by an earlier trunk
+         * step, so it persists only when the drafter is served; without a drafter every reader
+         * (head, taps, unpack, calibration) reads it inside its own step. */
+        m.final_hidden = decl_b(b, nm.f("final_hidden"), RAD_BF16, { T, E },
+                                m.df.served ? RAD_BUF_PERSIST : RAD_BUF_TRANSIENT);
+        m.logit_input = bf("logit_input", { g.max_logit_rows, E });
+        m.logits = decl_b(b, nm.f("logits"), RAD_F32, { g.max_logit_rows, g.n_vocab });
+        if (!m.final_hidden || !m.logit_input || !m.logits) return RAD_E_INVAL;
+        RAD_ARCH_TRY(rad_declare_logits(b, m.logits));
+    }
+    if (!m.tr.h || !m.tr.x || !m.tr.post || !m.tr.xn || !m.tr.y || (m.first && !m.x0))
         return RAD_E_INVAL;
-    RAD_ARCH_TRY(rad_declare_logits(b, m.logits));
     bool any_sparse = false, any_sliding = false, any_moe = false, any_dense = false;
-    for (int64_t l = 0; l < s.n_layer; ++l) {
+    for (int l = m.lo; l < m.hi; ++l) {
         (s.is_sliding[(size_t)l] ? any_sliding : any_sparse) = true;
         (s.is_moe[(size_t)l] ? any_moe : any_dense) = true;
     }
@@ -725,7 +779,9 @@ static int buffers(RadBuilder* b, Model& m) {
         if (!m.dense_gu || !m.dense_out) return RAD_E_INVAL;
     }
     m.ew.all = &m.eg_all;
-    if (!s.engram_layers.empty()) RAD_ARCH_TRY(m.ew.declare(b, nm, s, g));
+    bool any_engram = false;
+    for (int e : s.engram_layers) any_engram = any_engram || (e >= m.lo && e < m.hi);
+    if (any_engram) RAD_ARCH_TRY(m.ew.declare(b, nm, s, g, m.lo, m.hi));
     return RAD_OK;
 }
 
@@ -735,7 +791,7 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeQ::Src* msrc,
     const Shape& s = m.s;
     const Geom& g = m.g;
     const int64_t T = g.max_tok, E = s.n_embd;
-    Layer& lay = m.layers[(size_t)l];
+    Layer& lay = m.layers[(size_t)(l - m.lo)];
     lay.sliding = s.is_sliding[(size_t)l] != 0;
     const auto grp = grp_layer(l);
     const char* pre = nm.ckpt("model.layers.%d", l);
@@ -777,9 +833,9 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeQ::Src* msrc,
     /* The previous layer's junction into this connection (one with an Engram in front of it,
      * or a steered layer whose projection modifies `m.tr.h` between `j_end` and the next layer,
      * declared its tail 0 form behind the previous layer). */
-    if (l > 0 && lay.engram < 0 && !m.layers[(size_t)l - 1].j_end &&
-        !m.layers[(size_t)l - 1].proj.steered()) {
-        Layer& pv = m.layers[(size_t)l - 1];
+    if (l > m.lo && lay.engram < 0 && !m.layers[(size_t)(l - 1 - m.lo)].j_end &&
+        !m.layers[(size_t)(l - 1 - m.lo)].proj.steered()) {
+        Layer& pv = m.layers[(size_t)(l - 1 - m.lo)];
         const Codes::Pair* jp = nullptr;
         if (E % 128 == 0) {
             const CodeForm f = lay.attn.premap_in(b, nm, s, l, ap);
@@ -794,49 +850,34 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeQ::Src* msrc,
     /* The layer's latent group, declared before its first store; a sparse layer's indexer
      * groups before the first pool. */
     rad_kvgroup& kv = lay.sliding ? m.kv_sliding : m.kv_sparse;
-    const bool first_kv = !kv;
+    bool& kv_seen = lay.sliding ? m.kv_sliding_seen : m.kv_sparse_seen;
+    const bool first_kv = !kv_seen;
+    kv_seen = true;
     const AttnGeom& a = s.local(lay.sliding);
     if (!kv) kv = latent_group(b, nm, lay.sliding, s.window, s.kv_lora + a.qk_rope, s.kv_i8,
                                s.kv_lora, a.qk_rope);
     if (!kv) return RAD_E_INVAL;
     const int64_t block = lay.sliding ? (int64_t)RAD_KV_BLOCK : s.ix_pool;
-    const bool entered_j = (l > 0 && lay.engram < 0 && (bool)m.layers[(size_t)l - 1].j_end &&
-                            m.layers[(size_t)l - 1].j_end.tail);
+    const bool entered_j = (l > m.lo && lay.engram < 0 &&
+                            (bool)m.layers[(size_t)(l - 1 - m.lo)].j_end &&
+                            m.layers[(size_t)(l - 1 - m.lo)].j_end.tail);
     const bool entered_eg =
         (lay.engram >= 0 && (bool)m.engrams[(size_t)lay.engram].op_gate_ihc_attn);
     const ActQ* in_codes =
-        entered_j ? m.layers[(size_t)l - 1].j_end.codes_if()
+        entered_j ? m.layers[(size_t)(l - 1 - m.lo)].j_end.codes_if()
                   : (entered_eg ? m.engrams[(size_t)lay.engram].attn_codes_if() : nullptr);
     RAD_ARCH_TRY(lay.attn.declare(b, nm, s, g, l, lay.sliding,
                                   lay.sliding ? m.aw_sliding : m.aw_sparse, m.tr.xn, m.tr.y, kv,
                                   block, ap, first_kv, in_codes));
     if (!lay.sliding) {
         if (!m.kv_tail) {
-            RadKVGroupDecl d{};
-            d.kind = RAD_KV_LINEAR;
-            d.dtype = RAD_BF16;
-            d.n_head_kv = 1;
-            d.state_dim[0] = m.iw.ring;
-            d.state_dim[1] = s.ix_dim;
-            m.kv_tail = rad_decl_kv_group(b, nm.f("kv_index_tail"), &d);
+            m.kv_tail = index_tail_group(b, nm, s, m.iw.ring);
             if (!m.kv_tail) return RAD_E_INVAL;
         }
-        const bool first_ix = !m.kv_index;
+        const bool first_ix = !m.kv_index_seen;
+        m.kv_index_seen = true;
         if (!m.kv_index) {
-            /* One pooled key of ix_dim a page of four token slots: four rows of ix_dim / 4,
-             * K and V halves of ix_dim / 8 each. */
-            RadKVGroupDecl d{};
-            d.kind = RAD_KV_FULL;
-            d.dtype = RAD_BF16;
-            d.n_head_kv = 1;
-            d.head_dim = s.ix_dim / 8;
-            if (s.ix_fp8) {
-                /* dsa_pool's packed page: 128 E4M3 (or int8) codes and the f32 scale, four rows of
-                 * 34 bytes (GLM's kv_dsa_index). */
-                d.dtype = RAD_U8;
-                d.head_dim = 17;
-            }
-            m.kv_index = rad_decl_kv_group(b, nm.f("kv_index_keys"), &d);
+            m.kv_index = index_keys_group(b, nm, s);
             if (!m.kv_index) return RAD_E_INVAL;
             /* The scorer reads every group of the history every step: resident. */
             RAD_ARCH_TRY(rad_kv_group_dense_read(b, m.kv_index));
@@ -887,6 +928,8 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeQ::Src* msrc,
                        (cvec && cvec->mode == RAD_CVEC_MODE_CAST && HcCastAdd::eligible(g, l, cvec)));
     for (int e : s.engram_layers)
         if (e == l + 1) need_tail0 = true;
+    /* The last layer of a non-final stage must write the residual the handoff sends. */
+    if (!m.last && l == m.hi - 1) need_tail0 = true;
     if (need_tail0)
         RAD_ARCH_TRY(lay.j_end.declare(b, s, g, T, m.tr, lay.ffn.junction_a(),
                                        lay.ffn.junction_b(), lay.ffn.post_gain, nullptr, 0, 0,
@@ -982,13 +1025,73 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     Shape& s = m.s;
     Geom& g = m.g;
     if (!sizing) RAD_ARCH_TRY(map_cli_to_env(ctx));   /* before the first block reads RADIANCE_CALIB_* */
+    RadBuildCtx gctx = *ctx;
+    const int pp = rad_build_pp_size(ctx);
+    int stage = 0;
+    bool first = true, last = true;
+    if (pp > 1) {
+        if (pp != 2) {
+            fprintf(stderr, "radiance: hyv4flash: --pp %d: this plugin pipelines over two stages\n", pp);
+            return RAD_E_UNSUPPORTED;
+        }
+        gctx.world_size = rad_build_tp_inner(ctx);
+        gctx.rank = ctx->rank % gctx.world_size;
+        stage = rad_build_pp_stage(ctx);
+        first = stage == 0;
+        last = stage == pp - 1;
+    }
+    m.pp = pp;
+    m.stage = stage;
+    m.first = first;
+    m.last = last;
     RAD_ARCH_TRY(read_shape(s, meta));
+    int split0 = (int)s.n_layer / 2;
+    if (pp > 1) {
+        const int nblk = (int)s.n_layer;
+        if (ctx->pp_split0 > 0) {
+            if (ctx->pp_split0 + ctx->pp_split1 != nblk) {
+                fprintf(stderr, "radiance: hyv4flash: --pp-split %d,%d does not cover the model's "
+                                "%d layers\n", ctx->pp_split0, ctx->pp_split1, nblk);
+                return RAD_E_INVAL;
+            }
+            split0 = ctx->pp_split0;
+        }
+        /* Both stages must carry the sliding, sparse and Engram groups in the same order; the
+         * Engram layers sit at 1, 11, 21, 31 in this family, so a split in [3, 31] keeps every
+         * group populated on both stages. */
+        if (split0 < 3 || split0 > 31) {
+            fprintf(stderr, "radiance: hyv4flash: --pp-split %d,%d: both stages need at least one "
+                            "sparse, sliding and Engram layer\n", split0, nblk - split0);
+            return RAD_E_UNSUPPORTED;
+        }
+        m.lo = first ? 0 : split0;
+        m.hi = first ? split0 : nblk;
+        if (!sizing && gctx.rank == 0)
+            rad_note(b, "pipeline stage %d of %d: layers [%d, %d)", stage, pp, m.lo, m.hi);
+    } else {
+        m.lo = 0;
+        m.hi = (int)s.n_layer;
+    }
     s.kv_i8 = ctx->kv_dtype == RAD_I8;   /* the sparse latent group's row form */
-    RAD_ARCH_TRY(split_ranks(s, ctx->world_size ? ctx->world_size : 1, ctx->rank));
+    RAD_ARCH_TRY(split_ranks(s, gctx.world_size ? gctx.world_size : 1, gctx.rank));
     s.calib_lo = ctx->calib_layer_lo;
     s.calib_hi = ctx->calib_layer_hi;
-    RAD_ARCH_TRY(geom_from(g, meta, ctx, "bf16", RAD_BF16));
-    m.df.configure(b, meta, s, ctx);   /* before the trunk: the snapshots follow its indexers */
+    RAD_ARCH_TRY(geom_from(g, meta, &gctx, "bf16", RAD_BF16));
+    if (last) m.df.configure(b, meta, s, &gctx);   /* before the trunk: the snapshots follow its indexers */
+    else { m.df.want = false; m.df.served = false; }
+    /* DFly's target layers (the last sparse layers) and its KV/index snapshots live on the last
+     * stage, which owns the drafter: keep every target layer on that side. */
+    if (pp > 1 && last && m.df.want && !m.df.kv.empty()) {
+        int tgt_min = (int)s.n_layer;
+        for (int l : m.df.kv) tgt_min = std::min(tgt_min, l);
+        for (int l : m.df.idx) tgt_min = std::min(tgt_min, l);
+        if (split0 > tgt_min) {
+            fprintf(stderr, "radiance: hyv4flash: --pp-split %d,%d leaves DFly target layer %d "
+                            "on stage 0; the drafter runs on the last stage and needs it there\n",
+                    split0, (int)s.n_layer - split0, tgt_min);
+            return RAD_E_UNSUPPORTED;
+        }
+    }
     /* The producers write bf16 planes only: a bf16 trunk linear reads them, an int8 one quantises
      * its input itself into the rank's code pair (Lin), declared at the first one. */
     g.w_bf16 = true;
@@ -1016,14 +1119,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const char* token = nm.f("token_embd.weight");
     const char* headn = nm.f("output.weight");
     RAD_ARCH_TRY(map_copy(b, token, "model.embed_tokens.weight"));
-    RAD_ARCH_TRY(map_copy_alt(b, headn, "lm_head.weight", "model.embed_tokens.weight"));
+    if (last) RAD_ARCH_TRY(map_copy_alt(b, headn, "lm_head.weight", "model.embed_tokens.weight"));
     if (!is_plain_bf16(b, token))
         return refuse("the token embedding is read by embed_lookup as plain bf16; convert it "
                       "without a recipe rule");
     /* The head is bf16 or what a recipe made of it: declared over all its planes at the codes'
      * dtype, read by the `logits_gemm` whose layout takes that encoding (int8 codes with a bf16
      * scale per [1 x 128], qwen4exp_fp8's head). */
-    {
+    if (last) {
         RadEncoding e{};
         if (weight_enc(b, headn, &e) && !is_plain_bf16(b, headn) && !linear_is_w8(e)) {
             char en[256];
@@ -1037,12 +1140,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * vocabulary, each rank's logits [rows, n_vocab / world] (Geom::n_vocab, vocab_off). */
     m.token = decl_w(b, token, RAD_BF16, { s.n_vocab, s.n_embd }, RAD_ACCESS_VOCAB, RAD_SHARD_NONE,
                      grp_model());
-    m.head = decl_w(b, headn, weight_codes_dtype(b, headn, RAD_BF16), { g.n_vocab, s.n_embd },
-                    RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
-    m.final_gain = decl_f32(b, nm.f("output_norm.weight"), "model.norm.weight", { s.n_embd },
-                            grp_model());
-    if (!m.token || !m.head || !m.final_gain) return RAD_E_INVAL;
-    m.n_weights += 3;
+    if (last) {
+        m.head = decl_w(b, headn, weight_codes_dtype(b, headn, RAD_BF16), { g.n_vocab, s.n_embd },
+                        RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+        m.final_gain = decl_f32(b, nm.f("output_norm.weight"), "model.norm.weight", { s.n_embd },
+                                grp_model());
+        if (!m.head || !m.final_gain) return RAD_E_INVAL;
+        m.n_weights += 2;
+    }
+    if (!m.token) return RAD_E_INVAL;
+    ++m.n_weights;
 
     /* The routed arms' format, before any buffer (MoeQ::probe maps each probed expert). */
     std::vector<MoeQ::Src> msrc((size_t)s.n_layer);
@@ -1074,49 +1181,65 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         : s.v_heads <= 0 ? "no vision_config.num_attention_heads"
         : (s.image_token < 0 || s.video_token < 0) ? "no image_token_id / video_token_id"
         : nullptr;
-    const bool vit = vit_weights && !why_not;
-    s.mrope = vit;
+    const bool vit_srv = vit_weights && !why_not;
+    s.mrope = vit_srv;
     RAD_ARCH_TRY(buffers(b, m));
+    if (rad_op_declared(b, "host_wait")) {
+        m.host_flag = decl_b(b, nm.f("host_wait_flag"), RAD_I32, { 1 }, RAD_BUF_PERSIST,
+                             RAD_DOMAIN_HOST);
+        if (!m.host_flag) return RAD_E_INVAL;
+        m.op_host_wait = mk_opt(b, "host_wait", { RAD_RANGE("M", 1, 1) }, {}, { m.host_flag }, {});
+        if (!m.op_host_wait) return RAD_E_INVAL;
+    }
     m.proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
     m.tgate_row_gates = HcProject::declare_row_gates(b, nm.f("tgate_row_gates"), g, ctx->cvec);
     const int64_t T = g.max_tok, E = s.n_embd;
-    m.embed = mk(b, "embed_lookup",
-                 { RAD_RANGE("M", 1, T), RAD_INT("n_embd", E), RAD_INT("n_vocab", s.n_vocab),
-                   RAD_STR("dtype", "bf16") },
-                 { m.token }, {}, { m.x0 });
-    if (vit) {
-        /* The encoder's rows replace their placeholders' lookups (spec §11). */
-        m.mm_rows = decl_b(b, nm.f("mm_rows"), RAD_BF16, { T, E });
-        if (!m.mm_rows) return RAD_E_INVAL;
-        /* The core's rows (a raw operand) into a buffer the reduction may write. */
-        m.op_mm_copy = mk(b, "cast",
-                          { RAD_RANGE("M", 1, T), RAD_INT("n", E), RAD_STR("from", "bf16"),
-                            RAD_STR("to", "bf16") },
-                          {}, {}, { m.mm_rows });
-        int arc = RAD_OK;
-        m.op_mm_reduce = decl_all_reduce(b, g, E, m.mm_rows, &arc);
-        RAD_ARCH_TRY(arc);
-        m.op_mm_scatter = mk(b, "scatter_rows",
-                             { RAD_RANGE("M", 1, T), RAD_INT("n", E), RAD_STR("dtype", "bf16") },
-                             {}, { m.mm_rows, m.x0 }, { m.x0 });
-        HY4_NEED(m.op_mm_copy && m.op_mm_scatter, "the media rows' cast and scatter_rows");
+    if (m.first) {
+        m.embed = mk(b, "embed_lookup",
+                     { RAD_RANGE("M", 1, T), RAD_INT("n_embd", E), RAD_INT("n_vocab", s.n_vocab),
+                       RAD_STR("dtype", "bf16") },
+                     { m.token }, {}, { m.x0 });
+        if (vit_srv) {
+            /* The encoder's rows replace their placeholders' lookups (spec §11). */
+            m.mm_rows = decl_b(b, nm.f("mm_rows"), RAD_BF16, { T, E });
+            if (!m.mm_rows) return RAD_E_INVAL;
+            /* The core's rows (a raw operand) into a buffer the reduction may write. */
+            m.op_mm_copy = mk(b, "cast",
+                              { RAD_RANGE("M", 1, T), RAD_INT("n", E), RAD_STR("from", "bf16"),
+                                RAD_STR("to", "bf16") },
+                              {}, {}, { m.mm_rows });
+            int arc = RAD_OK;
+            m.op_mm_reduce = decl_all_reduce(b, g, E, m.mm_rows, &arc);
+            RAD_ARCH_TRY(arc);
+            m.op_mm_scatter = mk(b, "scatter_rows",
+                                 { RAD_RANGE("M", 1, T), RAD_INT("n", E), RAD_STR("dtype", "bf16") },
+                                 {}, { m.mm_rows, m.x0 }, { m.x0 });
+            HY4_NEED(m.op_mm_copy && m.op_mm_scatter, "the media rows' cast and scatter_rows");
+        }
+        HY4_NEED(m.embed, "embed_lookup");
+        m.stream_hc_enter = (s.hc >= 2 && s.hc <= 8 && rad_op_declared(b, "hc_enter"));
+        if (m.stream_hc_enter) {
+            m.op_stream = mk(b, "hc_enter",
+                             { RAD_RANGE("M", 1, T), RAD_INT("n", E), RAD_INT("hc", s.hc),
+                               RAD_STR("dtype", "bf16") },
+                             {}, { m.x0 }, { m.tr.h });
+            HY4_NEED(m.op_stream, "hc_enter");
+        } else {
+            m.op_stream = decl_copy(b, T, E, RAD_BF16, m.x0, m.tr.h);
+            HY4_NEED(m.op_stream, "cast");
+        }
+        RAD_ARCH_TRY(m.t_embed.declare(b, nm, T, "embed", -1, RAD_BF16, E, m.x0));
     }
-    HY4_NEED(m.embed, "embed_lookup");
-    m.stream_hc_enter = (s.hc >= 2 && s.hc <= 8 && rad_op_declared(b, "hc_enter"));
-    if (m.stream_hc_enter) {
-        m.op_stream = mk(b, "hc_enter",
-                         { RAD_RANGE("M", 1, T), RAD_INT("n", E), RAD_INT("hc", s.hc),
-                           RAD_STR("dtype", "bf16") },
-                         {}, { m.x0 }, { m.tr.h });
-        HY4_NEED(m.op_stream, "hc_enter");
-    } else {
-        m.op_stream = decl_copy(b, T, E, RAD_BF16, m.x0, m.tr.h);
-        HY4_NEED(m.op_stream, "cast");
+    if (!m.first) {
+        m.op_p2p_recv = mk(b, "p2p_recv",
+                           { RAD_INT("world_size", 2), RAD_RANGE("M", 1, T),
+                             RAD_INT("n", s.hc * E), RAD_STR("dtype", "bf16") },
+                           {}, {}, { m.tr.h });
+        if (!m.op_p2p_recv) return RAD_E_INVAL;
     }
     /* One rebase a step for every layer's prefill attention, declared where step() issues it. */
     m.op_rebase = mk(b, "sub_i32", { RAD_RANGE("M", 1, g.max_seqs + 1) }, {}, {}, { m.cu_prefill });
     HY4_NEED(m.op_rebase, "sub_i32");
-    RAD_ARCH_TRY(m.t_embed.declare(b, nm, T, "embed", -1, RAD_BF16, E, m.x0));
 
     if (!s.engram_layers.empty()) {
         /* one CONV state for all four Engram layers -- the last ngram - 1 token ids, i32, the
@@ -1134,51 +1257,121 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (s.engram_pad < 0) return refuse("the config has Engram layers and no engram_pad_id");
     }
     RAD_ARCH_TRY(m.calib.begin(b, nm, g, ctx, s, m.mw.lat.x));
+    if (m.pp > 1) {
+        /* Every pipeline stage declares the same groups in the same order with the same paged
+         * block sizes, before any layer op can be bound to the wrong group by find_kv_consumer. */
+        bool model_sparse = false, model_sliding = false;
+        for (int l = 0; l < (int)s.n_layer; ++l)
+            (s.is_sliding[(size_t)l] ? model_sliding : model_sparse) = true;
+        if (model_sparse) {
+            if (!m.kv_sparse) {
+                const AttnGeom& asp = s.local(false);
+                m.kv_sparse = latent_group(b, nm, false, s.window, s.kv_lora + asp.qk_rope,
+                                           s.kv_i8, s.kv_lora, asp.qk_rope);
+                if (!m.kv_sparse) return RAD_E_INVAL;
+            }
+            RAD_ARCH_TRY(rad_kv_group_set_block_size(b, m.kv_sparse, s.ix_pool));
+        }
+        if (model_sliding) {
+            if (!m.kv_sliding) {
+                const AttnGeom& asl = s.local(true);
+                m.kv_sliding = latent_group(b, nm, true, s.window, s.kv_lora + asl.qk_rope,
+                                            s.kv_i8, s.kv_lora, asl.qk_rope);
+                if (!m.kv_sliding) return RAD_E_INVAL;
+            }
+            RAD_ARCH_TRY(rad_kv_group_set_block_size(b, m.kv_sliding, (int64_t)RAD_KV_BLOCK));
+        }
+        if (model_sparse) {
+            if (!m.kv_tail) {
+                m.kv_tail = index_tail_group(b, nm, s, s.ix_pool + g.max_spec);
+                if (!m.kv_tail) return RAD_E_INVAL;
+            }
+            if (!m.kv_index) {
+                m.kv_index = index_keys_group(b, nm, s);
+                if (!m.kv_index) return RAD_E_INVAL;
+                RAD_ARCH_TRY(rad_kv_group_dense_read(b, m.kv_index));
+            }
+            RAD_ARCH_TRY(rad_kv_group_set_block_size(b, m.kv_index, s.ix_pool));
+        }
+    }
     m.engrams.resize(s.engram_layers.size());
-    m.layers.resize((size_t)s.n_layer);
-    for (int l = 0; l < (int)s.n_layer; ++l)
+    m.layers.resize((size_t)(m.hi - m.lo));
+    for (int l = m.lo; l < m.hi; ++l)
         RAD_ARCH_TRY(trunk_layer(b, m, l, &msrc[(size_t)l], ctx->cvec));
 
     /* The head: the streams' collapse, the final norm, the lm_head over the sampled rows. */
-    RAD_ARCH_TRY(m.hc_head.declare(b, nm, s, T, nm.f("hc_head"), "model.hc_head.hc_head_fn",
-                                   "model.hc_head.hc_head_base", "model.hc_head.hc_head_scale",
-                                   grp_model(), true, m.tr.h, m.tr.x, 0));
-    RAD_ARCH_TRY(m.t_hc_head.declare(b, nm, T, "hc_head_out", -1, RAD_BF16, E, m.tr.x));
-    m.op_norm = decl_rmsnorm(b, T, E, s.eps, m.final_gain, m.tr.x, m.final_hidden);
-    if (m.op_norm && !m.layers.empty() && !m.layers.back().j_end && !m.layers.back().proj.steered()) {
-        Layer& lt = m.layers.back();
-        RAD_ARCH_TRY(lt.j_end.declare(b, s, g, T, m.tr, lt.ffn.junction_a(), lt.ffn.junction_b(),
-                                      lt.ffn.post_gain, &m.hc_head, m.final_gain, m.final_hidden,
-                                      lt.ffn.op_join, lt.ffn.op_ar, nullptr));
+    if (m.last) {
+        RAD_ARCH_TRY(m.hc_head.declare(b, nm, s, T, nm.f("hc_head"), "model.hc_head.hc_head_fn",
+                                       "model.hc_head.hc_head_base", "model.hc_head.hc_head_scale",
+                                       grp_model(), true, m.tr.h, m.tr.x, 0));
+        RAD_ARCH_TRY(m.t_hc_head.declare(b, nm, T, "hc_head_out", -1, RAD_BF16, E, m.tr.x));
+        m.op_norm = decl_rmsnorm(b, T, E, s.eps, m.final_gain, m.tr.x, m.final_hidden);
+        if (m.op_norm && !m.layers.empty() && !m.layers.back().j_end && !m.layers.back().proj.steered()) {
+            Layer& lt = m.layers.back();
+            RAD_ARCH_TRY(lt.j_end.declare(b, s, g, T, m.tr, lt.ffn.junction_a(), lt.ffn.junction_b(),
+                                          lt.ffn.post_gain, &m.hc_head, m.final_gain, m.final_hidden,
+                                          lt.ffn.op_join, lt.ffn.op_ar, nullptr));
+        }
+        RAD_ARCH_TRY(m.t_final.declare(b, nm, T, "final_hidden", -1, RAD_BF16, E, m.final_hidden));
+        m.unpack_hidden = decl_copy(b, T, E, RAD_BF16, m.final_hidden, m.final_hidden);
+        HY4_NEED(m.unpack_hidden, "cast (last layer hidden)");
+        m.op_gather = mk(b, "gather_rows",
+                         { RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", E),
+                           RAD_STR("dtype", "bf16") },
+                         {}, { m.final_hidden }, { m.logit_input });
+        /* the direct head reads `final_hidden` in place of the gather; the declared read keeps
+         * it live at this op now that a step-lifetime plane may be transient. */
+        m.op_head = mk(b, "logits_gemm",
+                       { RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
+                         RAD_INT("n_embd", E), RAD_STR("dtype", "bf16") },
+                       { m.head }, { m.logit_input, m.final_hidden }, { m.logits });
+        HY4_NEED(m.op_norm && m.op_gather && m.op_head, "rmsnorm / gather_rows / logits_gemm");
+        RAD_ARCH_TRY(m.calib.output(b, g, s, m.final_hidden));
+    } else {
+        m.op_p2p_send = mk(b, "p2p_send",
+                           { RAD_INT("world_size", 2), RAD_RANGE("M", 1, T),
+                             RAD_INT("n", s.hc * E), RAD_STR("dtype", "bf16") },
+                           {}, { m.tr.h }, {});
+        if (!m.op_p2p_send) return RAD_E_INVAL;
     }
-    RAD_ARCH_TRY(m.t_final.declare(b, nm, T, "final_hidden", -1, RAD_BF16, E, m.final_hidden));
-    m.unpack_hidden = decl_copy(b, T, E, RAD_BF16, m.final_hidden, m.final_hidden);
-    HY4_NEED(m.unpack_hidden, "cast (last layer hidden)");
-    m.op_gather = mk(b, "gather_rows",
-                     { RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", E),
-                       RAD_STR("dtype", "bf16") },
-                     {}, { m.final_hidden }, { m.logit_input });
-    /* the direct head reads `final_hidden` in place of the gather; the declared read keeps
-     * it live at this op now that a step-lifetime plane may be transient. */
-    m.op_head = mk(b, "logits_gemm",
-                   { RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
-                     RAD_INT("n_embd", E), RAD_STR("dtype", "bf16") },
-                   { m.head }, { m.logit_input, m.final_hidden }, { m.logits });
-    HY4_NEED(m.op_norm && m.op_gather && m.op_head, "rmsnorm / gather_rows / logits_gemm");
-    RAD_ARCH_TRY(m.calib.output(b, g, s, m.final_hidden));
 
     /* Every rank computes the whole latent rows (kv_a, its norm and rope are replicated; only the
      * heads split) and pools the whole indexer keys, so the host tier keeps each paged group once
      * a slot. The sliding window's latent is the same rows. The indexer's raw-key tail
-     * (LINEAR) and the Engram history (CONV) travel in the checkpoint store and stay per rank. */
-    if (m.kv_sparse) RAD_ARCH_TRY(rad_kv_group_replicated(b, m.kv_sparse));
-    if (m.kv_sliding) RAD_ARCH_TRY(rad_kv_group_replicated(b, m.kv_sliding));
-    if (m.kv_index) RAD_ARCH_TRY(rad_kv_group_replicated(b, m.kv_index));
+     * (LINEAR) and the Engram history (CONV) travel in the checkpoint store and stay per rank.
+     * Under --pp each stage holds its own layers, so a stage's copy differs from another's and
+     * the host tier must keep each rank's shard rather than one replicated copy. */
+    if (m.pp <= 1) {
+        if (m.kv_sparse) RAD_ARCH_TRY(rad_kv_group_replicated(b, m.kv_sparse));
+        if (m.kv_sliding) RAD_ARCH_TRY(rad_kv_group_replicated(b, m.kv_sliding));
+        if (m.kv_index) RAD_ARCH_TRY(rad_kv_group_replicated(b, m.kv_index));
+    }
+    /* Mirror the group widths on the shorter stage (dummy layer ids sort after the real ones) so
+     * every stage declares the same k/v page sizes and snapshot layer counts. */
+    if (m.pp > 1) {
+        int sp0 = 0, sl0 = 0, sp1 = 0, sl1 = 0;
+        for (int l = 0; l < (int)s.n_layer; ++l) {
+            if (l < split0) (s.is_sliding[(size_t)l] ? sl0 : sp0)++;
+            else            (s.is_sliding[(size_t)l] ? sl1 : sp1)++;
+        }
+        const int tgt_sp = std::max(sp0, sp1), tgt_sl = std::max(sl0, sl1);
+        const int my_sp = m.first ? sp0 : sp1, my_sl = m.first ? sl0 : sl1;
+        auto pad_kv = [&](rad_kvgroup kv, int have, int want) -> int {
+            if (!kv) return have == want ? RAD_OK : RAD_E_INVAL;
+            for (int k = have; k < want; ++k)
+                RAD_ARCH_TRY(rad_bind_layer_kv(b, 100000 + k, kv));
+            return RAD_OK;
+        };
+        RAD_ARCH_TRY(pad_kv(m.kv_sparse, my_sp, tgt_sp));
+        RAD_ARCH_TRY(pad_kv(m.kv_tail, my_sp, tgt_sp));
+        RAD_ARCH_TRY(pad_kv(m.kv_index, my_sp, tgt_sp));
+        RAD_ARCH_TRY(pad_kv(m.kv_sliding, my_sl, tgt_sl));
+    }
 
     /* A container carries what the model can serve, so the drafter and the tower are declared
      * wherever the checkpoint has them and the caller left room (rad-convert's --max-spec 0
      * leaves the drafter out). Neither is served by this build. */
-    const bool dfly = s.dfly_layers > 0 && rad_ctx_draft_head(ctx);
+    const bool dfly = s.dfly_layers > 0 && rad_ctx_draft_head(ctx) && last;
     if (dfly) RAD_ARCH_TRY(drafter(b, m));
     if (dfly && m.df.served)
         RAD_ARCH_TRY(m.df.declare(b, nm, s, g, m.token, m.head, m.final_hidden, m.kv_sparse, m.iw));
@@ -1191,12 +1384,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (dfly && !m.df.served && ctx->rank == 0 && !sizing)
         fprintf(stderr, "radiance: hyv4flash: %s is declared and not served: %s; speculation "
                         "falls back to prompt lookup\n", m.df.variant_name(), m.df.why.c_str());
-    if (vit_weights) {
-        RAD_ARCH_TRY(m.vision.declare(b, nm, s, ctx, (int)(s.n_layer + s.dfly_layers + 1), vit));
+    if (vit_weights && m.first) {
+        RAD_ARCH_TRY(m.vision.declare(b, nm, s, &gctx, (int)(s.n_layer + s.dfly_layers + 1), vit_srv));
         if (why_not) rad_note(b, "the vision tower is declared and not served: %s", why_not);
     }
 
-    if (!taps_on() && !m.calib.on()) {
+    if (m.last && !taps_on() && !m.calib.on()) {
         RadBufDecl d{};
         d.dtype = RAD_I32;
         d.rank = 1;
@@ -1239,7 +1432,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                   m.df.n_quant ? nm.f("%d of its linears quantised", m.df.n_quant)
                                                : "bf16 linears")
                            : "declared (not served)",
-             vit ? "served" : vit_weights ? "declared (not served)" : "left out",
+             !m.first ? "stage 0" : vit_srv ? "served" : vit_weights ? "declared (not served)" : "left out",
              s.world, s.rank, (long long)s.sparse_r.heads, (long long)s.sparse.heads,
              (long long)s.sliding_r.heads, (long long)s.sliding.heads,
              s.world == 1 ? "all" : s.experts_whole ? "whole per rank" : "sliced per rank",
@@ -1319,6 +1512,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
      * reads the trunk step left in final_hidden and the selection snapshots), the query pass
      * drafts. */
     if (batch->draft_pass) {
+        if (!m.last) return;   /* the drafter lives on the last stage */
         if (!m.df.served) {
             rad_step_fail(c, "hyv4flash: a drafter pass, and DFly2 is not served");
             return;
@@ -1327,7 +1521,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         return;
     }
     if (batch->enc) {
-        m.vision.step(c, batch);
+        if (m.first && m.g.rank == 0) m.vision.step(c, batch);
         return;
     }
     if (batch->gen) {
@@ -1336,27 +1530,31 @@ static void step(RadCtx* c, const RadBatch* batch) {
         return;
     }
     const int64_t nmm = batch->n_mm_rows;
-    if (nmm > 0 && (!m.op_mm_scatter || nmm > T)) {
-        rad_step_fail(c, "hyv4flash: this step carries media rows and the program declares no "
+    if (nmm > 0 && m.first && (!m.op_mm_scatter || nmm > T)) {
+        rad_step_fail(c, "hyv4flash: this step carries media rows and this stage declares no "
                          "tower to take them");
         return;
     }
     const StepPlan p = plan(m, batch);
-    RAD_ISSUE_N(c, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token), brows(m.x0, T));
-    if (nmm > 0) {
-        /* Rank 0 holds the rows, the others zeros: the exact sum gives every rank the rows. */
-        RAD_ISSUE_N(c, m.op_mm_copy, nmm, praw2(batch->mm_embd, RAD_BF16, nmm, E),
-                    brows(m.mm_rows, nmm));
-        issue_all_reduce(c, m.op_mm_reduce, m.mm_rows, nmm, E);
-        RAD_ISSUE_N(c, m.op_mm_scatter, nmm, brows(m.mm_rows, nmm),
-                    praw(batch->mm_rows, RAD_I32, nmm), brows(m.x0, T));
-    }
-    m.t_embed.step(c, brows(m.x0, T), T);
-    if (m.stream_hc_enter) {
-        RAD_ISSUE_N(c, m.op_stream, T, brows(m.x0, T), brows(m.tr.h, T));
+    if (m.first) {
+        RAD_ISSUE_N(c, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token), brows(m.x0, T));
+        if (nmm > 0) {
+            /* Rank 0 holds the rows, the others zeros: the exact sum gives every rank the rows. */
+            RAD_ISSUE_N(c, m.op_mm_copy, nmm, praw2(batch->mm_embd, RAD_BF16, nmm, E),
+                        brows(m.mm_rows, nmm));
+            issue_all_reduce(c, m.op_mm_reduce, m.mm_rows, nmm, E);
+            RAD_ISSUE_N(c, m.op_mm_scatter, nmm, brows(m.mm_rows, nmm),
+                        praw(batch->mm_rows, RAD_I32, nmm), brows(m.x0, T));
+        }
+        m.t_embed.step(c, brows(m.x0, T), T);
+        if (m.stream_hc_enter) {
+            RAD_ISSUE_N(c, m.op_stream, T, brows(m.x0, T), brows(m.tr.h, T));
+        } else {
+            for (int64_t j = 0; j < s.hc; ++j)
+                RAD_ISSUE_N(c, m.op_stream, T, brows(m.x0, T), bcol(m.tr.h, j * E, E, T));
+        }
     } else {
-        for (int64_t j = 0; j < s.hc; ++j)
-            RAD_ISSUE_N(c, m.op_stream, T, brows(m.x0, T), bcol(m.tr.h, j * E, E, T));
+        RAD_ISSUE_N(c, m.op_p2p_recv, T, brows(m.tr.h, T));
     }
 
     /* the prefill sequences' bounds rebased to 0, once for every layer (both geometries'
@@ -1367,6 +1565,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     brows(m.cu_prefill, p.P + 1));
     }
 
+    /* The Engram ids depend only on the step's token ids and history window, not on a hidden
+     * state; issue them before the first layer so the host gathers read their ids while the card
+     * runs the layers ahead of them. */
+    for (const Layer& l : m.layers)
+        if (l.engram >= 0 && !m.engrams[(size_t)l.engram].hash_ids(c, batch)) return;
+
     /* A junction runs the chain from a block's reduction to the next block's input norm
      * in one launch; the taps behind it read what the chain would have left. */
     RadBatch compact{};
@@ -1375,12 +1579,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
     bool entered = false;   /* the previous junction ran this layer's connection and input norm */
     for (size_t i = 0; i < m.layers.size(); ++i) {
         const Layer& l = m.layers[i];
+        const int gl = m.lo + (int)i;
         bool entered_layer = entered;
         if (l.engram >= 0) {
             const Engram& eg = m.engrams[(size_t)l.engram];
             if (!eg.step(c, batch)) return;
             if (eg.op_gate_ihc_attn) entered_layer = true;
-            m.calib.after_engram(c, (int)i, T);
+            m.calib.after_engram(c, gl, T);
         }
         l.t_stream_in.step(c, brows(m.tr.h, T), T);
         if (!entered_layer) l.hc_attn.pre(c, m.tr.h, m.tr.x, m.tr.post, T);
@@ -1420,13 +1625,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
         const bool jm = (bool)l.j_mid;
         const bool je = (bool)l.j_end;
         if (!l.attn.front(c, batch, queries, rows, lp)) return;
-        m.calib.after_front(c, (int)i, l.attn, T);
+        m.calib.after_front(c, gl, l.attn, T);
         if (!l.sliding && !lp.select && l.attn.ring_bound(c, batch)) lp.select = true;
         const auto* kb0 = l.sliding ? nullptr : kv_batch(batch, l.attn.kv);
         const bool direct = !l.sliding && lp.select && !rows.ids && !(kb0 && kb0->stream) &&
-                            m.df.snaps((int)i);
+                            m.df.snaps(gl);
         SelOut so{};
-        if (direct) so = m.df.snap_out((int)i);
+        if (direct) so = m.df.snap_out(gl);
         if (!l.sliding && !l.ix.step(c, batch, lp, queries, rows, direct ? &so : nullptr)) return;
         if (!rows.n) {
             const auto* kb = kv_batch(batch, l.attn.kv);
@@ -1434,7 +1639,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
             m.calib.after_step(c, T, /*tap_head=*/false);
             return;
         }
-        if (!l.sliding) m.df.snap_step(c, (int)i, m.iw, lp.select, rows, direct);
+        if (!l.sliding) m.df.snap_step(c, gl, m.iw, lp.select, rows, direct);
         l.attn.core(c, batch, lp, direct ? so.sel : m.iw.sel, m.iw.len,
                     direct ? so.nsel : m.iw.nsel, jm, queries, rows,
                     direct ? so.first : 0, direct ? so.first : 0);
@@ -1447,7 +1652,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
             l.j_mid.step(c, rows.n);
             l.attn.tail_taps(c, rows.n);
         }
-        m.calib.after_attn(c, (int)i, rows.n);
+        m.calib.after_attn(c, gl, rows.n);
         if (!jm) l.hc_attn.post_add(c, m.tr.y, m.tr.post, m.tr.h, rows.n);
         l.t_mid.step(c, brows(m.tr.h, rows.n), rows.n);
 
@@ -1457,18 +1662,23 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (!jm)
             RAD_ISSUE_N(c, l.op_ffn_norm, rows.n, brows(m.tr.x, rows.n), RAD_W(l.ffn_gain), brows(m.tr.xn, rows.n));
         l.t_ffn_in.step(c, brows(m.tr.xn, rows.n), rows.n);
-        m.calib.after_ffn_norm(c, (int)i, rows.n);
+        m.calib.after_ffn_norm(c, gl, rows.n);
         if (!l.ffn.step(c, queries, je)) return;
         if (je) {
             l.j_end.step(c, rows.n);
             l.ffn.tail_taps(c, rows.n);
         }
-        m.calib.after_ffn(c, (int)i, rows.n);
+        m.calib.after_ffn(c, gl, rows.n);
         if (!je) l.hc_ffn.post_add(c, m.tr.y, m.tr.post, m.tr.h, rows.n);
         l.proj.step(c, batch, 0, rows.n);
         l.t_cvec.step(c, brows(m.tr.h, rows.n), rows.n);
         l.t_resid.step(c, brows(m.tr.h, rows.n), rows.n);
         entered = je && l.j_end.tail;
+    }
+    if (!m.last) {
+        RAD_ISSUE_N(c, m.op_p2p_send, T, brows(m.tr.h, T));
+        m.calib.after_step(c, T);
+        return;
     }
     if (!entered) m.hc_head.pre(c, m.tr.h, m.tr.x, 0, rows.n);
     m.t_hc_head.step(c, brows(m.tr.x, rows.n), rows.n);

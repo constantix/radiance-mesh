@@ -75,7 +75,7 @@ int         avx_par_force(int threads);
     X(hc_cast_route)        X(hc_cast_add)          X(hc_token_gate_eval)   X(hc_token_gate_pid)  \
     X(hc_token_gate_add)    X(hc_cast_tgate_add)                                                  \
     X(raon_mhc_route)       X(raon_mhc_agg)         X(raon_mhc_mix)                               \
-    X(wres_read)            X(wres_write)                                                         \
+    X(wres_read)            X(wres_write)           X(wres_write_read_rmsnorm)                    \
     X(layernorm)            X(mhc_pre)              X(mhc_post)             X(mhc_contract)       \
     X(kda_update)           X(mhc_pre_partial)      X(mhc_pre_finish)       X(mhc_head)           \
     X(multimax)             X(router_ernie_topk)                                                  \
@@ -160,7 +160,7 @@ int         avx_par_force(int threads);
     /* ---- gated DeltaProduct (NemoChonk's linear attention) */                                 \
     X(gdp_update)           X(gdp_chunk)                                                          \
     /* ---- collectives */                                                                        \
-    X(all_reduce)           X(all_gather)                                                         \
+    X(all_reduce)           X(all_reduce2)          X(all_gather)           X(ep_a2a_dispatch)      X(ep_a2a_combine)     \
     /* ---- image generation */                                                                   \
     X(ln_mod)               X(gate_add)             X(timestep_embed)     \
     X(gather_rows2)         X(lane_gather)          X(lane_store)           X(randn_lanes)        \

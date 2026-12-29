@@ -1,0 +1,79 @@
+{
+  "version": "2.14.0+mesh",
+  "model": "nemochonk-nano-pp2",
+  "served_name": "nemochonk-nano-95b-a7b",
+  "build_dir": "/mnt/gostar_data/radiance-builds/mesh-r214",
+  "memory": {
+    "arena_gib": 1.45,
+    "vram_weights_gib": 14.16,
+    "vram_kv_gib": 3.76,
+    "pinned_gib": 15.45
+  },
+  "prefill": {
+    "32k": {
+      "prompt_tokens": 32798,
+      "step_s": 2.076,
+      "step_tps": 15799.0,
+      "wall_s": 2.09
+    },
+    "128k": {
+      "prompt_tokens": 134708,
+      "step_s": 7.177,
+      "step_tps": 18770.2,
+      "wall_s": 7.941
+    }
+  },
+  "decode_c1": {
+    "prose": {
+      "gen_tokens": 256,
+      "decode_s": 1.906,
+      "tps": 134.3,
+      "steps": 139,
+      "ms_step": 13.71,
+      "wall_s": 1.97
+    },
+    "code": {
+      "gen_tokens": 256,
+      "decode_s": 0.607,
+      "tps": 421.9,
+      "steps": 37,
+      "ms_step": 16.4,
+      "wall_s": 0.637
+    },
+    "mean_tps": 278.1,
+    "mean_ms_step": 15.05
+  },
+  "decode_depth": {
+    "32k": {
+      "prompt_tokens": 32798,
+      "gen_tokens": 256,
+      "decode_s": 1.88,
+      "decode_tps": 136.2,
+      "steps": 133,
+      "ms_step": 14.13,
+      "wall_s": 3.903
+    },
+    "64k": {
+      "prompt_tokens": 67333,
+      "gen_tokens": 256,
+      "decode_s": 1.672,
+      "decode_tps": 153.1,
+      "steps": 113,
+      "ms_step": 14.79,
+      "wall_s": 5.632
+    }
+  },
+  "decode_conc": {
+    "C4": {
+      "gen_tokens": 1024,
+      "agg_tps": 465.6,
+      "step_tps": 484.3,
+      "steps": 125,
+      "ms_step": 16.91,
+      "wall_s": 2.199,
+      "p50_s": 2.062,
+      "max_s": 2.194,
+      "errs": 0
+    }
+  }
+}

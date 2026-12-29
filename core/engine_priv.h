@@ -107,12 +107,45 @@ struct Engine::Rank {
     StepSlot* step_slots = nullptr;
     int32_t*  eog = nullptr;
     int32_t   n_eog = 0;
+    /* --pp, a first-stage rank: two mirrors of its last-stage source's slots, taken at the end
+     * of alternate steps (Engine::pp_mirror_slots). `pp_copied[m]` is recorded on the source's
+     * card behind the copy into mirror m; `pp_read[m]` on this card behind the trunk advance that
+     * read it, so the next copy into m waits for that read. */
+    StepSlot* pp_slots[2] = {};
+    RadEvent  pp_copied[2] = {};
+    RadEvent  pp_read[2] = {};
+
+    /* Independent per-rank scheduler and step state when --dp-attn is enabled; null in TP mode. */
+    struct DpState {
+        std::unique_ptr<IKVManager>       kv_iface;
+        std::unique_ptr<IPrefixCache>     pc_iface;
+        Scheduler                         sched;
+        StepSlot*                         slots_host = nullptr;
+        RadEvent                          tok_end = nullptr;
+        RadEvent                          step_end = nullptr;
+        const RadBatch*                   b = nullptr;
+        Engine::StepOut                   so;
+        int32_t*                          rb = nullptr;
+        int64_t                           rb_cap = 0;
+        std::vector<int32_t>              ckpt_slots;
+        std::vector<int32_t>              ckpt_win;
+        std::vector<Scheduler::SerialRow> serial_rows;
+        int                               serial_rounds = 0;
+        int                               serial_rows_n = 0;
+        int                               serial_done = 0;
+        bool                              active = false;
+    };
+    std::unique_ptr<DpState> dp;
 
     /* `ctx` is destroyed before `mover`, and when sharing the compute stream the mover issues on
      * the context's stream: detach it while that stream still exists. Engine teardown has already
      * done this before ctx.shutdown(); a rank dropped elsewhere (a rebuild, a failed bring-up)
      * has not. */
     ~Rank() {
+        for (int m = 0; m < 2; ++m) {
+            if (pp_copied[m]) rad_event_destroy(pp_copied[m]);
+            if (pp_read[m]) rad_event_destroy(pp_read[m]);
+        }
         if (mover.detach_compute() < 0)
             fatal("rank %d: refusing to free memory after the mover's copies did not drain: %s",
                   index, rad_dev_last_error());

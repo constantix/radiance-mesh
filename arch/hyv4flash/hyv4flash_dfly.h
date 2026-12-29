@@ -207,6 +207,7 @@ struct Dfly {
         own_head = rad_meta_geti(m, "dfly_has_own_lm_head", 0) != 0;
         if (own_head && !enable_lc)
             no("dfly_has_own_lm_head without dfly_enable_logit_correction is not built");
+
         if (rad_meta_geti(m, "dfly_enable_ihc", 0) != 0)
             no("dfly_enable_ihc is not built");
         if (rad_meta_geti(m, "dfly_attn_causal", 1) == 0)
@@ -419,6 +420,7 @@ struct Dfly {
     bool own_head = false;     /* dfly_has_own_lm_head: the base logits from `head_own` */
     Proj p_head{};
     rad_weight head_own = 0;
+
     rad_weight token = 0, head = 0, fusion = 0, f_enorm = 0, f_hnorm = 0, f_gate = 0,
                f_gate1 = 0, f_gate2 = 0, c_hnorm = 0, c_enorm = 0, c_gate = 0, c_up = 0,
                c_down = 0, lc_out = 0, lc_slot_scale = 0, out_norm = 0;
@@ -537,6 +539,7 @@ struct Dfly {
             need("dfly.logit_correct_out.weight", lc_out, true);
             if (lc_slots > 0) need("dfly.logit_correct_slot_scale", lc_slot_scale);
             if (own_head) need("dfly.output.weight", head_own, true);
+
         }
         need("dfly.output_norm.weight", out_norm);
         lay.assign((size_t)layers, Layer{});
@@ -644,6 +647,7 @@ struct Dfly {
         }
         if (!own_head)
             logits = decl_b(b, nm.f("dfly.logits"), RAD_F32, { enable_lc ? depth * S : S, Vr });
+
         lbf = bf("logits_bf16", { S, Vr });
         cidx = i32("cand_idx", { S, R });
         /* f32: row_topk's and row_topk_merge's `val` is f32 by the op's contract (docs/OPS.md,
@@ -668,6 +672,7 @@ struct Dfly {
         if (!tokens || !x || !xn || !y || !ffgu || !ffo || !qa || !q || !q_nope ||
             !q_rope || !row || !q_lat || !lat || !ao || !gt || !ag || !o || !z || !row0 || !ea ||
             !th || !cat || !fu || !rowk || !zk || !pe || (!logits && !own_head) || !lbf || !cidx || !cval)
+
             return RAD_E_INVAL;
         for (int64_t i = 0; i < layers; ++i) {
             Layer& d = lay[(size_t)i];
@@ -1156,6 +1161,7 @@ struct Dfly {
                 HY4_NEED(op_head_all, "logits_gemm");
                 HY4_NEED(op_lcast_all, "cast (f32 -> bf16)");
             }
+
         }
         /* The correction's linears once, their ops issued by every step: gate and up by rows, down
          * by columns, so each rank reads 1/world of each and down's partial sum is reduced
@@ -1610,6 +1616,7 @@ struct Dfly {
                 RAD_ISSUE_N(c, op_head_all, RN, brows(zk, RN), RAD_W(head), brows(logits, RN));
                 RAD_ISSUE_N(c, op_lcast_all, RN, brows(logits, RN), brows(lbf_base, RN));
             }
+
         }
         /* gate and up read one input: where both are int8 linears of one code form they share the
          * chain's code pair, so up reads the codes gate's quantiser has just written (the same op

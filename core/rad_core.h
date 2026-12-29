@@ -10,6 +10,7 @@
 #include "plugin/options.h"
 
 #include <cstddef>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <optional>
@@ -95,6 +96,12 @@ struct Resolved {
      * it has none. Selection checked it at the band's upper bound only, so the issue path refuses
      * a value in the band it does not divide (Registry::build_bands). */
     int64_t          ranged_div = 0;
+    /* The communicator a collective instance runs over (rad_comm_of): its rank and world inside
+     * it, and which sub-group of the engine it is (-1: the engine's whole world). Set by the
+     * builder before init; the issue path hands the same rank and world to every launch. */
+    int              comm_rank = -1;
+    int              comm_world = 0;
+    int              comm_sub = -1;
 
     explicit operator bool() const { return row != nullptr; }
 };
@@ -141,7 +148,7 @@ enum class Tier { VRAM = 0, HostPinned = 1, HostPageable = 2, SSD = 3, Mapped = 
  *   Auto   the fastest of the three with room once every other weight is placed; n-gram table
  *          only. Engine::plan resolves it into Config so every rank plans from one choice. The
  *          embedding takes Ram or Vram. */
-enum class TablePlacement { Auto = 0, Vram = 1, Ram = 2, Disk = 3 };
+enum class TablePlacement { Auto = 0, Vram = 1, Ram = 2, Disk = 3, RamFit = 4 };
 const char* table_placement_name(TablePlacement p);
 /* --draft-window: how many drafts a step verifies per sequence (core/sched/draft.h).
  *   Fixed     every sequence drafts --num-speculative-tokens.
@@ -405,6 +412,60 @@ struct VideoGenPass {
     }
 };
 static_assert(std::is_standard_layout_v<VideoGenPass> && offsetof(VideoGenPass, v) == 0);
+
+/* The communicator an op's collective runs over (RadBuildCtx::pp_size, ::dp_size). Without a
+ * mesh, the engine's whole world (sub -1). `sub` keys the rendezvous, so two sub-groups'
+ * collectives of one geometry never meet. The two meshes are exclusive.
+ *
+ * Under a pipeline every op but the stage handoff runs inside its rank's stage (rank = TP rank,
+ * sub = the stage). `p2p_send` and `p2p_recv` run over the link between stage s and stage s + 1 at
+ * one TP rank, a communicator of two: the sender is its rank 0, the receiver its rank 1, and
+ * sub = 256 + link * 64 + TP rank names the link.
+ *
+ * Under DP attention the world is a dp x tp mesh: ep_a2a_* ops run across the DP groups between
+ * ranks of equal TP rank (rank = DP group, sub = 128 + TP rank); every other op runs inside its
+ * rank's DP group (rank = TP rank, sub = the group). */
+struct Comm {
+    int rank = 0;
+    int world = 1;
+    int sub = -1;
+};
+inline Comm comm_of(const RadBuildCtx& c, const char* op) {
+    Comm m{ c.rank, c.world_size, -1 };
+    if (c.dp_attn) {
+        const int tp = rad_build_tp_inner(&c);
+        const int dp = c.world_size / tp;
+        if (op && std::strncmp(op, "ep_a2a_", 7) == 0) {
+            m.rank = c.rank / tp;
+            m.world = dp;
+            m.sub = 128 + c.rank % tp;
+        } else {
+            m.rank = c.rank % tp;
+            m.world = tp;
+            m.sub = c.rank / tp;
+        }
+        return m;
+    }
+    const int pp = rad_build_pp_size(&c);
+    if (pp <= 1) return m;
+    const int tp = rad_build_tp_inner(&c);
+    const int stage = rad_build_pp_stage(&c);
+    const int tpr = c.rank % tp;
+    if (op && std::strcmp(op, "p2p_send") == 0) {
+        m.rank = 0;
+        m.world = 2;
+        m.sub = 256 + stage * 64 + tpr;
+    } else if (op && std::strcmp(op, "p2p_recv") == 0) {
+        m.rank = 1;
+        m.world = 2;
+        m.sub = 256 + (stage - 1) * 64 + tpr;
+    } else {
+        m.rank = tpr;
+        m.world = tp;
+        m.sub = stage;
+    }
+    return m;
+}
 
 /* Everything declare produced. The core owns it; the plugin only ever sees handles into it. */
 class Program {
@@ -1144,6 +1205,26 @@ struct Config {
     std::vector<std::string> kernel_hierarchy;   /* ordered; first wins */
 
     int   tp = 1;
+    /* --pp: pipeline stages the --tp world splits into, each a tensor-parallel group of
+     * tp / pp ranks (RadBuildCtx::pp_size); 1 is no pipeline. --pp-split: the layers of stage 0
+     * and stage 1 (0, 0: the plugin's balanced default). */
+    int   pp = 1;
+    int   pp_split0 = 0;
+    int   pp_split1 = 0;
+    bool  dp_attn = false;            /* --dp-attn: data-parallel attention + A2A expert-parallel MoE */
+    bool  tbo = false;                /* --tbo: two-microbatch overlap across MoE A2A */
+    /* --dp-size: DP attention groups under dp_attn (0: one a rank). The --tp world is a
+     * dp_groups() x tp_inner() mesh: ranks [g * tp_inner, (g + 1) * tp_inner) are group g and run
+     * its sequences tensor-parallel; routed experts are expert-parallel across the groups. */
+    int   dp_size = 0;
+    int   dp_groups() const { return !dp_attn ? 1 : (dp_size > 0 ? dp_size : tp); }
+    /* The tensor-parallel width inside one DP group or pipeline stage (--pp and --dp-attn are
+     * exclusive meshes; config validation refuses both). */
+    int   tp_inner() const {
+        if (!dp_attn) return pp > 1 && tp % pp == 0 ? tp / pp : tp;
+        const int d = dp_groups();
+        return d > 0 && tp % d == 0 ? tp / d : 1;
+    }
     /* The tensor-parallel wire, a deployment choice. 1 is the exact bf16 all-reduce. 0 accepts a
      * lossy wire: at two ranks libr4d sends a Walsh-Hadamard-rotated 6-bit payload (6 bits per
      * element plus a bf16 scale per 64) instead of 16 bits per element, 2.4x fewer bytes over
@@ -1241,14 +1322,16 @@ struct Config {
     /* --gpu-memory-mib: claim this much of every card; 0 uses gpu_headroom_mib. Inverse of
      * headroom: N + headroom = the card, in MiB. Not with --gpu-headroom-mib. */
     int64_t gpu_memory_mib = 0;
-    /* --kv-cache-dtype bf16|i8|i6r|i4r|fp8. i8 keeps K and V as int8 codes with one f16 scale each
+    /* --kv-cache-dtype bf16|i8|i6r|i4r|fp8|nvfp4. i8 keeps K and V as int8 codes with one f16 scale each
      * per (token, head) (abi/rad_builder.h); it halves the per-token cost, most of the KV pool at
      * production context. i6r/i4r keep them rotated (a signed Hadamard) at 6 or 4 bits with one f16
      * scale each (abi/rad_kv_i4r.h), 1.5 head_dim + 4 and head_dim + 4 bytes a token and head; only
      * a plugin that asks for them serves them (rad_kv_cache_dtype_i4r), every other refuses them at
      * declare. fp8 is an E4M3 cache, served only where the plugin's probe says so
      * (RadArchProbe::kv_fp8_ok: GLM-5.3's latent attention; DeepSeek-V4.1's compressed latent
-     * and index keys, which E4M3 entries hold exactly). i8, i6r, i4r and GLM-5.3's fp8 change the
+     * and index keys, which E4M3 entries hold exactly; Qwen4-35B-A3B's QSA layers at head_dim
+     * 256). nvfp4 keeps E2M1 codes with a per-16-dim E4M3 block scale each (abi/rad_kv_nvfp4.h),
+     * served where a plugin asks for it by name (qwen4exp), like the rotated caches. i8, i6r, i4r and GLM-5.3's fp8 change the
      * model's output slightly, so the dtype is explicit and bf16 is the default. No "auto": it
      * would always resolve to bf16 and only add another name. */
     std::string kv_cache_dtype = "bf16";
@@ -1299,6 +1382,9 @@ struct Config {
     std::string    ngram_disk_dir;
     TablePlacement embedding_resolved  = TablePlacement::Vram;
     TablePlacement ngram_resolved      = TablePlacement::Disk;
+    /* --ngram-placement ram-fit: the host bytes the n-gram tables may lock, and how much of it the
+     * load phase has used so far (whole tables only; the rest stay on the disk tier). */
+    int64_t ngram_ram_max_bytes = 0;
     /* Set by the resolver: pinned host MiB per rank for the token embedding when it resolves to
      * Ram, on top of host_pool_mib, so it never takes the experts' share and a dense model with no
      * pool still has room for it. */
@@ -1320,9 +1406,15 @@ struct Config {
     int64_t        tower_shared_mib = 0;
     /* The pinned host pool one rank allocates: --host-pool-mib and the tables placed beside it. */
     int64_t host_pool_total_mib() const { return host_pool_mib + embedding_host_mib + tower_host_mib; }
+    /* The encoder tower is replicated across the ranks that hold it and read-only, so the first
+     * rank that declares it (rank 0, or stage 0's first rank under --pp) pins one shared copy in
+     * host memory and the other ranks holding it reuse its device-mapped pointer. */
+    int tower_owner_rank() const {
+        return pp > 1 && tp > 0 && tp % pp == 0 ? (pp - 1) * (tp / pp) : 0;
+    }
     int64_t host_pool_total_mib_for_rank(int rank) const {
         return host_pool_mib + embedding_host_mib +
-               (rank == 0 ? tower_host_mib : tower_host_mib - tower_shared_mib);
+               (rank == tower_owner_rank() ? tower_host_mib : tower_host_mib - tower_shared_mib);
     }
     /* What every rank's encoder towers pin together. */
     int64_t tower_host_mib_all() const {

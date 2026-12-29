@@ -748,6 +748,8 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_ghq_h128_gqa, _i8)(const RadArgs* a, R
  * and decode with the gate and quantiser in the merge. `_ghq` is `_gq` with the rotated
  * quantiser. */
 extern "C" int r4d_try_attn_qsa_pair_ghq_i8(const RadArgs*, RadStream);
+extern "C" int r4d_try_attn_qsa_pair_ghq_fp8(const RadArgs*, RadStream);
+extern "C" int r4d_try_attn_qsa_pair_ghq_nvfp4(const RadArgs*, RadStream);
 
 #define G8_I8_ENTRIES(TAG, ROWB, XOPT)                                                        \
 extern "C" int64_t GQ_SYM(r4d_rad_attn_prefill_h256_gqa, _##TAG##_scratch)(const RadArgs* a) { \
@@ -788,11 +790,18 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_gq_h256_gqa, _##TAG)(const RadArgs* a,
 }                                                                                              \
 extern "C" int GQ_SYM(r4d_rad_attn_decode_ghq_h256_gqa, _##TAG)(const RadArgs* a,              \
                                                                 RadStream stream) {            \
-    if constexpr (G8_BLOCK_SIZE == 4 && (G8_GQA == 4 || G8_GQA == 8) &&                        \
-                  (((XOPT) & O_I8) != 0)) {                                                    \
+    if constexpr (G8_BLOCK_SIZE == 4 && (G8_GQA == 4 || G8_GQA == 8)) {                        \
         if (!r4d_geti_or(a, "chain", 0)) {                                                     \
-            const int qrc = r4d_try_attn_qsa_pair_ghq_i8(a, stream);                           \
-            if (qrc != RAD_E_UNSUPPORTED) return qrc;                                          \
+            if constexpr (((XOPT) & O_I8) != 0) {                                              \
+                const int qrc = r4d_try_attn_qsa_pair_ghq_i8(a, stream);                       \
+                if (qrc != RAD_E_UNSUPPORTED) return qrc;                                      \
+            } else if constexpr (((XOPT) & O_KVFP8) != 0) {                                    \
+                const int qrc = r4d_try_attn_qsa_pair_ghq_fp8(a, stream);                      \
+                if (qrc != RAD_E_UNSUPPORTED) return qrc;                                      \
+            } else if constexpr (((XOPT) & O_KVNFP4) != 0) {                                   \
+                const int qrc = r4d_try_attn_qsa_pair_ghq_nvfp4(a, stream);                    \
+                if (qrc != RAD_E_UNSUPPORTED) return qrc;                                      \
+            }                                                                                  \
         }                                                                                      \
     }                                                                                          \
     R4DArgs r;                                                                                 \
@@ -811,6 +820,12 @@ G8_I8_ENTRIES(i8, 516, O_KVI8)
 #if G8_BLOCK_SIZE == 4
 G8_I8_ENTRIES(i4r, 260, O_KVI4R)
 G8_I8_ENTRIES(i6r, 388, O_KVI6R)
+/* The E4M3 cache (kv-cache-dtype fp8): a token's row is 2 * 256 = 512 bytes, no scales. Same
+ * staging as the i8 cache (O_V4's), widened by E4M3 decode in the V store. */
+G8_I8_ENTRIES(fp8, 512, (O_V4 | O_KVFP8))
+/* The NVFP4 cache (kv-cache-dtype nvfp4): a token's row is 9 * 256 / 8 = 288 bytes (E2M1 codes
+ * and per-16-dim E4M3 scales, abi/rad_kv_nvfp4.h). */
+G8_I8_ENTRIES(nvfp4, 288, (O_V4 | O_KVNFP4))
 #endif
 #undef G8_I8_ENTRIES
 #endif

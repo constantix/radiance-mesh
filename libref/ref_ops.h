@@ -415,9 +415,16 @@ REF_OP_DECL(ref_gdn_gated_rmsnorm);
 
 /* ---- collectives */
 REF_OP_DECL(ref_all_reduce);
+REF_OP_DECL(ref_all_reduce2);
 REF_OP_DECL(ref_all_gather);
+REF_OP_DECL(ref_ep_a2a_dispatch);
+REF_OP_DECL(ref_ep_a2a_combine);
 int64_t ref_all_reduce_scratch(const RadArgs*);
 int     ref_collective_init(const RadParam*, int, int, int, void**);
+int     ref_p2p_init(const RadParam*, int, int, int, void**);
+void    ref_p2p_fini(void*);
+REF_OP_DECL(ref_p2p_send);
+REF_OP_DECL(ref_p2p_recv);
 void    ref_collective_fini(void*);
 
 /* ---- sampling */
@@ -514,6 +521,7 @@ REF_OP_DECL(ref_cfg_zero_euler);
 /* NemoChonk's wide residual (ref_wres.cpp) */
 REF_OP_DECL(ref_wres_read);
 REF_OP_DECL(ref_wres_write);
+REF_OP_DECL(ref_wres_write_read_rmsnorm);
 
 #undef REF_OP_DECL
 

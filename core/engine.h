@@ -23,6 +23,7 @@
 #include "cvec.h"
 #include <map>
 #include <set>
+#include <span>
 #include "build/startup.h"
 #include "diag/diag.h"
 #include "mem/ckpt_store.h"
@@ -141,6 +142,7 @@ public:
     int64_t host_pinned_bytes() const {
         return (((int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib) +
                  cfg_.tower_host_mib_all() + cfg_.prefix_cache_mib) << 20) + handoff_host_bytes_;
+
     }
     void bringup_pause()  { if (bringup_lk_ && bringup_lk_->owns_lock()) bringup_lk_->unlock(); }
     void bringup_resume() { if (bringup_lk_ && !bringup_lk_->owns_lock()) bringup_lk_->lock(); }
@@ -346,6 +348,11 @@ private:
      * than broadcast (spec §1). */
     struct Rank;
     std::vector<std::unique_ptr<Rank>> ranks_;
+    /* The ranks that sample: every rank, or under --pp the last stage's (Engine::samples). */
+    std::span<std::unique_ptr<Rank>> sampling_ranks() {
+        return { ranks_.data(), cfg_.pp > 1 ? std::min(ranks_.size(), (size_t)cfg_.tp_inner())
+                                            : ranks_.size() };
+    }
     /* Per rank and KV group, that rank's stream view or null; the batch builder takes these, since it
      * cannot reach each rank's manager. */
     std::vector<std::vector<const RadKVStream*>> rank_stream_views_;
@@ -475,6 +482,9 @@ private:
      * its weights pool. Pools::configure and the planner must read the rank's entry, never cfg_;
      * plan() refuses a rank whose plan and weights pool disagree. */
     std::vector<Config> rank_cfg_;
+    /* Pinned host MiB of encoder tower each rank holds under --vision-tower-placement ram (0 on a
+     * rank without a tower; empty before resolve_table_placement). */
+    std::vector<int64_t> tower_rank_mib_;
     int64_t kv_planned_tokens_ = 0;   /* the common token count plan() sized the re-split pools for */
 
     /* The model's source, one of the two. A container stays mapped for the engine's life because
@@ -690,6 +700,8 @@ private:
      * copies are freed, because the holder that leaves last deletes the file. */
     std::vector<TableShare> table_shares_;
     std::vector<std::pair<const void*, void*>> table_copy_of_;
+    /* ram-fit: bytes of whole n-gram tables copied into locked RAM so far. */
+    int64_t ngram_ram_used_ = 0;
     /* --ngram-placement disk=DIR: the table's own file, mapped read-only in place of the
      * container's range (table_file_map); unmapped in ~Engine. */
     std::vector<TableCopy> table_files_;
@@ -777,6 +789,10 @@ private:
      * release must set it; a stale value would make a draft pass issue only its sampler. */
     enum { kIssueAll = 0, kIssueModel = 1, kIssueSampler = 2 };
     std::atomic<int>              issue_what_{kIssueAll};
+    /* --pp: the one stage a release asks to issue (the others pass the barrier idle), or -1 for
+     * every rank. The step issued ahead as a lane goes to the first stage before the open step's
+     * drafter and to the last after it (Engine::pp_lane_early). */
+    std::atomic<int>              issue_stage_{-1};
     std::atomic<int>              step_status_{RAD_OK};
     std::atomic<bool>             stopping_{false};
     /* Set only by the stepper thread (after step/gen_loop finishes or in fail_loop) right before
@@ -958,6 +974,7 @@ private:
     std::vector<int32_t>          ckpt_slots_;
     std::vector<int32_t>          ckpt_win_;    /* KVManager::window_rows, same reuse */
     bool state_slots_of(uint64_t seq, std::vector<int32_t>* out) const;
+    bool state_slots_of_rank(int ri, uint64_t seq, std::vector<int32_t>* out) const;
 
     int  load_vocab();
     int  read_vocab();
@@ -969,18 +986,46 @@ private:
     RadBuildCtx build_ctx(int rank, int64_t max_tok) const;
     void probe_arena_levels();
     int  step_loop();
+    int  dp_step_loop();
+    void dp_wake();
+    void wake_all_scheds();
+    std::mutex                    dp_idle_mu_;
+    std::condition_variable       dp_idle_cv_;
+    std::atomic<uint64_t>         dp_wake_seq_{0};
     /* Issue the copy of the step's sampled ids to the host, then wait for and interpret them.
      * Split so the copy is issued before draft passes overwrite the ids. With `fence` the copy
      * records tok_end_, so the wait for the ids skips the passes (StepOut::early). */
     int  collect_issue(StepOut& so, bool fence = false);
+    int  collect_issue_rank(int ri, StepOut& so, bool fence = false);
     int  collect_step(const RadBatch* b, StepOut& so);
+    int  collect_step_rank(int ri, const Scheduler& sched, const RadBatch* b, StepOut& so);
     /* `row`'s logprobs for `token`, filed at `at` (default `row`): a tree verify emits a token from
      * its parent node's row but files it as the entry's j-th emitted token. */
-    int  row_logprobs(StepOut& so, int32_t row, int32_t token, int32_t at = -1);
+    int  row_logprobs(StepOut& so, int32_t row, int32_t token, int32_t at = -1, int ri = 0);
     /* The step's end on the card: after its last draft pass and the host readbacks, before the
      * step issued ahead. The engine waits on this event, not the stream, so the card runs the
      * next step while the host commits this one. */
     int  mark_step_end(const RadBatch* b, StepOut& so);
+    int  mark_step_end_rank(int ri, const RadBatch* b, StepOut& so);
+    int  stage_sampler_for(int dp_rank, const RadBatch* b, const StepPlan& plan, StepOut& so,
+                           std::vector<uint64_t>* cancel);
+    int  ckpt_stage_arm_rank(int ri, const Scheduler& sched, const RadBatch* b,
+                             std::vector<int32_t>* ckpt_slots);
+    int  restore_checkpoints_rank(int ri, Scheduler& sched, std::vector<int32_t>* ckpt_slots,
+                                  std::vector<int32_t>* ckpt_win);
+    int  save_checkpoints_rank(int ri, Scheduler& sched, std::vector<int32_t>* ckpt_slots,
+                               std::vector<int32_t>* ckpt_win);
+    int  advance_rank(int ri, Scheduler& sched, int mode, int round, bool from_proposal,
+                      int rows = -1);
+    int  issue_serial_drafter_dp(int step);
+    /* Hand every rank its step's DP token counts: each group's rows (`rows[lead]`, by leader
+     * index, or its batch's n_tok without) and the world's, with the TBO microbatch split. */
+    void dp_publish_step(const std::vector<int64_t>* rows = nullptr);
+    /* Under --dp-attn: the ranks of one DP group (Config::tp_inner), and a rank's group leader,
+     * which holds the group's Rank::DpState. */
+    int    dp_tp() const;
+    size_t dp_lead_of(size_t ri) const;
+    int  finish_serial_drafter_dp(int ri);
     RadEvent step_end_ = nullptr;
     /* The sampled ids' copy, ahead of the drafter's passes (collect_issue's `fence`). */
     RadEvent tok_end_ = nullptr;
@@ -1528,6 +1573,52 @@ private:
     int  xstats_open();
     void xstats_close();
     void rank_loop(int rank);
+    /* Whether `rank` runs the sampler (and any drafter): every rank without a pipeline; under
+     * --pp the last stage's, which is rank 0's, ranks [0, tp / pp) (RadBuildCtx::pp_size). */
+    bool samples(int rank) const { return cfg_.pp <= 1 || rank < cfg_.tp_inner(); }
+    /* Whether a step that was not issued ahead drains the cards to hand the TP step gate back
+     * when nothing contends for it. Not under --pp: the drain would hold the first stage's next
+     * prompt chunk behind the last stage's current one, which is the overlap a pipeline is for. */
+    bool pp_release_ok() const { return cfg_.pp <= 1; }
+    /* Under --pp, the last-stage rank a first-stage rank takes its sampled tokens from: the one of
+     * equal TP rank. Itself without a pipeline or on the last stage. */
+    int  pp_source(int rank) const { return samples(rank) ? rank : rank % cfg_.tp_inner(); }
+    /* --pp: the first stage samples nothing, so its trunk advance (ADV_TRUNK, the only advance
+     * it runs) reads a mirror of its last-stage source's StepSlots (Rank::pp_slots). Every step
+     * ends by copying the source's slots into the mirror the step before did not write, on the
+     * source's stream behind the step's last advance; `pp_mi_` names the newest. A continuation
+     * reads it, behind the step it continues; a lane (Scheduler::next_lane) reads the other, taken
+     * a step earlier, which holds every sequence the open step does not carry, so the first stage
+     * waits for no work of the open step. */
+    int  pp_mirror_slots();
+    int  pp_mi_ = 0;
+    int  pp_trunk_mirror_ = 0;   /* the mirror the next ADV_TRUNK reads on the first stage */
+    /* A rank's pipeline stage: 0 first, pp - 1 last (RadBuildCtx::pp_size). */
+    int  pp_stage(int rank) const { return samples(rank) ? cfg_.pp - 1 : 0; }
+    /* The rank whose program declares the encoders, whose output an encoder pass is read from:
+     * rank 0, or under --pp the first stage's first rank, since rank 0 is the last stage's, which
+     * declares no tower. An encoder pass runs on the first stage alone (run_encodes). */
+    int  enc_rank() const { return cfg_.pp > 1 ? (cfg_.pp - 1) * cfg_.tp_inner() : 0; }
+    /* --pp lanes with a drafter, whose rounds the host may wait on (--draft-depth adaptive): the
+     * step issued ahead, when it is a lane, is built right after the open step's acceptance and
+     * released to the first stage alone, which needs nothing of the open step, so it does not
+     * wait behind the drafter's host waits. issue_ahead then releases it to the last stage,
+     * behind the drafter, building it again if the drafter's builds replaced the slab.
+     * `pp_early_ok_` is the step loop's leave to issue ahead (no other engine shares the cards). */
+    int  pp_lane_early();
+    /* --pp lanes with three steps in flight (RADIANCE_PP_DEPTH, Scheduler::step_next2; 2 when
+     * lanes are off): issue_ahead_pp3, and the step issued ahead whose last-stage half waits for
+     * the next step's end (its build count, to tell whether the slab still holds it). */
+    int  pp_depth_ = 2;
+    int  issue_ahead_pp3(const RadBatch** out);
+    int  pp_release(const RadBatch* nb, int stage, int mirror);
+    const RadBatch* pp_pend_ = nullptr;
+    uint64_t        pp_pend_builds_ = 0;
+    const RadBatch* pp_early_ = nullptr;
+    uint64_t        pp_early_builds_ = 0;
+    bool            pp_early_ok_ = false;
+    /* advance_all on one stage's ranks only, or -1 for all. */
+    int  adv_stage_ = -1;
 };
 
 /* Run `fn` with active GPU steps paused on `cards` (for VMem remaps / unmaps from fleet code). */

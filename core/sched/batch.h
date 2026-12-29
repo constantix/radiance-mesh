@@ -140,14 +140,25 @@ public:
      * programs. */
     bool derives_conv_state_index() const { return derives_conv_state_index_; }
 
-    /* Bytes init() allocates on each rank's card (the step slab and, with an encoder, the media
-     * regions), computed without allocating, for the VRAM budget. -1 if init() would refuse. */
-    static int64_t device_bytes(Program& prog, const Config& cfg, const KVGeom& kvg);
+    /* Bytes init() allocates on `prog`'s rank's card (the step slab and, with an encoder, the
+     * media regions), computed without allocating, for the VRAM budget. -1 if init() would refuse.
+     * `media` is the program that declares the deployment's encoders when it is another rank's
+     * (under --pp the first stage's): every rank stages a step's encoder rows, only one that
+     * declares an encoder an encoder pass's input. Null: `prog`. */
+    static int64_t device_bytes(Program& prog, const Config& cfg, const KVGeom& kvg,
+                                const Program* media = nullptr);
     /* Pinned host bytes init() reserves (the staging ring and the media regions' host mirrors),
      * computed the same way, for the host memory still to be allocated when bring-up sizes what
      * it pins (checkpoint slots, tables). On unified memory these are the card's own pages.
-     * -1 if init() would refuse. */
-    static int64_t host_bytes(Program& prog, const Config& cfg, const KVGeom& kvg);
+     * -1 if init() would refuse. `media` as for device_bytes. */
+    static int64_t host_bytes(Program& prog, const Config& cfg, const KVGeom& kvg,
+                              const Program* media = nullptr);
+    /* Whether the image encoder attends both ways within a media run (RadEncoderDecl::
+     * bidirectional), so the scheduler keeps a run in one chunk. */
+    bool enc_bidirectional() const { return bidi_on_; }
+    static bool declares_encoder(const Program& p) {
+        return p.encoder.modalities != 0 || p.audio_encoder.modalities != 0;
+    }
 
     /* Cause of a null return from build(): status == RAD_OK means the plan was empty (nothing to
      * do); status < 0 means staging failed. When seq != 0 the failure belongs to that single
@@ -164,7 +175,14 @@ public:
     const RadBatch* build(const StepPlan& plan, const IKVManager& kv, int step,
                           BuildFault* fault = nullptr);
 
+    /* Build a valid 0-token batch on this builder's slab so an idle DP rank can enter
+     * collective MoE ops alongside active peers. */
+    const RadBatch* build_idle(const IKVManager& kv, int step, int draft_pass = 0,
+                               int phase = RAD_PHASE_DECODE);
+
     /* The last build's batch for one rank: build()'s result with that rank's slab pointers. */
+    /* Step builds made so far: a build since names the slab's latest contents. */
+    uint64_t builds() const { return n_built_; }
     const RadBatch* batch_for(int rank) const;
     /* Program::plugin_words as declared: the most words one request may carry. Admission checks
      * it -- the build stage refuses an over-cap sequence, and a refused build restages forever,
@@ -347,6 +365,9 @@ private:
     };
 
     Program*      prog_ = nullptr;
+    /* The program that declares the encoders: the first rank's that does, else init()'s. Under
+     * --pp the last stage (rank 0's) declares no tower, so its program is not the one to ask. */
+    const Program* enc_prog_ = nullptr;
     Config        cfg_{};
     ChunkGeometry geo_{};
     KVGeom        kvgeom_{};
@@ -396,6 +417,7 @@ private:
     int64_t pay_words_ = 0;   /* payload build_groups wrote, in int32 words */
     void forget_tables();
     int64_t last_n_seq_ = 0;
+    uint64_t n_built_ = 0;     /* step builds so far (builds()) */
     bool    last_tree_  = false;   /* the last build staged spec_parent (advance_args' parent_off) */
 
     int64_t               derived_bytes_ = 0;
@@ -427,6 +449,7 @@ private:
     /* Program::plugin_words: the words a sequence may carry, 0 for none. */
     int64_t                pw_cap_ = 0;
     rad_buf                proj_on_handle_ = RAD_NULL_HANDLE;
+    std::string            proj_on_name_;
     CvecCastState*         cvec_cast_ = nullptr;
     int64_t                n_embd_ = 0;
     std::vector<void*>     mm_dev_;
@@ -471,6 +494,8 @@ private:
     int  reserve(int64_t need, int64_t* off);
     int  run_derivations(const StepPlan& plan, Set& s, int32_t step, int64_t n_out,
                          int32_t ckpt_cut);
+    const RadBatch* build_impl(const StepPlan& plan, const IKVManager& kv, int step,
+                               BuildFault* fault, bool allow_empty);
     int  build_groups(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o, int step,
                       uint64_t* bad_seq = nullptr);
 };

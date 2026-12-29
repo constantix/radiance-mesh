@@ -28,7 +28,10 @@
 #include <atomic>
 #include <memory>
 #include <string>
+#include <condition_variable>
 #include <deque>
+#include <mutex>
+#include <thread>
 #include <vector>
 #include <unordered_map>
 
@@ -274,6 +277,18 @@ public:
     /* The runtime LoRA slot every row of the generator passes that follow runs with, -1 for none
      * (Ctx::issue_lora). Set by the pass loop before it releases the rank for a pass. */
     void set_gen_lora_slot(int32_t s) { gen_lora_slot_ = s; }
+    /* Per-step coordination metadata for --dp-attn / --tbo (world_tok < 0 means inactive). */
+    void set_dp_step(int64_t world_tok, int64_t local_a, int64_t local_b,
+                     int64_t world_a, int64_t world_b) {
+        dp_world_tok_ = world_tok;
+        dp_local_mb_[0] = local_a; dp_local_mb_[1] = local_b;
+        dp_world_mb_[0] = world_a; dp_world_mb_[1] = world_b;
+    }
+    int64_t dp_world_tok() const { return dp_world_tok_; }
+    int64_t dp_tbo_tok(int mb, bool world) const {
+        if (mb < 0 || mb > 1) return 0;
+        return world ? dp_world_mb_[mb] : dp_local_mb_[mb];
+    }
 
     /* ---------------------------------------------------------- run-phase queries */
     const RadBatch* batch()      const { return batch_; }
@@ -1036,6 +1051,37 @@ private:
      * [n_layer][n_expert] (an on-card copy that orders nothing else); the end of the pass copies
      * the touched rows into the step's bank in one transfer and records the bank's event. See
      * route_report. */
+    /* Optional asynchronous host-site ops: a worker submits the host launch after the device
+     * dependencies complete, and a device host_wait op spins until the host has written its
+     * output, so the rank thread returns without blocking on the device. */
+    bool                  async_host_ = false;
+    rad_op                async_host_op_ = 0;
+    int32_t*              async_flags_ = nullptr;
+    uint32_t              async_flag_cap_ = 0;
+    std::atomic<uint32_t> async_flag_next_{0};
+    std::atomic<int>      async_err_{RAD_OK};
+    struct AsyncHostJob {
+        rad_op          h = 0;
+        RadLaunchFn     launch = nullptr;
+        RadArgs         args{};
+        std::vector<RadTensor> t;
+        std::vector<RadParam>  p;
+        int32_t*        flag = nullptr;
+        RadEvent        dep  = nullptr;
+    };
+    std::thread               async_thread_;
+    std::mutex                async_mu_;
+    std::condition_variable   async_cv_;
+    std::deque<AsyncHostJob>  async_q_;
+    bool                      async_stop_ = false;
+    bool async_host_on() const { return async_host_; }
+    int  async_host_start();
+    void async_host_stop();
+    void async_host_free();
+    void async_host_worker();
+    int32_t* async_host_submit(rad_op h, RadLaunchFn launch, const RadArgs& args,
+                               const RadTensor* t, int n_t);
+
     int32_t*               route_pool_     = nullptr;   /* host */
     int32_t*               route_dev_      = nullptr;   /* card */
     /* The card rows are the plugin's buffer (rad_route_table), which the arena owns. */
@@ -1077,6 +1123,9 @@ private:
 
     int         step_status_ = RAD_OK;
     std::string step_fail_;
+    int64_t     dp_world_tok_ = -1;
+    int64_t     dp_local_mb_[2] = { 0, 0 };
+    int64_t     dp_world_mb_[2] = { 0, 0 };
 
     int64_t n_issues_ = 0;
     int64_t n_stream_waits_ = 0;

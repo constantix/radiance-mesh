@@ -1,0 +1,74 @@
+{
+  "version": "V3",
+  "model": "hy41-flash-tp4",
+  "served_name": "hy4.1-flash-cand-d-best",
+  "commit": "bd21971c1",
+  "build_dir": "/mnt/gostar_data/radiance-builds/ml5-pp2",
+  "flags": {
+    "spec": 4,
+    "max_batched_tokens": 2048,
+    "ngram_placement": "ram-fit",
+    "kv_wire": "bf16_exact",
+    "warmup_requests": 2
+  },
+  "memory": {
+    "arena_gib": 1.06,
+    "pinned_gib": 5.36,
+    "conc_arena_gib": 1.08,
+    "conc_pinned_gib": 15.35
+  },
+  "prefill": {
+    "64k": {
+      "prompt_tokens": 65446,
+      "step_s": 12.074,
+      "step_tps": 5420.5,
+      "wall_s": 12.514
+    }
+  },
+  "decode_c1": {
+    "prose": {
+      "gen_tokens": 4096,
+      "decode_s": 28.751,
+      "tps": 142.5,
+      "steps": 1831,
+      "ms_step": 15.7,
+      "wall_s": 28.829,
+      "sha": "815ddb9a1cd4d69d"
+    },
+    "code": {
+      "gen_tokens": 4096,
+      "decode_s": 26.029,
+      "tps": 157.4,
+      "steps": 1648,
+      "ms_step": 15.79,
+      "wall_s": 26.078,
+      "sha": "02e0aceda9410356"
+    },
+    "mean_tps": 149.95,
+    "mean_ms_step": 15.75
+  },
+  "decode_conc": {
+    "C32": {
+      "gen_tokens": 128,
+      "total_tokens": 4096,
+      "agg_tps": 1414.8,
+      "steps": 57,
+      "ms_step": 50.79,
+      "decode_s": 2.895,
+      "wall_s": 3.15,
+      "errs": 0,
+      "measured_at": "229f03b9b"
+    },
+    "C64": {
+      "gen_tokens": 128,
+      "total_tokens": 8192,
+      "agg_tps": 1922.4,
+      "steps": 57,
+      "ms_step": 74.76,
+      "decode_s": 4.261,
+      "wall_s": 4.66,
+      "errs": 0,
+      "measured_at": "229f03b9b"
+    }
+  }
+}

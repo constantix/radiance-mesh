@@ -29,6 +29,7 @@
 
 #include "r4d_args.h"
 #include "r4d_chain.h"
+#include "r4d_wres_wrn.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
 #include "r4d_fwht.h"
@@ -1857,4 +1858,86 @@ extern "C" int r4d_rad_gdp_gate_norm_had_quant_i8g(const RadArgs* a, RadStream s
     if (wf32) return chain ? R4D_GGN(true, false, r4dchain) : R4D_GGN(true, false, R4dUnchained);
     return chain ? R4D_GGN(false, false, r4dchain) : R4D_GGN(false, false, R4dUnchained);
 #undef R4D_GGN
+}
+
+/* ================================================================== wres_write_read_rmsnorm */
+/* The row body and operand rules live in r4d_wres_wrn.h, shared with the all-reduce fused in
+ * front of the junction (r4d_ar_wres.hip). */
+using r4d_wrn::WrnArgs;
+using r4d_wrn::kWrnMaxThreads;
+template <int V, int PORTS, int C, class CH, int SUB = 0>
+__global__ __launch_bounds__(kWrnMaxThreads) void wres_wrn_kernel(WrnArgs A) {
+    if (CH::on) r4d_chain_wait();
+    r4d_wrn::wrn_row<V, PORTS, C, SUB>(A, blockIdx.x);
+    if (CH::on) r4d_chain_done();
+}
+
+constexpr long kChainRows = 64;   /* junction chained rows ceiling (r4d_wres_wrn.h) */
+
+/* wres_write_read_rmsnorm: 0 u?, 1 u2?, 2 w?, 3 ret?, 4 s [M, streams n], 5 r, 6 g, 7 y, 8 r2?,
+ * 9 g2?, 10 y2?. bf16 rows, the gains f32, n <= 8192. */
+extern "C" int r4d_rad_wres_write_read_rmsnorm(const RadArgs* a, RadStream stream) {
+    r4d_wrn::WrnLaunch L;
+    const int rc = r4d_wrn::wrn_parse(a, &L);
+    if (rc != RAD_OK) return rc;
+    const WrnArgs& A = L.A;
+    const long rows = (long)L.rows;
+    int C = 1;
+    unsigned B = 64;
+    r4d_wrn::wrn_geometry(A.n, rows, &C, &B);
+    const unsigned waves = (B + 31u) / 32u;
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && rows <= kChainRows && C == 1 &&
+                    nm_chain_ok(a, rows, waves);
+#define R4D_WRN(V, P, CC, CH)                                                                      \
+    R4D_EMIT(stream, (wres_wrn_kernel<V, P, CC, CH>), dim3((unsigned)rows), dim3(B), 0, A)
+#define R4D_WRN_C(V, P)                                                                            \
+    do {                                                                                           \
+        if (C == 2) return R4D_WRN(V, P, 2, R4dUnchained);                                         \
+        if (ch) return R4D_WRN(V, P, 1, r4dchain);                                                 \
+        return R4D_WRN(V, P, 1, R4dUnchained);                                                     \
+    } while (0)
+    if (L.v8) {
+        if (L.ports == 2) R4D_WRN_C(8, 2);
+        R4D_WRN_C(8, 1);
+    }
+    if (L.ports == 2) R4D_WRN_C(1, 2);
+    R4D_WRN_C(1, 1);
+#undef R4D_WRN_C
+#undef R4D_WRN
+}
+
+extern "C" int r4d_rad_wres_write_read_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream stream) {
+    r4d_wrn::WrnLaunch L;
+    const int rc = r4d_wrn::wrn_parse_hq8(a, &L);
+    if (rc != RAD_OK) return rc;
+    const WrnArgs& A = L.A;
+    const long rows = (long)L.rows;
+    int C = 1;
+    unsigned B = 64;
+    r4d_wrn::wrn_geometry(A.n, rows, &C, &B);
+    const unsigned waves = (B + 31u) / 32u;
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && rows <= kChainRows && C == 1 &&
+                    nm_chain_ok(a, rows, waves);
+#define R4D_WRNQ(V, P, CC, CH, SUB)                                                                \
+    R4D_EMIT(stream, (wres_wrn_kernel<V, P, CC, CH, SUB>), dim3((unsigned)rows), dim3(B), 0, A)
+#define R4D_WRNQ_C(V, P, SUB)                                                                      \
+    do {                                                                                           \
+        if (C == 2) return R4D_WRNQ(V, P, 2, R4dUnchained, SUB);                                  \
+        if (ch) return R4D_WRNQ(V, P, 1, r4dchain, SUB);                                          \
+        return R4D_WRNQ(V, P, 1, R4dUnchained, SUB);                                              \
+    } while (0)
+#define R4D_WRNQ_S(V, P)                                                                           \
+    do {                                                                                           \
+        if (L.qsub == 2) R4D_WRNQ_C(V, P, 2);                                                     \
+        R4D_WRNQ_C(V, P, 1);                                                                      \
+    } while (0)
+    if (L.v8) {
+        if (L.ports == 2) R4D_WRNQ_S(8, 2);
+        R4D_WRNQ_S(8, 1);
+    }
+    if (L.ports == 2) R4D_WRNQ_S(1, 2);
+    R4D_WRNQ_S(1, 1);
+#undef R4D_WRNQ_S
+#undef R4D_WRNQ_C
+#undef R4D_WRNQ
 }

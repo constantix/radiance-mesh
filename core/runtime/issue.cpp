@@ -574,6 +574,8 @@ int Ctx::issue(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         return issue_lora(h, opd, n_opd, n);
     }
     if (step_status_ < 0) return step_status_;
+    if (const int ae = async_err_.load(std::memory_order_relaxed); ae != RAD_OK)
+        return abort_step_msg(h, ae, "an asynchronous host op failed");
     bool resync = false;
     const int sb = stager_->before_op(h, cur_stream(), &resync);
     if (sb < 0)
@@ -1121,6 +1123,19 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
      * The device caches host-arena memory, so rad_dev_host_wrote after the launch makes the
      * host's writes visible to later kernels. */
     const bool touch0[2] = { host_touch_pending_[0], host_touch_pending_[1] };
+    if (dom == RAD_DOMAIN_HOST && async_host_on() && !rec_ && !profiling_ && lane_ == 0 &&
+        !host_join_drains(opd, n_opd) && ip.args.scratch_bytes == 0 && !host_touch_pending_[0]) {
+        int32_t* const flag = async_host_submit(h, ip.launch, ip.args, t, ip.args.n_t);
+        if (flag) {
+            RadOperand fo = RAD_P_T(flag, RAD_I32);
+            fo.rows = 1;
+            rad_dev_host_wrote();
+            const int wrc = issue(async_host_op_, &fo, 1, 1);
+            if (wrc < 0) return abort_step_msg(h, wrc, "the async host wait op failed");
+            if (horacle) oracle_after(h, *horacle, ip, ip.args.n_t);
+            return RAD_OK;
+        }
+    }
     if (dom == RAD_DOMAIN_HOST) {
         /* Timed apart from the op: it is the cost of stopping the pipeline. */
         if (profiling_) {
@@ -1717,6 +1732,10 @@ int rad_kv_layer_index(RadCtx* c, rad_kvgroup group, int layer) {
 int             rad_rank(RadCtx* c)       { return c ? static_cast<rad::Ctx*>(c)->rank() : 0; }
 int             rad_slot(RadCtx* c)       { return c ? static_cast<rad::Ctx*>(c)->slot() : 0; }
 int             rad_world_size(RadCtx* c) { return c ? static_cast<rad::Ctx*>(c)->world_size() : 1; }
+int64_t         rad_dp_world_tok(RadCtx* c) { return c ? static_cast<rad::Ctx*>(c)->dp_world_tok() : -1; }
+int64_t         rad_dp_tbo_tok(RadCtx* c, int mb, int world) {
+    return c ? static_cast<rad::Ctx*>(c)->dp_tbo_tok(mb, world != 0) : 0;
+}
 int             rad_ctx_wgp_count(RadCtx* c) {
     return c ? static_cast<rad::Ctx*>(c)->wgp_count() : 32;
 }

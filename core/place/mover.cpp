@@ -144,6 +144,7 @@ std::vector<T*> collect_unique_ptrs(const std::vector<Elem>& items, Get get) {
     return out;
 }
 
+
 }  /* namespace */
 
 Mover::~Mover() {
@@ -258,7 +259,7 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
              * unit into a pinned buffer when an encode needs it and hands every rank its address
              * through set_tower_address. */
             if (mu.tower_disk) continue;
-            if (mu.shared_tower && cfg_.shared_towers && cfg_.rank > 0 && !mu.weights.empty()) {
+            if (mu.shared_tower && cfg_.shared_towers && !mu.weights.empty()) {
                 const std::string& key = prog.weights[mu.weights[0]].name;
                 auto it = cfg_.shared_towers->find(key);
                 if (it != cfg_.shared_towers->end()) {
@@ -786,7 +787,7 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         const MoveUnit& mu = plan.units[(size_t)u];
         UnitState& us = unit_[(size_t)u];
         us.slab_slot = mu.slab_slot;
-        if (mu.shared_tower && cfg_.shared_towers && cfg_.rank == 0 && !mu.weights.empty() &&
+        if (mu.shared_tower && cfg_.shared_towers && !us.shared_host && !mu.weights.empty() &&
             us.tier == Tier::HostPinned && us.pool_slot >= 0 && us.klass >= 0) {
             const ClassPools& cp = pools_[(size_t)us.klass];
             if (cp.has_pool() && cp.has_pool_dev()) {
@@ -997,7 +998,7 @@ int Mover::relayout_weight(rad_weight wi, const uint8_t* const* planes, void* ou
     if (!prog_ || !wi || (size_t)wi >= prog_->weights.size() || !planes || !out)
         return RAD_E_INVAL;
     const WeightInfo& w = prog_->weights[wi];
-    if (!weight_file_relaid(*prog_, w, prog_->ctx.world_size)) return RAD_E_STATE;
+    if (!weight_file_relaid(*prog_, w, rad_build_tp_inner(&prog_->ctx))) return RAD_E_STATE;
     const RadKernelInfo* ki = weight_layout_kernel(*prog_, w);
     const OpInfo& op = prog_->ops[(size_t)w.lay_op];
     const Resolved& res = op.bands[(size_t)w.lay_band].dom[w.lay_dom];
@@ -1040,12 +1041,12 @@ int Mover::resolve_stage_source(int32_t unit, const void** src_out) {
             const rad_weight wi = mu.weights[k];
             const WeightInfo& w = prog_->weights[wi];
             if (w.stored_bytes <= 0) continue;
-            if (weight_file_direct(w, prog_->ctx.world_size)) {
+            if (weight_file_direct(w, rad_build_tp_inner(&prog_->ctx))) {
                 RAD_TRY(file_.read(w.file_offset, w.stored_bytes, stage + mu.offset[k],
                                    stage_stride_ - mu.offset[k]));
                 continue;
             }
-            if (!weight_file_relaid(*prog_, w, prog_->ctx.world_size)) return RAD_E_STATE;
+            if (!weight_file_relaid(*prog_, w, rad_build_tp_inner(&prog_->ctx))) return RAD_E_STATE;
             if (w.stored_bytes > stage_stride_ - mu.offset[k]) return RAD_E_SCRATCH;
             int64_t total_raw = 0;
             int64_t pb[RAD_ENC_MAX_PLANES] = {0}, poff[RAD_ENC_MAX_PLANES] = {0};
@@ -1469,12 +1470,12 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
             const WeightInfo& w = prog_->weights[wi];
             if (w.stored_bytes <= 0) continue;   /* nothing to read, nothing to place */
             char* const wdst = unit_dst + mu.offset[k];
-            if (weight_file_direct(w, prog_->ctx.world_size)) {
+            if (weight_file_direct(w, rad_build_tp_inner(&prog_->ctx))) {
                 fext_.push_back(FileExt{ (int64_t)w.file_offset, w.stored_bytes,
                                          wdst, hot, deposit, -1, -1 });
                 continue;
             }
-            if (!weight_file_relaid(*prog_, w, prog_->ctx.world_size) ||
+            if (!weight_file_relaid(*prog_, w, rad_build_tp_inner(&prog_->ctx)) ||
                 w.stored_bytes > RAD_PLACE_FILE_WINDOW_BYTES)
                 return RAD_E_STATE;
             const int32_t j = (int32_t)frel_.size();
@@ -3707,8 +3708,14 @@ int Mover::dma_batch(const RadCopySeg* segs, const int32_t* recs, int k, int* wo
         if (!said.exchange(true))
             RAD_INFO("mover: a DMA batch went to the compute stream instead (%s; first of possibly many)", why);
     };
-    /* Before anything is armed: the soft limit (kDmaBehindMax). */
-    if (rad_xp_behind(device_) + k > kDmaBehindMax) {
+    /* Before anything is armed: the soft limit (kDmaBehindMax, overridable for A/B). */
+    static const int64_t behind_max = [] {
+        const char* v = std::getenv("RADIANCE_DMA_BEHIND_MAX");
+        if (!v || !*v) return kDmaBehindMax;
+        const int64_t n = std::strtoll(v, nullptr, 10);
+        return n < 64 ? 64 : (n > 3584 ? 3584 : n);
+    }();
+    if (rad_xp_behind(device_) + k > behind_max) {
         refuse("the DMA queue is too far behind");
         return 0;
     }

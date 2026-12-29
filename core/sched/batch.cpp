@@ -364,6 +364,9 @@ int BatchBuilder::init(Program& prog, const Config& cfg, const ChunkGeometry& ge
      * need its arena. */
     for (const RankIO& r : ranks_)
         if (!r.prog) return RAD_E_INVAL;
+    enc_prog_ = &prog;
+    for (const RankIO& r : ranks_)
+        if (declares_encoder(*r.prog)) { enc_prog_ = r.prog; break; }
     RAD_TRY(layout(prog, cfg));
     RAD_TRY(alloc_set(set_, prog.kv_groups));
     seq_views_.reserve(prog.kv_groups.size() * (size_t)max_seqs_);
@@ -385,21 +388,27 @@ int BatchBuilder::init(Program& prog, const Config& cfg, const ChunkGeometry& ge
  * the builder. An uncharged reservation would eat --gpu-headroom-mib, where running out faults
  * inside the HIP runtime; the block tables grow with --max-num-seqs and the media staging with
  * --max-num-batched-tokens. Uses the same layout() and carve as init(). */
-int64_t BatchBuilder::device_bytes(Program& prog, const Config& cfg, const KVGeom& kvg) {
+int64_t BatchBuilder::device_bytes(Program& prog, const Config& cfg, const KVGeom& kvg,
+                                   const Program* media) {
     BatchBuilder b;
     b.prog_ = &prog;
+    b.enc_prog_ = media ? media : &prog;
     b.cfg_ = cfg;
     b.kvgeom_ = kvg;
     if (b.layout(prog, cfg) < 0) return -1;
     b.size_set(b.set_, prog.kv_groups);
     const MediaBytes m = b.mm_on_ ? b.media_bytes() : MediaBytes{};
     if (m.mm < 0) return -1;
-    return b.set_.dev_bytes + m.mm + m.pix + m.crd + m.cu;
+    /* An encoder pass's input only where this rank runs one (alloc_media). */
+    const int64_t pass = declares_encoder(prog) ? m.pix + m.crd + m.cu : 0;
+    return b.set_.dev_bytes + m.mm + pass;
 }
 
-int64_t BatchBuilder::host_bytes(Program& prog, const Config& cfg, const KVGeom& kvg) {
+int64_t BatchBuilder::host_bytes(Program& prog, const Config& cfg, const KVGeom& kvg,
+                                 const Program* media) {
     BatchBuilder b;
     b.prog_ = &prog;
+    b.enc_prog_ = media ? media : &prog;
     b.cfg_ = cfg;
     b.kvgeom_ = kvg;
     if (b.layout(prog, cfg) < 0) return -1;
@@ -446,6 +455,7 @@ int BatchBuilder::layout(Program& prog, const Config& cfg) {
     derived_.clear();
     derived_bytes_ = 0;
     proj_on_handle_ = RAD_NULL_HANDLE;
+    proj_on_name_.clear();
     for (size_t bi = 1; bi < prog.buffers.size(); ++bi) {
         BufferInfo& b = prog.buffers[bi];
         if (b.decl.kind != RAD_BUF_DERIVED) continue;
@@ -483,21 +493,18 @@ int BatchBuilder::layout(Program& prog, const Config& cfg) {
         d.buf = &b;
         d.off = derived_bytes_;
         /* A handle is a position in one rank's own buffer table, and the tables may differ: a
-         * rank without attention may omit rope tables, so the first rank's handle can name
-         * another buffer on that rank whose memory a smaller arena level may have lent to
-         * experts. The buffer name is the same on every rank. */
+         * rank without attention may omit rope tables or pipeline stages may declare different
+         * derived buffers. Keep RAD_NULL_HANDLE for any rank that does not declare it. */
         for (const RankIO& r : ranks_) {
             const auto& bufs = r.prog->buffers;
             size_t h = 1;
             while (h < bufs.size() && (bufs[h].decl.kind != RAD_BUF_DERIVED || bufs[h].name != b.name)) ++h;
-            if (h == bufs.size()) {
-                RAD_ERR("derived buffer '%s' is not declared on every rank", b.name.c_str());
-                return RAD_E_NOTFOUND;
-            }
-            d.rank_handle.push_back((rad_buf)h);
+            d.rank_handle.push_back(h < bufs.size() ? (rad_buf)h : RAD_NULL_HANDLE);
         }
-        if (std::strcmp(d.name, "projection_on_rows") == 0 && proj_on_handle_ == RAD_NULL_HANDLE)
+        if (std::strcmp(d.name, "projection_on_rows") == 0 && proj_on_handle_ == RAD_NULL_HANDLE) {
             proj_on_handle_ = d.handle;
+            proj_on_name_ = b.name;
+        }
 
         /* `conv_state_index` reads a rolling window, and conv groups may differ in depth, so the
          * buffer names its group; 0 means the only conv group. With several conv groups and no
@@ -535,10 +542,14 @@ int BatchBuilder::layout(Program& prog, const Config& cfg) {
                                                   : a.conv_grp < b.conv_grp;
               });
 
-    mm_on_ = prog.encoder.modalities != 0 || prog.audio_encoder.modalities != 0;
-    bidi_on_ = prog.encoder.modalities != 0 && prog.encoder.bidirectional != 0;
-    cross_ = (prog.encoder.modalities != 0 && prog.encoder.cross != 0) ||
-             (prog.audio_encoder.modalities != 0 && prog.audio_encoder.cross != 0);
+    /* The encoders' program, which under --pp is not every rank's: each rank stages a step's
+     * encoder rows and rotary positions whether or not it runs the tower. */
+    if (!enc_prog_) enc_prog_ = &prog;
+    const Program& ep = *enc_prog_;
+    mm_on_ = ep.encoder.modalities != 0 || ep.audio_encoder.modalities != 0;
+    bidi_on_ = ep.encoder.modalities != 0 && ep.encoder.bidirectional != 0;
+    cross_ = (ep.encoder.modalities != 0 && ep.encoder.cross != 0) ||
+             (ep.audio_encoder.modalities != 0 && ep.audio_encoder.cross != 0);
     bidi_grp_ = -1;
     for (size_t i = 0; bidi_on_ && bidi_grp_ < 0 && i < prog.kv_groups.size(); ++i)
         if (prog.kv_groups[i].decl.kind == RAD_KV_WINDOW && !prog.kv_groups[i].drafter)
@@ -554,7 +565,7 @@ BatchBuilder::MediaBytes BatchBuilder::media_bytes() {
     enc_patches_ = enc_pix_elems_ = enc_segs_ = 0;
     n_embd_ = 0;
     mm_aux_count_ = 0;
-    for (const RadEncoderDecl* e : { &prog_->encoder, &prog_->audio_encoder }) {
+    for (const RadEncoderDecl* e : { &enc_prog_->encoder, &enc_prog_->audio_encoder }) {
         if (e->modalities == 0) continue;
         n_embd_ = std::max<int64_t>(n_embd_, e->n_embd);
         if (e->n_aux < 0 || e->n_aux > RAD_ENCODER_MAX_AUX) {
@@ -603,6 +614,15 @@ int BatchBuilder::alloc_media() {
     for (size_t r = 0; r < ranks_.size(); ++r) {
         RAD_TRY(rad_dev_set(ranks_[r].device));
         mm_dev_[r]        = rad_dev_alloc(mm_bytes, RAD_MEM_DEVICE);
+        /* An encoder pass's input only on a rank that runs one (not a --pp last stage). */
+        if (!declares_encoder(*ranks_[r].prog)) {
+            if (!mm_dev_[r]) {
+                RAD_ERR("media staging: could not reserve %s on rank %zu's card",
+                        humanb(mm_bytes).c_str(), r);
+                return RAD_E_NOMEM;
+            }
+            continue;
+        }
         enc_pix_dev_[r]   = rad_dev_alloc(pix_bytes, RAD_MEM_DEVICE);
         enc_coord_dev_[r] = rad_dev_alloc(crd_bytes, RAD_MEM_DEVICE);
         enc_cu_dev_[r]    = rad_dev_alloc(cu_bytes, RAD_MEM_DEVICE);
@@ -712,7 +732,7 @@ int64_t BatchBuilder::stage_mm_rows(const StepEntry& e, int64_t k, int64_t shift
             for (int64_t q = 0; q < take; ++q) vl[k + j + q] = 1;
             if (vl_rows) *vl_rows = 1;
         }
-        const auto& encoder = it.kind == mm::Kind::Audio ? prog_->audio_encoder : prog_->encoder;
+        const auto& encoder = it.kind == mm::Kind::Audio ? enc_prog_->audio_encoder : enc_prog_->encoder;
         if ((int)it.aux_embd.size() != encoder.n_aux) {
             RAD_ERR("step batch: request %llu media item %d has %zu aux planes, encoder expects %d",
                     (unsigned long long)e.seq, (int)run->item, (size_t)it.aux_embd.size(),
@@ -831,10 +851,14 @@ int BatchBuilder::run_derivations(const StepPlan& plan, Set& s, int32_t step, in
             if (d.produced <= 1) continue;  /* empty/full decision is host-only */
         }
 
-        /* Copy into every rank's arena on that rank's stream; each rank has its own slot. */
+        /* Copy into every rank's arena on that rank's stream; each rank has its own slot. Under a
+         * pipeline a rank that does not declare the buffer has RAD_NULL_HANDLE and skips it. */
         for (size_t r = 0; r < ranks_.size(); ++r) {
             const RankIO& io = ranks_[r];
-            void* dst = io.prog->buffers[d.rank_handle[r]].ptr;
+            if (!io.prog) return RAD_E_STATE;
+            const rad_buf h = d.rank_handle[r];
+            if (h == RAD_NULL_HANDLE) continue;
+            void* dst = io.prog->buffers[h].ptr;
             if (!dst) {
                 RAD_ERR("derived buffer '%s' has no arena slot; the buffer plan has not run",
                         d.buf->name.c_str());
@@ -1144,6 +1168,19 @@ int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& 
 /* ------------------------------------------------------------------ build */
 const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, int step,
                                     BuildFault* fault) {
+    return build_impl(plan, kv, step, fault, /*allow_empty=*/false);
+}
+
+const RadBatch* BatchBuilder::build_idle(const IKVManager& kv, int step, int draft_pass,
+                                         int phase) {
+    StepPlan plan;
+    plan.phase = phase;
+    plan.draft_pass = draft_pass;
+    return build_impl(plan, kv, step, nullptr, /*allow_empty=*/true);
+}
+
+const RadBatch* BatchBuilder::build_impl(const StepPlan& plan, const IKVManager& kv, int step,
+                                         BuildFault* fault, bool allow_empty) {
     if (fault) *fault = BuildFault{};
     bool took_changes = false;
     auto fail = [&](int st, uint64_t seq = 0, const char* why = nullptr) -> const RadBatch* {
@@ -1151,7 +1188,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         if (fault) *fault = BuildFault{ st < 0 ? st : RAD_E_STATE, seq, why };
         return nullptr;
     };
-    if (plan.e.empty()) return nullptr;
+    if (plan.e.empty() && !allow_empty) return nullptr;
     if ((int64_t)plan.e.size() > max_seqs_ || plan.n_tok > max_tok_) {
         RAD_ERR("step plan of %d sequences / %lld tokens exceeds the pools sized at %lld / %lld",
                 (int)plan.e.size(), (long long)plan.n_tok,
@@ -1218,7 +1255,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     }
     carve(s, ring_.host + off);
     Out& o = out_[out_next_];
-    o.has_seqs = true;
+    o.has_seqs = !plan.e.empty();
     o.seqs.clear();
     o.seq_ctx.clear();
     for (const StepEntry& e : plan.e) {
@@ -1586,7 +1623,10 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
 
     /* ---------------------------------------------------------- encoder rows
      * Behind the slab on every rank's stream. Rank 0 gets the staged rows, the others zeros, so the
-     * vocabulary reduction counts each row once. */
+     * vocabulary reduction counts each row once. Under --pp each stage reduces over its own ranks,
+     * so each stage's first (rank 0 and the first stage's lowest): the first stage's trunk and the
+     * last stage's draft head both scatter the rows over their own lookup. */
+    const int rows_every = cfg_.pp > 1 && !cfg_.dp_attn ? cfg_.tp_inner() : 0;
     if (n_mm > 0) {
         /* Publish ownership before the first asynchronous submission. If any
          * submission or event record fails, drain every rank before returning;
@@ -1605,8 +1645,9 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         const int64_t bytes = n_mm * n_embd_ * (int64_t)sizeof(uint16_t);
         const int64_t plane_bytes = mm_plane_ * n_embd_ * (int64_t)sizeof(uint16_t);
         for (size_t r = 0; r < ranks_.size(); ++r) {
-            const int st = r == 0 ? rad_memcpy_async(mm_dev_[r], mm_host_, bytes, ranks_[r].stream)
-                                  : rad_memset_async(mm_dev_[r], 0, bytes, ranks_[r].stream);
+            const bool rows_here = rows_every > 0 ? r % (size_t)rows_every == 0 : r == 0;
+            const int st = rows_here ? rad_memcpy_async(mm_dev_[r], mm_host_, bytes, ranks_[r].stream)
+                                     : rad_memset_async(mm_dev_[r], 0, bytes, ranks_[r].stream);
             if (st < 0) {
                 RAD_ERR("step batch: rank %zu's encoder rows -> %s", r, rad_strerror(st));
                 return fail_upload(st);
@@ -1749,6 +1790,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     ring_.head = off + used;
     out_last_ = out_next_;
     out_next_ = (out_next_ + 1) % kOut;
+    ++n_built_;
     return &o.batch[0];
 }
 
@@ -1806,9 +1848,13 @@ AdvanceArgs BatchBuilder::advance_args(int rank) const {
             a.cvec_init_off = off(s.d_cvec_init);
         if (proj_on_handle_ != RAD_NULL_HANDLE && ranks_[(size_t)rank].prog) {
             for (const Derived& d : derived_)
-                if (d.handle == proj_on_handle_)
-                    a.proj_on = static_cast<int32_t*>(
-                        ranks_[(size_t)rank].prog->buffers[d.rank_handle[(size_t)rank]].ptr);
+                if (d.handle == proj_on_handle_) {
+                    const rad_buf h = d.rank_handle[(size_t)rank];
+                    if (h != RAD_NULL_HANDLE)
+                        a.proj_on = static_cast<int32_t*>(
+                            ranks_[(size_t)rank].prog->buffers[h].ptr);
+                }
+
         }
     }
     return a;
@@ -1867,6 +1913,7 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
             at += np;
         }
     }
+
     uint32_t pass_mod = 0;
     for (const EncoderPart& p : parts) {
         if (p.item->kind == mm::Kind::Image)      pass_mod |= RAD_MM_IMAGE;
@@ -1879,6 +1926,7 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
         return nullptr;
     }
     for (size_t r = 0; r < ranks_.size(); ++r) {
+        if (!enc_pix_dev_[r]) continue;
         RadStream st = ranks_[r].stream;
         if (rad_memcpy_async(enc_pix_dev_[r], enc_pix_host_,
                              n_patch * enc_dim * (int64_t)sizeof(uint16_t), st) < 0 ||

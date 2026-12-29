@@ -322,6 +322,8 @@ static const RadConstraint cKvF16[]  = { C_IN("kv_dtype", "f16"), C_DIV("head_di
                                          C_DIV("block_size", 16) };
 static const RadConstraint cKvFp8[]  = { C_IN("kv_dtype", "fp8_e4m3"), C_DIV("head_dim", 2),
                                          C_DIV("block_size", 16) };
+static const RadConstraint cKvNvfp4[] = { C_IN("kv_dtype", "nvfp4"), C_DIV("head_dim", 16),
+                                          C_LE("head_dim", 1024), C_GE("block_size", 1) };
 static const RadConstraint cKvStore[]   = { C_GE("block_size", 1), C_IN("kv_dtype", "bf16") };
 static const RadConstraint cKvStoreStreamedI8[] = { C_GE("block_size", 1), C_DIV("head_dim", 4),
                                                     C_LE("head_dim", 1024),
@@ -356,6 +358,10 @@ static const RadConstraint cQkNormRopeGateKvStreamedBf16[] = {
 static const RadConstraint cQkNormRopeGateKvStreamedI8[] = {
     C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 32),
     C_GE("block_size", 1), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cQkNormRopeGateKvNvfp4[] = {
+    C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 32),
+    C_GE("block_size", 1), C_IN("kv_dtype", "nvfp4"),
 };
 static const RadConstraint cQkvNormRope[] = {
     C_GE("head_dim", 256), C_LE("head_dim", 512), C_DIV("head_dim", 256), C_IN("dtype", "bf16"),
@@ -2329,6 +2335,12 @@ ROW_DEV_NOTUNE("qk_norm_rope_gate_kv_store_streamed_i8", "qk_norm_rope_gate_kv_s
     "bf16 in and out, int8 mirror and ring (kv_store_i8's bytes), i32 slot mapping and residency map",
     GEN_PRIO_ONLY, cQkNormRopeGateKvStreamedI8, gen_rad_qk_norm_rope_gate_kv_store_streamed, nullptr, nullptr, nullptr, nullptr),
 
+ROW_DEV_NOTUNE("qk_norm_rope_gate_kv_store_streamed_nvfp4", "qk_norm_rope_gate_kv_store_streamed", "attn",
+    D_0,
+    "qk_norm_rope_gate's shapes; cache exactly [slots, kv_heads, block_size, 9*head_dim/8], mirror [blocks, the same row pitch], one slot a row; a negative slot stores nothing",
+    "bf16 in and out, NVFP4 mirror and ring (FP4 codes with per-16-dim E4M3 block scales), i32 slot mapping and residency map",
+    GEN_PRIO_ONLY, cQkNormRopeGateKvNvfp4, gen_rad_qk_norm_rope_gate_kv_store_streamed, nullptr, nullptr, nullptr, nullptr),
+
 ROW_DEV_NOTUNE("qk_norm_rope_gate_kv_store_streamed_bf16", "qk_norm_rope_gate_kv_store_streamed", "attn",
     D_0,
     "qk_norm_rope_gate's shapes; cache exactly [slots, kv_heads, block_size, 2*head_dim], mirror [blocks, the same row pitch as bytes], one slot a row; a negative slot stores nothing",
@@ -2340,6 +2352,12 @@ ROW_DEV_NOTUNE("qk_norm_rope_gate_kv_store_i8", "qk_norm_rope_gate_kv_store", "a
     "qk_norm_rope_gate's shapes; cache exactly [n_blocks, kv_heads, block_size, 2*head_dim+4], one slot a row; a negative or out-of-range slot stores nothing",
     "bf16 in and out, int8 K and V with f16 scales, i32 slot mapping; kv_store_i8's bytes",
     GEN_PRIO_ONLY, cQkNormRopeGateKvStreamedI8, gen_rad_qk_norm_rope_gate_kv_store, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("qk_norm_rope_gate_kv_store_nvfp4", "qk_norm_rope_gate_kv_store", "attn",
+    "qk_norm_rope_gate, and kv_store into an NVFP4 paged cache from the same launch",
+    "qk_norm_rope_gate's shapes; cache exactly [n_blocks, kv_heads, block_size, 9*head_dim/8], one slot a row; a negative or out-of-range slot stores nothing",
+    "bf16 in and out, FP4 E2M1 K and V with per-16-dim E4M3 block scales, i32 slot mapping",
+    GEN_PRIO_ONLY, cQkNormRopeGateKvNvfp4, gen_rad_qk_norm_rope_gate_kv_store, nullptr, nullptr, nullptr, nullptr),
 
 ROW_DEV_NOTUNE("qk_norm_rope_gate_kv_store_bf16", "qk_norm_rope_gate_kv_store", "attn",
     "qk_norm_rope_gate, and kv_store into a bf16 paged cache from the same launch",
@@ -2488,6 +2506,12 @@ ROW_DEV_NOTUNE("kv_store_fp8", "kv_store", "attn",
     "any head_dim and block size; a wave a (token, head) pair; the scale divides before the encode",
     "bf16 k and v, i32 slot mapping, fp8_e4m3 cache",
     GEN_PRIO_ONLY, cKvFp8, gen_rad_kv_store, nullptr, nullptr, nullptr, gen_shape_kv_store),
+
+ROW_DEV_NOTUNE("kv_store_nvfp4", "kv_store", "attn",
+    "scatter k and v into a paged NVFP4 cache, one workgroup a token and head",
+    "cache exactly [n_blocks, kv_heads, block_size, 9*head_dim/8]; head_dim a multiple of 16, at most 1024; a negative or out-of-range slot stores nothing",
+    "bf16 k and v, NVFP4 K and V (E2M1 codes, per-16-dim E4M3 block scales, abi/rad_kv_nvfp4.h), i32 slot mapping",
+    GEN_PRIO_ONLY, cKvNvfp4, gen_rad_kv_store, nullptr, nullptr, nullptr, gen_shape_kv_store),
 
 ROW_DEV_NOTUNE("norm_add_norm_bf16", "norm_add_norm", "norm",
     "post-norm, residual add, next pre-norm: one block a row, rounding where the chain rounds",

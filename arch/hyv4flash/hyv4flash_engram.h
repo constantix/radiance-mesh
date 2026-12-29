@@ -66,15 +66,22 @@ struct EngramWire {
      * shares the same length, and a loaded library declares `engram_ids_multi`. */
     bool multi = false;
     int64_t K = 0, map_size = 0;
+    /* This rank's Engram layers (a pipeline stage's slice of Shape::engram_layers). */
+    std::vector<int> layers;
     std::vector<int64_t> map_sizes;
     std::vector<rad_weight> maps, mults, vszs, offs;
     std::vector<bool> hashless_const;
     std::vector<Engram*>* all = nullptr;
-    int declare(RadBuilder* b, Names& nm, const Shape& s, const Geom& g) {
+    int declare(RadBuilder* b, Names& nm, const Shape& s, const Geom& g,
+                int lo = 0, int hi = 1 << 30) {
         if (s.engram_pad < 0)
             return refuse("the config has Engram layers and no engram_pad_id");
         const int64_t T = g.max_tok, H = s.engram_heads, HD = s.engram_head_dim, W = H * HD;
-        K = (int64_t)s.engram_layers.size();
+        layers.clear();
+        for (int l : s.engram_layers)
+            if (l >= lo && l < hi) layers.push_back(l);
+        K = (int64_t)layers.size();
+        if (K == 0) return RAD_OK;
         maps.assign((size_t)K, 0);
         mults.assign((size_t)K, 0);
         vszs.assign((size_t)K, 0);
@@ -83,7 +90,7 @@ struct EngramWire {
         hashless_const.assign((size_t)K, false);
         bool maps_same = true;
         for (int64_t k = 0; k < K; ++k) {
-            const int l = s.engram_layers[(size_t)k];
+            const int l = layers[(size_t)k];
             const char* ep = nm.ckpt("model.layers.%d.engram_layer", l);
             const char* mn = nm.f("blk.%d.engram_token_map", l);
             RAD_ARCH_TRY(map_copy(b, mn, nm.ckpt("%s.lookup_table", ep)));
@@ -102,7 +109,7 @@ struct EngramWire {
         }
         map_size = K > 0 ? map_sizes[0] : s.engram_map;
         for (int64_t k = 0; k < K; ++k) {
-            const int l = s.engram_layers[(size_t)k];
+            const int l = layers[(size_t)k];
             const char* mu = nm.f("blk.%d.engram_mult", l);
             RAD_ARCH_TRY(map_copy(b, mu, nm.ckpt("engram.%d.hash_multipliers", l)));
             RadEncoding me{};
@@ -112,7 +119,7 @@ struct EngramWire {
             if (!mults[(size_t)k]) return RAD_E_INVAL;
         }
         for (int64_t k = 0; k < K; ++k) {
-            const int l = s.engram_layers[(size_t)k];
+            const int l = layers[(size_t)k];
             const char* vs = nm.f("blk.%d.engram_vocab_sizes", l);
             RAD_ARCH_TRY(map_copy(b, vs, nm.ckpt("engram.%d.head_vocab_sizes", l)));
             RadEncoding me{};
@@ -122,7 +129,7 @@ struct EngramWire {
             if (!vszs[(size_t)k]) return RAD_E_INVAL;
         }
         for (int64_t k = 0; k < K; ++k) {
-            const int l = s.engram_layers[(size_t)k];
+            const int l = layers[(size_t)k];
             const char* of = nm.f("blk.%d.engram_offsets", l);
             RAD_ARCH_TRY(map_copy(b, of, nm.ckpt("engram.%d.head_offsets", l)));
             RadEncoding me{};
@@ -221,8 +228,8 @@ struct Engram {
         w = wire;
         layer = l;
         idx = 0;
-        for (size_t k = 0; k < s.engram_layers.size(); ++k)
-            if (s.engram_layers[k] == l) { idx = (int)k; break; }
+        for (size_t k = 0; k < w.layers.size(); ++k)
+            if (w.layers[k] == l) { idx = (int)k; break; }
         if (wire.all) wire.all->push_back(this);
         h = streams;
         hist = history;
@@ -234,7 +241,7 @@ struct Engram {
          * last one's issues are the ones that commit the step to it -- the trunk issues its layers
          * in ascending order, so the last Engram layer is the last of them to hash a step. */
         int lo = l, hi = l;
-        for (int e : s.engram_layers) {
+        for (int e : w.layers) {
             if (e < lo) lo = e;
             if (e > hi) hi = e;
         }
@@ -498,11 +505,29 @@ struct Engram {
         return RAD_OK;
     }
 
-    /* The step's ids, the decode half with num_accepted (its window read where the last verify
+    /* The prompt after the last prefill chunk that the host gather reads, or 0 when this pass
+     * has none or the gather is on the card. Same rule as the ids hash below. */
+    int64_t ahead_rows(RadCtx* c, const RadBatch* batch) const {
+        int64_t D = 0, DT = 0;
+        batch_split(batch, &D, &DT);
+        if (batch->n_seq - D <= 0) return 0;
+        bool host = false;
+        if (!w.multi) {
+            host = rad_op_domain(c, op_gather) == RAD_DOMAIN_HOST;
+        } else if (w.all) {
+            for (const Engram* eg : *w.all)
+                if (rad_op_domain(c, eg->op_gather) == RAD_DOMAIN_HOST) { host = true; break; }
+        }
+        return host ? std::min<int64_t>(batch->n_ahead, EngramWire::kAheadChunks * g.max_tok) : 0;
+    }
+
+    /* The step's ids: the decode half with num_accepted (its window read where the last verify
      * left it), the prefill half without (each chunk's tail lands at offset zero): ple_conv's two
-     * layouts, as rad_block_ple.h issues ngram_ids. */
-    bool step(RadCtx* c, const RadBatch* batch) const {
-        const int64_t T = batch->n_tok, S = batch->n_seq, H = s.engram_heads;
+     * layouts, as rad_block_ple.h issues ngram_ids. Issued at the start of the step (hyv4flash.cpp
+     * step) so the host gather behind them sees its ids early; a no-op for the later Engram layers
+     * when the coalesced form hashes every layer at `hist_layer`. */
+    bool hash_ids(RadCtx* c, const RadBatch* batch) const {
+        const int64_t T = batch->n_tok, S = batch->n_seq;
         const RadKVGroupBatch* hb = kv_batch(batch, hist);
         const int32_t* sidx = hb ? hb->state_index : nullptr;
         const int64_t pitch = hb && hb->state_index_pitch > 0 ? hb->state_index_pitch : 1;
@@ -525,22 +550,7 @@ struct Engram {
         const int64_t P = S - D;
         const RadOperand tok = praw(batch->token_ids, RAD_I32, T);
         const RadOperand pos = praw(batch->positions, RAD_I32, T);
-        /* The prompt after the last prefill chunk (RadBatch::n_ahead, stored in token_ids past the
-         * step's), hashed by the same launch as a continuation of that sequence. Only the host
-         * gather's reader thread reads those ids, so the hashing runs only when the gather goes to
-         * the host domain (the table on disk, or a RAM copy the card cannot read zero-copy); a
-         * device gather ignores them. */
-        auto any_host_gather = [&]() -> bool {
-            if (!w.multi) return rad_op_domain(c, op_gather) == RAD_DOMAIN_HOST;
-            if (w.all)
-                for (const Engram* eg : *w.all)
-                    if (rad_op_domain(c, eg->op_gather) == RAD_DOMAIN_HOST) return true;
-            return false;
-        };
-        const int64_t A =
-            P > 0 && any_host_gather()
-                ? std::min<int64_t>(batch->n_ahead, EngramWire::kAheadChunks * g.max_tok)
-                : 0;
+        const int64_t A = ahead_rows(c, batch);
         if (w.multi) {
             if (layer == hist_layer) {
                 /* cache_idx: column 0 of each sequence's state slots. */
@@ -586,6 +596,13 @@ struct Engram {
                             A > 0 ? brows(w.ahead, A) : RAD_NONE);
             }
         }
+        return true;
+    }
+
+    /* The gather and the rest of the layer, after hash_ids() has issued this step's ids. */
+    bool step(RadCtx* c, const RadBatch* batch) const {
+        const int64_t T = batch->n_tok, H = s.engram_heads;
+        const int64_t A = ahead_rows(c, batch);
         const RadOperand ids_k = w.multi ? brow_slice(w.ids, (int64_t)idx * T, T, H) : brows(w.ids, T);
         const bool want_ah = A > 0 && rad_op_domain(c, op_gather) == RAD_DOMAIN_HOST;
         const RadOperand ah_k =

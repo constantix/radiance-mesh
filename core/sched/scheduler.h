@@ -94,6 +94,7 @@ struct SchedReq {
         n_draft      = 0;
         draft_next   = 0;
         draft_tree   = false;
+        lane_ready   = false;
         draft_suffix = false;
         suffix_hot   = false;
         conv_cursor  = 0;
@@ -129,6 +130,16 @@ struct SchedReq {
      * drafts the drafter issued for it, which that step verifies. */
     int32_t  entry_next = -1;
     int32_t  draft_next = 0;
+    /* --pp depth 3 (Scheduler::step_next2): its index in the step issued two ahead, or -1. That
+     * step continues the open step's rows while the step one ahead (the other lane) runs, so a
+     * sequence is in at most one of the two steps issued ahead; `draft_next` is the drafts the one
+     * that continues it verifies. */
+    int32_t  entry_next2 = -1;
+    /* --pp lanes (Scheduler::set_lanes): its last step produced a token and committed, so the
+     * card's StepSlot holds where it continues and the step issued ahead may carry it as a device
+     * row without the host building it. Set at commit, cleared by a mid-prompt chunk, a finish or
+     * drafter_reset (admission, preemption). */
+    bool     lane_ready = false;
 
     /* Cancelled while a step in flight or a drafter snapshot still names it; its blocks are
      * released once nothing does. Freed earlier, a kernel still writing a block would put one
@@ -492,6 +503,9 @@ public:
      * when `status` is given, a step-wide or device build failure writes its error code there
      * (a per-request build failure closes the offending request and leaves *status RAD_OK). */
     const RadBatch* step(int* status = nullptr);
+    /* Zero-token batch on this scheduler's slab for an idle DP rank participating in
+     * lockstep EP collectives without opening a scheduler step. */
+    const RadBatch* idle_batch(int step, int draft_pass = 0);
 
     /* ---------------------------------------------------- the next step, before this one commits
      *
@@ -513,7 +527,42 @@ public:
      * finished request keeps them until that step has run. */
     void            expect_draft(uint64_t id, int n);
     const RadBatch* step_next();
-    const RadBatch* step_next_locked();
+    const RadBatch* step_next_locked(bool lane_only = false);
+    /* --pp 2 decode lanes. Off (0), the step issued ahead continues every row of the open one,
+     * whose last stage it must wait for. On, from `min_seqs` decoding sequences, it carries the
+     * decoding sequences the open step does not (lane_pick_locked), which the first stage can run
+     * while the last runs the open step, and next_lane() says which kind step_next built. */
+    void            set_lanes(int min_seqs) {
+        std::lock_guard<std::mutex> lk(mu_);
+        lanes_ = min_seqs > 0;
+        lane_min_ = min_seqs > 2 ? min_seqs : 2;
+    }
+    bool            next_lane() const { std::lock_guard<std::mutex> lk(mu_); return next_lane_; }
+    /* --pp lanes, depth 3: with the other lane issued ahead (step_next), a third step in flight
+     * that continues the open step's rows, built before the open step commits, so the first stage
+     * has the next lane's step queued while the host commits (see step_next2). 2 (the default)
+     * builds none. */
+    void            set_pp_depth(int depth) { std::lock_guard<std::mutex> lk(mu_); pp_depth_ = depth; }
+    /* The step two ahead of the open one: the open step's decoding rows (as device rows, like a
+     * continuation) the step one ahead does not carry, and committed decoding sequences in no step
+     * in flight, together at most half the decoding sequences (rounded up), leftovers first. Null,
+     * changing nothing, unless a lane is one ahead and every running sequence could join a lane.
+     * promote_next makes it the step one ahead. */
+    const RadBatch* step_next2();
+    bool            next_open() const { std::lock_guard<std::mutex> lk(mu_); return next_open_; }
+    bool            next2_open() const { std::lock_guard<std::mutex> lk(mu_); return next2_open_; }
+    /* The step issued ahead when it is a lane, built before the open step's drafter runs so the
+     * first stage can start it at once (Engine::pp_lane_early); null, changing nothing, when
+     * step_next would build anything else. */
+    const RadBatch* step_next_lane();
+    /* The step issued ahead built again, for the stages that issue it after other builds have
+     * replaced the slab's contents (every build uploads to every rank). */
+    const RadBatch* rebuild_next();
+    uint64_t        builds() const { return builder_.builds(); }
+    /* The slots the step issued ahead carries, in order, and whether they are a lane (sequences
+     * not in the open step) rather than a continuation of the open step's first rows. False when
+     * only a step built after the commit can serve the running set. */
+    bool            lane_pick_locked(std::vector<int32_t>* slots, bool* lane) const;
     /* Whether the step just issued likely ends every request it carries; step_next_locked then
      * issues nothing behind it. */
     bool            ends_every_request() const;
@@ -975,6 +1024,11 @@ private:
     /* Both kept sorted by (priority desc, arrival asc). running_ is sorted so the preemption
      * victim is the back; waiting_ so admission takes the front. */
     std::vector<int32_t> running_;
+    /* --pp lanes (set_lanes, step_next_locked). */
+    bool                 lanes_ = false;
+    size_t               lane_min_ = 2;
+    bool                 next_lane_ = false;
+    std::vector<int32_t> lane_slots_;
     std::vector<int32_t> waiting_;
     std::vector<uint64_t> completed_;
     /* Requests that began to wait for their copy out since take_exports last ran, and how many
@@ -1047,10 +1101,29 @@ private:
     StepPlan plan_;
     StepPlan plan_next_;
     bool     next_open_ = false;
-    /* Is a step the card may still be running holding this request? */
-    bool in_step(const SchedReq& s) const {
-        return (step_open_ && s.entry >= 0) || (next_open_ && s.entry_next >= 0);
+    /* --pp depth 3: the step two ahead (step_next2), and the step numbers the two steps ahead were
+     * built with, which a build again (rebuild_next) keeps. */
+    StepPlan plan_next2_;
+    bool     next2_open_ = false;
+    int      pp_depth_ = 2;
+    int      next_step_no_ = 0, next2_step_no_ = 0;
+    /* Does a step issued ahead of the open one carry this request? */
+    bool carried(const SchedReq& s) const {
+        return (next_open_ && s.entry_next >= 0) || (next2_open_ && s.entry_next2 >= 0);
     }
+    /* Is a step the card may still be running holding this request? */
+    bool in_step(const SchedReq& s) const { return (step_open_ && s.entry >= 0) || carried(s); }
+    /* The rows of a step issued ahead (step_next_locked, step_next2_locked) over `slots`, a row of
+     * the open step continuing it and any other a committed decoding sequence, into `p`; built
+     * and recorded in each request's `slot_field`. Null when a row needs a step built after the
+     * commit. */
+    const RadBatch* build_ahead_locked(StepPlan& p, const std::vector<int32_t>& slots,
+                                       int32_t SchedReq::*slot_field);
+    const RadBatch* step_next2_locked();
+    bool            next2_pick_locked(std::vector<int32_t>* slots) const;
+    /* Whether the step issued now would likely end the request at open-step entry `e`
+     * (ends_every_request's test, one row). */
+    bool ends_request(const StepEntry& e) const;
 
     /* The serial drafter's rows, valid between serial_begin() and serial_end(). */
     struct SerialSeq {

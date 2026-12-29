@@ -31,7 +31,8 @@ int rad_ref_glm_swiglu_quant(const RadArgs* a, RadStream) {
     const int rc = rad_glm_swiglu_quant_args(a, &c);
     if (rc != RAD_OK) return rc;
     const float lim = c.limit;
-    for (int64_t r = 0; r < c.M; ++r) {
+    const int64_t m_live = c.live ? (c.live[0] < 0 ? 0 : (c.live[0] < c.M ? (int64_t)c.live[0] : c.M)) : c.M;
+    for (int64_t r = 0; r < m_live; ++r) {
         const uint16_t* gr = c.gu + r * c.gu_ld;
         for (int64_t g0 = 0; g0 < c.n; g0 += c.group) {
             float v[256];

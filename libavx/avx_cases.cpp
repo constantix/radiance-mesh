@@ -317,6 +317,14 @@ std::vector<Case> build_cases() {
             EB(4, 4 * 3072, std::strcmp(dt, "f32") ? 2.0 : 4.0, 1));
         add("wres_write", { HI("M", 4), HI("n", 3072), HI("streams", 3), HF("max_forget", 0.1),
                             HS("dtype", dt) }, EB(4, 8 * 3072, std::strcmp(dt, "f32") ? 2.0 : 4.0, 1));
+        /* The junction, every optional part present (write with u2, two ports); a ragged row
+         * past one 2048-column block of the sum-of-squares lanes, and the model's width. */
+        add("wres_write_read_rmsnorm", { HI("M", 5), HI("n", 2093), HI("streams", 3),
+                                         HF("max_forget", 0.1), HF("eps", 1e-5), HS("dtype", dt) },
+            EB(5, 13 * 2093, std::strcmp(dt, "f32") ? 2.0 : 4.0, 1));
+        add("wres_write_read_rmsnorm", { HI("M", 4), HI("n", 3072), HI("streams", 3),
+                                         HF("max_forget", 0.1), HF("eps", 1e-5), HS("dtype", dt) },
+            EB(4, 13 * 3072, std::strcmp(dt, "f32") ? 2.0 : 4.0, 1));
         if (!std::strcmp(dt, "bf16")) {
             /* The model's own geometry: n 2560, four streams, the packed row 10240 wide. */
             add("raon_mhc_route", { HI("M", 4), HI("n", 2560), HI("streams", 4), HS("dtype", "bf16"),
@@ -1087,7 +1095,12 @@ std::vector<Case> build_cases() {
     /* Collectives at world_size 1, the only width libavx serves. */
     add("all_reduce", { HI("world_size", 1), HI("numel", 645), HS("dtype", "f32"), HI("exact", 1),
                         HI("min_bytes", 0), HI("hops", 1) });
+    /* No all_reduce2 case: in place at world 1 it writes nothing, so a comparison would be
+     * vacuous; ref_test's two-rank case checks its sums. */
     add("all_gather", { HI("world_size", 1), HI("numel", 645), HS("dtype", "f32"), HI("row", 0) });
+    add("ep_a2a_dispatch", { HI("world_size", 1), HI("M", 5), HI("n_embd", 128), HI("n_expert", 8),
+                             HI("top_k", 3), HI("group", 128), HS("dtype", "i8"),
+                             HI("slot_tok", 5), HI("overlap", 0), HI("lane", 0) });
 
     /* Sampling. n_vocab 517 exceeds every vector width and is not a multiple of any; n_cand 12 is
      * a realistic candidate set after top-k. */

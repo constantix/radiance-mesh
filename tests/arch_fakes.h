@@ -79,7 +79,8 @@ struct RecMap {
 };
 struct RecKV    { std::string name; RadKVGroupDecl d{}; bool zero = false; bool replicated = false;
                   bool dense = false; size_t decl_op = 0;
-                  int64_t head_off = -1, n_head_all = 0; };   /* rad_kv_group_head_span */
+                  int64_t head_off = -1, n_head_all = 0;   /* rad_kv_group_head_span */
+                  int64_t block_size = 0; }; /* rad_kv_group_set_block_size */
 struct RecIssue {
     rad_op                  op = 0;
     std::vector<RadOperand> opd;
@@ -336,6 +337,7 @@ extern "C" rad_kvgroup rad_decl_kv_group(RadBuilder* b, const char* name,
 
 extern "C" int64_t rad_kv_block_size(RadBuilder* b, rad_kvgroup g) {
     if (b && g > 0 && g <= b->kv_groups.size()) {
+        if (b->kv_groups[g - 1].block_size) return b->kv_groups[g - 1].block_size;
         const size_t begin = b->kv_groups[g - 1].decl_op;
         const size_t end = g < b->kv_groups.size() ? b->kv_groups[g].decl_op : b->ops.size();
         for (size_t i = begin; i < end; ++i) {
@@ -560,6 +562,15 @@ extern "C" int rad_expert_profile(RadBuilder* b, int layer, float* share, int64_
     for (int64_t e = 0; e < n && e < (int64_t)it->second.size(); ++e) share[e] = it->second[(size_t)e];
     return RAD_OK;
 }
+extern "C" int rad_kv_group_set_block_size(RadBuilder* b, rad_kvgroup g, int64_t block_size) {
+    if (!b || g == 0 || g > b->kv_groups.size() || block_size <= 0) return RAD_E_INVAL;
+    RecKV& k = b->kv_groups[g - 1];
+    if (k.d.kind != RAD_KV_FULL && k.d.kind != RAD_KV_WINDOW && k.d.kind != RAD_KV_RING)
+        return RAD_E_INVAL;
+    if (k.block_size && k.block_size != block_size) return RAD_E_INVAL;
+    k.block_size = block_size;
+    return RAD_OK;
+}
 extern "C" int rad_kv_group_zero(RadBuilder* b, rad_kvgroup g) {
     if (!b || g == 0 || g > b->kv_groups.size()) return RAD_E_INVAL;
     if (b->kv_groups[g - 1].replicated) return RAD_E_INVAL;
@@ -726,6 +737,8 @@ extern "C" int             rad_rank(RadCtx* c)       { return c->rank; }
  * Model slot. Every other test leaves slot_base zero, so its slot is its rank. */
 extern "C" int             rad_slot(RadCtx* c)       { return c->slot_base + c->rank; }
 extern "C" int             rad_world_size(RadCtx* c) { return c->world; }
+extern "C" int64_t         rad_dp_world_tok(RadCtx* c) { (void)c; return -1; }
+extern "C" int64_t         rad_dp_tbo_tok(RadCtx* c, int mb, int world) { (void)c; (void)mb; (void)world; return 0; }
 extern "C" int             rad_ctx_wgp_count(RadCtx*) { return 32; }
 /* The context itself, so a copy issued on the step's stream is recorded in it (rad_memcpy_async). */
 extern "C" RadStream       rad_stream(RadCtx* c)     { return (RadStream)c; }
@@ -1499,9 +1512,11 @@ uint64_t graph_hash(const RadBuilder& b) {
          .i(w.span_hi).i(w.n_part_spans);
         for (uint32_t d = 0; d < w.d.rank; ++d) f.i(w.d.shape[d]);
     }
-    for (const RecKV& g : b.kv_groups)
+    for (const RecKV& g : b.kv_groups) {
         f.s(g.name).i(g.d.kind).i(g.d.dtype).i(g.d.window).i(g.d.n_head_kv).i(g.d.head_dim)
          .i(g.d.state_dim[0]).i(g.d.state_dim[1]).i(g.d.conv_width).i(g.zero);
+        if (g.block_size) f.i(g.block_size);
+    }
     for (const auto& [l, g] : b.binds) f.i(l).i(g);
     for (const RecMap& m : b.maps) {
         f.s(m.declared).i(m.mode).i(m.concat_dim);

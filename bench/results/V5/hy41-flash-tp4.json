@@ -1,0 +1,74 @@
+{
+  "version": "V5",
+  "model": "hy41-flash-tp4",
+  "served_name": "hy4.1-flash-cand-d-best",
+  "commit": "23bae69a6",
+  "note": "Identical TP4 execution path at c9b68ef20 when RADIANCE_CPU_TAIL is unset.",
+  "build_dir": "/mnt/gostar_data/radiance-builds/ml5-pp2",
+  "flags": {
+    "tp": 4,
+    "spec": 4,
+    "max_batched_tokens": 2048,
+    "ngram_placement": "ram-fit",
+    "kv_wire": "bf16_exact",
+    "warmup_requests": 2
+  },
+  "memory": {
+    "arena_gib": 1.06,
+    "pinned_gib": 5.36,
+    "conc_arena_gib": 1.08,
+    "conc_pinned_gib": 15.35
+  },
+  "prefill": {
+    "72k": {
+      "prompt_tokens": 72194,
+      "step_s": 13.611,
+      "step_tps": 5304.2,
+      "wall_s": 13.792
+    }
+  },
+  "decode_c1": {
+    "prose": {
+      "gen_tokens": 4096,
+      "decode_s": 28.649,
+      "tps": 143.0,
+      "steps": 1832,
+      "ms_step": 15.64,
+      "wall_s": 28.71,
+      "sha": "815ddb9a1cd4d69d"
+    },
+    "code": {
+      "gen_tokens": 4096,
+      "decode_s": 25.909,
+      "tps": 158.1,
+      "steps": 1647,
+      "ms_step": 15.73,
+      "wall_s": 25.977,
+      "sha": "02e0aceda9410356"
+    },
+    "mean_tps": 150.6,
+    "mean_ms_step": 15.69
+  },
+  "decode_conc": {
+    "C32": {
+      "gen_tokens": 128,
+      "total_tokens": 4096,
+      "agg_tps": 1421.2,
+      "steps": 60,
+      "ms_step": 48.03,
+      "decode_s": 2.882,
+      "wall_s": 3.11,
+      "errs": 0
+    },
+    "C64": {
+      "gen_tokens": 128,
+      "total_tokens": 8192,
+      "agg_tps": 1947.8,
+      "steps": 59,
+      "ms_step": 71.29,
+      "decode_s": 4.206,
+      "wall_s": 4.61,
+      "errs": 0
+    }
+  }
+}

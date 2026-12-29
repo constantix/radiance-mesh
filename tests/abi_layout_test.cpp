@@ -236,7 +236,7 @@ TEST(the_draft_head_and_expert_split_fields_are_appended_past_the_old_end) {
     CHECK_EQ(offsetof(RadBuildCtx, kv_host_tokens), (size_t)224);
     CHECK_EQ(offsetof(RadBuildCtx, gen_max_frames), (size_t)240);   /* ABI 54 */
     CHECK_EQ(offsetof(RadBuildCtx, gen_max_steps), (size_t)248);    /* ABI 54 */
-    CHECK_EQ(sizeof(RadBuildCtx), (size_t)256);
+    CHECK_EQ(sizeof(RadBuildCtx), (size_t)280);
 }
 
 /* ABI 43: a checkpoint inside the step. The probe's flag takes the tail padding behind gen_shape;
@@ -355,6 +355,9 @@ TEST(the_trunk_shard_trade_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadArchProbe, attn_shard_groups), (size_t)180);
     CHECK_EQ(offsetof(RadBuildCtx, trunk_shard), (size_t)232);
     CHECK_EQ(offsetof(RadBuildCtx, attn_shard), (size_t)236);
+    CHECK_EQ(offsetof(RadBuildCtx, dp_attn), (size_t)256);
+    CHECK_EQ(offsetof(RadBuildCtx, tbo), (size_t)260);
+    CHECK_EQ(offsetof(RadBuildCtx, dp_size), (size_t)264);
     CHECK_EQ(offsetof(RadDeviceProps, mem_bw_bytes_per_s), (size_t)216);
 }
 
@@ -414,6 +417,27 @@ TEST(abi_inline_helpers_guard_edge_cases) {
     CHECK(given);
     CHECK_EQ(n, (int64_t)6);
     CHECK_EQ(base, (int64_t)10);
+}
+
+/* The pipeline fields (--pp, --pp-split) sit past the DP attention fields (dp_attn, tbo, dp_size). */
+TEST(the_pipeline_fields_are_appended_past_the_dp_fields) {
+    CHECK_EQ(offsetof(RadBuildCtx, pp_size), (size_t)268);
+    CHECK_EQ(offsetof(RadBuildCtx, pp_split0), (size_t)272);
+    CHECK_EQ(offsetof(RadBuildCtx, pp_split1), (size_t)276);
+    CHECK_EQ(sizeof(RadBuildCtx), (size_t)280);
+    /* Rank 0 is in the last stage; stage 0 runs the embedding. */
+    RadBuildCtx c;
+    memset(&c, 0, sizeof(c));
+    c.world_size = 4;
+    CHECK_EQ(rad_build_pp_size(&c), 1);
+    CHECK_EQ(rad_build_tp_inner(&c), 4);
+    CHECK_EQ(rad_build_pp_stage(&c), 0);
+    c.pp_size = 2;
+    CHECK_EQ(rad_build_tp_inner(&c), 2);
+    CHECK_EQ(rad_build_pp_stage_of(&c, 0), 1);
+    CHECK_EQ(rad_build_pp_stage_of(&c, 1), 1);
+    CHECK_EQ(rad_build_pp_stage_of(&c, 2), 0);
+    CHECK_EQ(rad_build_pp_stage_of(&c, 3), 0);
 }
 
 RAD_TEST_MAIN()

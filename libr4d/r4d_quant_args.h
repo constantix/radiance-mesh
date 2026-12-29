@@ -16,7 +16,8 @@ enum { QF_X = 0, QF_Q = 1, QF_S = 2 };
 /* The fused forms follow their int8 siblings (`rmsnorm_had_quant_i8`, `gated_had_quant_i8`)
  * minus the rotation's operands, so switching activation format changes op names only. */
 enum { RQ_X = 0, RQ_RES = 1, RQ_W = 2, RQ_Q = 3, RQ_S = 4, RQ_Y = 5 };
-enum { GQ_GU = 0, GQ_Q = 1, GQ_S = 2, GQ_Y = 3 };
+/* GQ_LIVE: optional int32 live-row count; absent (rad_arg_in bounds-checks) means every row runs. */
+enum { GQ_GU = 0, GQ_Q = 1, GQ_S = 2, GQ_Y = 3, GQ_LIVE = 4 };
 enum { TQ_G = 0, TQ_X = 1, TQ_Q = 2, TQ_S = 3, TQ_Y = 4 };
 enum { SC_LOGITS = 0, SC_QUERY = 1, SC_U = 2, SC_DRAW = 3 };
 
@@ -26,14 +27,14 @@ struct I8GemmOps {
     /* The scale group along K: R4D_I8_GROUP, or R4D_I8_GROUP_WIDE for an int8 row-scale weight
      * whose op says `group` 256 (IQ8R). Both scale planes have K / group columns. */
     long long group;
-    long a_ld, sa_ld, w_ld, sw_ld;    /* a_ld / w_ld in elements here; see the note at each use */
+    long a_ld, sa_ld, w_ld, sw_ld, y_ld; /* a_ld / w_ld / y_ld in elements here; see the note at each use */
 };
 
 /* Reads and checks the int8 GEMM family's operands and pitches. libr4d takes the weight pitch in
  * bytes and the scale pitch in elements: an int8 row is bytes, a bf16 scale row is not. The
  * weight's scale plane is one bf16 per row per `group` of K (R4D_I8_GROUP, or R4D_I8_GROUP_WIDE
  * for IQ8R). */
-static inline int i8_gemm_ops(const RadArgs* a, I8GemmOps* g) {
+static inline int i8_gemm_ops(const RadArgs* a, I8GemmOps* g, bool allow_y_pitch = false) {
     std::memset(g, 0, sizeof(*g));
     /* No int8 GEMM here reads a partitioned weight's `pb1`/`pb2`; refuse rather than ignore. */
     if (r4d_geti_or(a, "pb1", 0) > 0 || r4d_geti_or(a, "pb2", 0) > 0) return R4D_NO(RAD_E_UNSUPPORTED);
@@ -77,8 +78,10 @@ static inline int i8_gemm_ops(const RadArgs* a, I8GemmOps* g) {
     const long long wp = r4d_row_pitch(g->b), sp = two ? g->nkb : r4d_row_pitch(g->bscale);
     const long long yp = r4d_row_pitch(g->y);
     if (wp < 0 || sp < 0 || yp < 0) return R4D_NO(RAD_E_STRIDE);
-    /* The output has no pitch argument -- libr4d writes C[r*N + c]. */
-    if (yp != g->N) return R4D_NO(RAD_E_STRIDE);
+    /* Non-multi kernels have no output pitch argument -- libr4d writes C[r*N + c]. Multi-slice
+     * kernels may pass allow_y_pitch=true and carry g->y_ld per slice. */
+    if (!allow_y_pitch && yp != g->N) return R4D_NO(RAD_E_STRIDE);
+    g->y_ld = yp;
     g->w_ld = wp;      /* elements == bytes for int8 */
     g->sw_ld = sp;
 

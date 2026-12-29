@@ -101,6 +101,7 @@ const char* rad_meta_gets(const RadModelMeta* m, const char* key, const char* df
 static inline int64_t rad_kv_row_elems(uint32_t dtype, int64_t head_dim) {
     if (dtype == RAD_I4R) return head_dim + 4;
     if (dtype == RAD_I6R) return head_dim * 3 / 2 + 4;
+    if (dtype == RAD_NVFP4) return head_dim * 9 / 8;
     return 2 * head_dim + (dtype == RAD_I8 ? 4 : 0);
 }
 
@@ -371,7 +372,54 @@ typedef struct RadBuildCtx {
      * (its trained schedule, else the plugin's maximum); a request asking for more steps than the
      * bound is refused. */
     int64_t  gen_max_steps;
+    /* ---- appended for DP attention + P2P all-to-all EP MoE + TBO */
+    int      dp_attn;       /* --dp-attn: nonzero enables DP attention + A2A EP MoE across world_size */
+    int      tbo;           /* --tbo: nonzero enables two-microbatch overlap around MoE A2A */
+    /* --dp-size: how many data-parallel attention groups the world splits into, under dp_attn.
+     * The world is a dp_size x (world_size / dp_size) mesh: rank r is in DP group
+     * r / (world_size / dp_size) and is rank r % (world_size / dp_size) of that group's
+     * tensor-parallel communicator, over which the plugin's ordinary collectives run (the core
+     * gives each its sub-group at init). ep_a2a_* ops run across the groups, between ranks of
+     * equal TP rank. 0 under dp_attn means world_size (pure DP: every rank its own group). */
+    int      dp_size;
+    /* ---- appended for pipeline parallelism (--pp). Trailing and zero-defaulted: a plugin built
+     * against the older struct never sees a pipeline. */
+    /* --pp: pipeline stages the world splits into, each a tensor-parallel group of
+     * world_size / pp_size ranks (rad_build_tp_inner). 0 or 1: no pipeline. A stage runs a
+     * contiguous range of the model's layers and hands its residual stream to the next stage's
+     * rank of equal TP rank over `p2p_send` / `p2p_recv`. The LAST stage holds ranks
+     * [0, tp_inner): the engine's lead rank samples, so the stage with the output head, the
+     * sampler and any draft head is the one rank 0 is in. Stage s holds ranks
+     * [(pp_size - 1 - s) * tp_inner, (pp_size - s) * tp_inner) (rad_build_pp_stage). */
+    int      pp_size;
+    /* --pp-split: the layers each stage runs, in stage order; 0 leaves the plugin's balanced
+     * default. Only two stages are described (pp_split0 + pp_split1 must be the layer count). */
+    int      pp_split0;
+    int      pp_split1;
 } RadBuildCtx;
+
+/* Pipeline geometry (RadBuildCtx::pp_size). Without a pipeline the world is one stage. A
+ * pipeline and DP attention are exclusive meshes (the config refuses both): under dp_attn the
+ * world is one stage. */
+static inline int rad_build_pp_size(const RadBuildCtx* c) {
+    return !c->dp_attn && c->pp_size > 1 && c->world_size % c->pp_size == 0 ? c->pp_size : 1;
+}
+
+/* The tensor-parallel width inside one pipeline stage or DP group: world_size without either. */
+static inline int rad_build_tp_inner(const RadBuildCtx* c) {
+    if (!c->dp_attn) return c->world_size / rad_build_pp_size(c);
+    const int dp = c->dp_size > 0 ? c->dp_size : c->world_size;
+    return dp > 0 && c->world_size % dp == 0 ? c->world_size / dp : 1;
+}
+static inline int rad_build_dp_size(const RadBuildCtx* c) {
+    return c->dp_attn ? c->world_size / rad_build_tp_inner(c) : 1;
+}
+/* The pipeline stage `rank` is in: 0 runs the embedding and the first layers, pp_size - 1 the
+ * last layers, the output head and the sampler. Rank 0 is always in the last stage. */
+static inline int rad_build_pp_stage_of(const RadBuildCtx* c, int rank) {
+    return rad_build_pp_size(c) - 1 - rank / rad_build_tp_inner(c);
+}
+static inline int rad_build_pp_stage(const RadBuildCtx* c) { return rad_build_pp_stage_of(c, c->rank); }
 
 /* The most instances (engine ranks) one process holds at once; every slot is below it. */
 #define RAD_MAX_SLOTS 32
@@ -632,9 +680,11 @@ typedef struct RadKVGroupDecl {
     int64_t  head_dim;
     int64_t  state_dim[2];    /* RAD_KV_LINEAR: the per-head state geometry, e.g. {128,128} */
     int64_t  conv_width;      /* RAD_KV_CONV */
-    /* Block size is not declared. It is taken from the resolved attention kernel's constraints at
-     * declare, so the core needs no edit when a kernel changes (spec §7.2). Read it back with
-     * rad_kv_block_size() after declaring the attention op that consumes this group. */
+    /* Block size is normally taken from the resolved attention kernel's constraints at declare,
+     * so the core needs no edit when a kernel changes (spec §7.2). A pipeline stage whose group
+     * declarations precede every layer may pin it with rad_kv_group_set_block_size() before the
+     * consumer op is declared; read it back with rad_kv_block_size() once set or after the
+     * attention op consumes this group. */
 } RadKVGroupDecl;
 
 /* The row of one token in one head of a paged group, in elements of its dtype. A paged group may
@@ -649,8 +699,14 @@ static inline int64_t rad_kv_group_row_elems(const RadKVGroupDecl* d) {
 
 /* `rad_kvgroup` is in rad_types.h with the other handles -- RadBufDecl above carries one. */
 rad_kvgroup rad_decl_kv_group(RadBuilder* b, const char* name, const RadKVGroupDecl* d);
-/* Valid only after the op that reads this group has been declared. 0 before that. */
+/* Valid once rad_kv_group_set_block_size() pinned the group or after the op that reads this group
+ * has been declared. 0 before either. */
 int64_t     rad_kv_block_size(RadBuilder* b, rad_kvgroup g);
+/* Pin a paged group's block size before its consumer op is declared. Positive values only; a
+ * second call must agree with the first. The consumer op's block_size and its resolved kernel's
+ * block_size constraint must agree with the pinned value. Additive export; RAD_ABI_VERSION does
+ * not move. */
+int         rad_kv_group_set_block_size(RadBuilder* b, rad_kvgroup g, int64_t block_size);
 /* Bytes one block of one layer of a paged group occupies: its pool slot's pitch and its host
  * mirror row's. 0 for a group that is not paged, or before the block size is known. Additive
  * export. */

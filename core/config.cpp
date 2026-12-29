@@ -47,6 +47,7 @@ bool parse_table_placement(const char* v, TablePlacement* out) {
     else if (!std::strcmp(v, "vram")) *out = TablePlacement::Vram;
     else if (!std::strcmp(v, "ram"))  *out = TablePlacement::Ram;
     else if (!std::strcmp(v, "disk")) *out = TablePlacement::Disk;
+    else if (!std::strcmp(v, "ram-fit")) *out = TablePlacement::RamFit;
     else return false;
     return true;
 }
@@ -429,8 +430,8 @@ bool parse_kv_cache_dtype(const char*, const char* v, Config* c, ParseCtx*) {
         return false;
     }
     if (std::strcmp(v, "bf16") && std::strcmp(v, "i8") && std::strcmp(v, "i6r") &&
-        std::strcmp(v, "i4r") && std::strcmp(v, "fp8")) {
-        RAD_ERR("--kv-cache-dtype takes bf16, i8, i6r, i4r or fp8, not '%s'", v);
+        std::strcmp(v, "i4r") && std::strcmp(v, "fp8") && std::strcmp(v, "nvfp4")) {
+        RAD_ERR("--kv-cache-dtype takes bf16, i8, i6r, i4r, fp8 or nvfp4, not '%s'", v);
         return false;
     }
     c->kv_cache_dtype = v;
@@ -472,7 +473,7 @@ bool parse_ngram_placement(const char* f, const char* v, Config* c, ParseCtx*) {
         }
         p = TablePlacement::Disk;
     } else if (!parse_table_placement(v, &p)) {
-        RAD_ERR("%s takes auto, vram, ram, ram=DIR, disk or disk=DIR, not '%s'", f, v);
+        RAD_ERR("%s takes auto, vram, ram, ram-fit, ram=DIR, disk or disk=DIR, not '%s'", f, v);
         return false;
     }
     c->ngram_share_dir = share_dir; c->ngram_disk_dir = disk_dir; c->ngram_placement = p;
@@ -669,6 +670,49 @@ const std::vector<ConfigOpt>& config_opts() {
                 [](const Config& c) { return joined_vec(c.kernel_hierarchy, "every library found"); }),
 
         opt_int("--tp", "N", "tensor-parallel ranks", &Config::tp, 1, INT32_MAX),
+        opt_flag("--dp-attn", "data-parallel attention across ranks with P2P all-to-all expert-parallel MoE (requires --tp > 1)",
+                 &Config::dp_attn),
+        { "--dp-size", "N",
+          "data-parallel attention groups: the --tp world splits into N groups of --tp/N ranks.\n"
+          "Attention, GDN, shared experts and the vocabulary run tensor-parallel inside a group\n"
+          "on its own sequences; routed experts are expert-parallel across the groups and\n"
+          "tensor-parallel inside each (implies --dp-attn; --dp-attn alone is --dp-size = --tp)",
+          [](const char* f, const char* v, Config* c, ParseCtx*) {
+              int64_t x = 0;
+              if (!parse_int(f, v, 1, 64, &x)) return false;
+              c->dp_size = (int)x;
+              if (x > 1) c->dp_attn = true;
+              return true;
+          },
+          [](const Config& c) {
+              return c.dp_attn ? num_s((int64_t)c.dp_groups()) : std::string("off");
+          } },
+        opt_flag("--tbo", "two-microbatch overlap: hide P2P all-to-all MoE dispatch/combine behind MoE compute (requires --dp-attn)",
+                 &Config::tbo),
+        opt_int("--pp", "N",
+                "pipeline stages: the --tp world splits into N stages of --tp/N\n"
+                "tensor-parallel ranks, each running a contiguous range of layers\n"
+                "and handing its residual stream to the next over P2P (rank 0's\n"
+                "stage, the last, holds the output head, sampler and draft head)",
+                &Config::pp, 1, 8),
+        { "--pp-split", "SPLIT",
+          "L0,L1: the layers of pipeline stage 0 and stage 1 (--pp 2); they must add up\n"
+          "to the model's layer count. Default: the plugin's balanced split",
+          [](const char* f, const char* v, Config* c, ParseCtx*) {
+              int a = 0, b = 0;
+              char tail = 0;
+              if (!v || std::sscanf(v, "%d,%d%c", &a, &b, &tail) != 2 || a <= 0 || b <= 0) {
+                  RAD_ERR("%s takes two positive layer counts, L0,L1, not '%s'", f, v ? v : "");
+                  return false;
+              }
+              c->pp_split0 = a;
+              c->pp_split1 = b;
+              return true;
+          },
+          [](const Config& c) {
+              return c.pp_split0 > 0 ? std::to_string(c.pp_split0) + "," + std::to_string(c.pp_split1)
+                                     : std::string("auto");
+          } },
         opt_bin("--tp-wire", "MODE",
                 "cross-rank all-reduce payload: exact (default) or wht6, a\n"
                 "lossy wire: rotated 6-bit at 2 ranks, tiered int8 at 3\n"
@@ -786,12 +830,14 @@ const std::vector<ConfigOpt>& config_opts() {
                 "VRAM left unclaimed on every card (default 96).\n"
                 "Not with --gpu-memory-mib", &Config::gpu_headroom_mib, 0, INT64_MAX / ((int64_t)1 << 20), nullptr, "--gpu-headroom"),
         opt_custom("--kv-cache-dtype", "T",
-                "bf16 (default) | i8 | i6r | i4r | fp8 -- i8 halves what a\n"
+                "bf16 (default) | i8 | i6r | i4r | fp8 | nvfp4 -- i8 halves what a\n"
                 "token of context costs: K and V as int8 with one scale each per\n"
                 "token and head. i6r/i4r: the rotated caches at 6/4-bit codes,\n"
                 "3/4 and half of i8's bytes, where a plugin serves them. fp8\n"
                 "(E4M3): GLM-5.3's latent cache; DeepSeek-V4.1's compressed\n"
-                "latent and index keys, exact (the bf16 cache's bits)",
+                "latent and index keys, exact (the bf16 cache's bits). nvfp4:\n"
+                "E2M1 codes with a per-16-dim E4M3 block scale, where a plugin\n"
+                "serves it by name (qwen4exp)",
                 parse_kv_cache_dtype, [](const Config& c) { return c.kv_cache_dtype; }),
         opt_str_enum("--state-cache-dtype", "T",
                 "f32 (default) | f16 -- the recurrent state cache (delta net):\n"
@@ -850,30 +896,33 @@ const std::vector<ConfigOpt>& config_opts() {
                 parse_embedding_placement,
                 [](const Config& c) { return std::string(table_placement_name(c.embedding_placement)); }),
         opt_custom("--vision-tower-placement", "WHERE",
-                "vram (default) | ram | disk: where the encoder towers live\n"
+                "vram (default; auto is the same) | ram | disk: where the encoder towers live\n"
                 "                                    (the vision tower; the audio encoder too). ram pins them in\n"
                 "                                    host memory beside --host-pool-mib, read over the link once\n"
-                "                                    an image, and gives their VRAM to the KV cache. disk keeps\n"
-                "                                    them in the container and reads them into host memory for\n"
-                "                                    each encode, then releases it: no VRAM and no host memory\n"
-                "                                    between images, at the cost of the read on the first one",
+                "                                    an image, and gives their VRAM to the KV cache; under --pp\n"
+                "                                    only the first stage's ranks hold one. disk keeps them in\n"
+                "                                    the container and reads them into host memory for each encode,\n"
+                "                                    then releases it: no VRAM and no host memory between images,\n"
+                "                                    at the cost of the read on the first one",
                 [](const char*, const char* v, Config* c, ParseCtx*) {
                     TablePlacement p;
                     if (!parse_table_placement(v, &p) ||
                         (p != TablePlacement::Ram && p != TablePlacement::Vram && p != TablePlacement::Disk)) {
-                        RAD_ERR("--vision-tower-placement takes vram, ram or disk, not '%s'", v); return false;
+                        RAD_ERR("--vision-tower-placement takes vram, ram, disk or auto, not '%s'", v); return false;
                     }
-                    c->tower_placement = p; return true;
+                    c->tower_placement = p == TablePlacement::Auto ? TablePlacement::Vram : p; return true;
                 },
                 [](const Config& c) { return std::string(table_placement_name(c.tower_placement)); }),
         opt_custom("--ngram-placement", "WHERE",
-                "auto (default) | vram | ram | disk: where an n-gram\n"
+                "auto (default) | vram | ram | ram-fit | disk: where an n-gram\n"
                 "                                    embedding table lives (Qwen3.8-Flash-Next: 47.7 GiB).\n"
                 "                                    vram puts all of it on every card; ram copies it into\n"
                 "                                    host memory at load, pinned for the cards to read\n"
                 "                                    (locked, where only a host kernel reads it); disk reads\n"
                 "                                    its rows from the container on the host. auto takes the\n"
-                "                                    first of the three that holds it. ram=DIR makes the\n"
+                "                                    first of the three that holds it. ram-fit locks whole\n"
+                "                                    tables in RAM, round-robin over pipeline stages, as\n"
+                "                                    many as fit and leaves the rest on disk. ram=DIR makes the\n"
                 "                                    pinned copy a file in DIR (a tmpfs) mapped shared, so\n"
                 "                                    two engines on separate cards hold one table: the\n"
                 "                                    first fills it, the last to exit deletes it",
@@ -2261,6 +2310,24 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
             return RAD_E_INVAL;
         }
         c->draft_coupling = true;
+    }
+    /* A pipeline cuts --tp's ranks into --pp stages of equal tensor-parallel width. */
+    if (c->pp > 1 && (c->tp % c->pp != 0)) {
+        RAD_ERR("--pp %d needs --tp a multiple of it (--tp %d): the ranks are cut into %d stages "
+                "of equal tensor-parallel width (--pp 2 --tp 4 is two stages of TP2)",
+                c->pp, c->tp, c->pp);
+        return RAD_E_INVAL;
+    }
+    if (c->pp <= 1 && c->pp_split0 > 0) {
+        RAD_ERR("--pp-split needs --pp 2");
+        return RAD_E_INVAL;
+    }
+    /* Two meshes cut the --tp ranks differently (stages of layers, groups of sequences), so a
+     * deployment takes one. */
+    if (c->pp > 1 && c->dp_attn) {
+        RAD_ERR("--pp %d and --dp-attn/--dp-size are exclusive: a pipeline cuts the --tp ranks into "
+                "stages of layers, DP attention into groups of sequences", c->pp);
+        return RAD_E_INVAL;
     }
     /* --host-pool-mib is what the model pins for its weights in all; Config::host_pool_mib is a
      * rank's share of it, whichever of the two options came first. */

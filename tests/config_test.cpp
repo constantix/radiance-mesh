@@ -522,6 +522,28 @@ TEST(tp_below_one_is_refused) {
     CHECK_EQ(parse({ "--tp", "1" }, &c), RAD_OK);
 }
 
+/* A pipeline's stages are equal tensor-parallel groups, and a split names two stages. */
+TEST(a_pipeline_needs_tp_a_multiple_of_pp_and_a_split_of_two) {
+    CHECK_EQ(Config{}.pp, 1);
+    auto refused = [](std::initializer_list<const char*> a) {
+        Config c;
+        return parse(a, &c) == RAD_E_INVAL;
+    };
+    CHECK(refused({ "--pp", "2", "--tp", "3" }));
+    CHECK(refused({ "--pp", "2" }));
+    CHECK(refused({ "--pp-split", "25,23", "--tp", "4" }));
+    CHECK(refused({ "--pp", "2", "--tp", "4", "--pp-split", "25" }));
+    CHECK(refused({ "--pp", "2", "--tp", "4", "--pp-split", "0,48" }));
+    CHECK(refused({ "--pp", "2", "--tp", "4", "--dp-attn" }));
+    CHECK(refused({ "--pp", "2", "--tp", "4", "--dp-size", "2" }));
+    Config d;
+    CHECK_EQ(parse({ "--pp", "2", "--tp", "4", "--pp-split", "25,23" }, &d), RAD_OK);
+    CHECK_EQ(d.pp, 2);
+    CHECK_EQ(d.tp_inner(), 2);
+    CHECK_EQ(d.pp_split0, 25);
+    CHECK_EQ(d.pp_split1, 23);
+}
+
 /* A span is a whole number of intervals, one or more; 1 is the default and plans as before. */
 TEST(a_prefill_span_below_one_interval_is_refused) {
     Config c;
@@ -690,7 +712,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--model", { "/m/y.rad" } }, { "--download-dir", { "/d" } },
         { "--model-revision", { "v1.2" } },
         { "--radiance-home", { "/h1:/h2" } }, { "--kernels", { "libref" } },
-        { "--tp", { "2" } }, { "--tp-wire", { "wht6" } }, { "--tp-wire-min-kb", { "64" } },
+        { "--tp", { "2" } }, { "--dp-size", { "2" } }, { "--pp", { "2", "--tp", "4" } }, { "--pp-split", { "25,23", "--pp", "2", "--tp", "4" } }, { "--tp-wire", { "wht6" } }, { "--tp-wire-min-kb", { "64" } },
         { "--shard-trunk", { "on" } }, { "--shard-attn", { "on" } },
         { "--tp-attn-split", { "rows" } }, { "--prefill-staging", { "off" } },
         { "--weight-prefetch", { "off" } },
@@ -1331,6 +1353,23 @@ TEST(the_embedding_is_ram_or_vram_and_the_ngram_table_takes_four) {
         CHECK_EQ(parse({ "--ngram-placement", bad }, &c), RAD_E_INVAL);
     }
     CHECK_EQ(parse({ "--ngram-placement" }, &c), RAD_E_INVAL);
+}
+
+/* The encoder towers: vram (the default, which auto names too) or ram; never disk. Whether there
+ * is a tower to place is Engine::plan's question, which places nothing either way without one. */
+TEST(the_encoder_towers_are_vram_or_ram_and_auto_is_vram) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK(d.tower_placement == TablePlacement::Vram);
+    Config a;
+    CHECK_EQ(parse({ "--vision-tower-placement", "auto" }, &a), RAD_OK);
+    CHECK(a.tower_placement == TablePlacement::Vram);
+    Config r;
+    CHECK_EQ(parse({ "--vision-tower-placement", "ram", "--mm-max-patches", "0" }, &r), RAD_OK);
+    CHECK(r.tower_placement == TablePlacement::Ram);
+    Config b;
+    for (const char* bad : { "disk", "RAM", "host", "" })
+        CHECK_EQ(parse({ "--vision-tower-placement", bad }, &b), RAD_E_INVAL);
 }
 
 /* ram=DIR is ram whose pinned copy is a shared file in DIR; a later plain placement drops the

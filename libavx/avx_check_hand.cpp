@@ -853,6 +853,36 @@ void shape_cases(std::vector<Hand>& hs) {
             .pi("group", 128).ps("dtype", "bf16").ps("act", "silu");
     }
 
+    /* ---- relu2_clamped_had_quant_i8g's optional live cap ------------------------------------ *
+     * The table passes no live tensor and covers both groups. With live=1 only row 0 is written;
+     * sentinel output bytes on rows 1..M-1 must stay untouched on both sides. */
+    for (int grp : { 128, 256 }) {
+        const int64_t M = 3, n = 512;
+        char name[96];
+        std::snprintf(name, sizeof name, "live=1 caps rows, group %d, out_bf16 sentinel", grp);
+        add(hs, name, "relu2_clamped_had_quant_i8g", 1e-2)
+            .df(RAD_BF16, { M, n }, 45, 3.0f)
+            .fc(RAD_I8, { M, n }, 7.0f, true)
+            .fc(RAD_F32, { M, n / grp }, -7.0f, true)
+            .fc(RAD_BF16, { M, n }, 9.0f, true)
+            .idx({ 1 }).pi("M", M).pi("n", n).pf("limit", 16.0).pi("round", 0)
+            .pi("group", grp).ps("dtype", "bf16");
+    }
+    add(hs, "refused: live dtype f32, no writes", "relu2_clamped_had_quant_i8g", 0.0)
+        .df(RAD_BF16, { 3, 256 }, 46, 3.0f)
+        .fc(RAD_I8, { 3, 256 }, 7.0f, true)
+        .fc(RAD_F32, { 3, 2 }, -7.0f, true).none()
+        .fc(RAD_F32, { 1 }, 1.0f)
+        .pi("M", 3).pi("n", 256).pf("limit", 16.0).pi("round", 0).pi("group", 128)
+        .ps("dtype", "bf16").refuses(RAD_E_DTYPE);
+    add(hs, "refused: empty live shape, no writes", "relu2_clamped_had_quant_i8g", 0.0)
+        .df(RAD_BF16, { 3, 256 }, 47, 3.0f)
+        .fc(RAD_I8, { 3, 256 }, 7.0f, true)
+        .fc(RAD_F32, { 3, 2 }, -7.0f, true).none()
+        .bytes(RAD_I32, { 0 }, { 1 }, 1, std::vector<uint8_t>(4, 0), false)
+        .pi("M", 3).pi("n", 256).pf("limit", 16.0).pi("round", 0).pi("group", 128)
+        .ps("dtype", "bf16").refuses(RAD_E_SHAPE);
+
     /* ---- scale_rows without its optional residual (the table always passes `add`) ---------- */
     add(hs, "no add, act sigmoid", "scale_rows", 1e-6).df(RAD_F32, { 4, 70 }, 72)
         .df(RAD_F32, { 4 }, 73, 2.0f).none().z(RAD_F32, { 4, 70 }).pi("M", 4).pi("n", 70)
@@ -5319,11 +5349,41 @@ void mqa_sparse_fp8_cases(std::vector<Hand>& hs) {
     hs.push_back(std::move(r));
 }
 
+static void ep_a2a_cases(std::vector<Hand>& hs) {
+    const int64_t M = 3, K = 2, ne = 8;
+    std::vector<int32_t> meta(32 + M * (1 + K + 1), -1);
+    std::memset(meta.data(), 0, 32 * sizeof(int32_t));
+    meta[0] = 2; meta[16] = 2; meta[24] = 2; meta[25] = 4;
+    meta[26] = (int32_t)M; meta[27] = (int32_t)M; meta[28] = 1; meta[29] = (int32_t)K;
+    int32_t* m_tok_u = meta.data() + 32;
+    m_tok_u[0] = 0; m_tok_u[1] = -1; m_tok_u[2] = 1;
+    int32_t* m_u_slots = m_tok_u + M;
+    m_u_slots[0 * K + 0] = 0; m_u_slots[0 * K + 1] = 2;
+    m_u_slots[1 * K + 0] = 1; m_u_slots[1 * K + 1] = 3;
+
+    std::vector<float> edn(M * K * ne, 0.0f);
+    for (int64_t r = 0; r < 4; ++r)
+        for (int64_t c = 0; c < ne; ++c) edn[(size_t)(r * ne + c)] = 0.25f * (float)(r + 1) + 0.1f * (float)c;
+    const float rew[6] = { 0.6f, 0.4f, 0.5f, 0.5f, 0.0f, 0.0f };
+
+    Hand h("ep_a2a_combine world 1 with shared sigmoid", "ep_a2a_combine", 4e-3);
+    h.dense(RAD_BF16, { M * K, ne }, [&](int64_t i) { return edn[(size_t)i]; })
+     .dense(RAD_F32, { M * K }, [&](int64_t i) { return rew[i]; })
+     .raw(RAD_I32, { (int64_t)meta.size() }, meta.data())
+     .dense(RAD_BF16, { M, ne }, [](int64_t i) { return 0.125f * (float)(i % 7); })
+     .dense(RAD_BF16, { M, 1 }, [](int64_t i) { return (float)i - 0.5f; })
+     .dense(RAD_BF16, { M, ne }, [](int64_t) { return 0.0f; }, true)
+     .pi("world_size", 1).pi("M", M).pi("n_embd", ne).pi("top_k", K)
+     .ps("dtype", "bf16").ps("act", "sigmoid").pi("slot_tok", M).pi("overlap", 0).pi("lane", 1);
+    hs.push_back(std::move(h));
+}
+
 }  // namespace
 
 bool hand_cases(const Check& ck) {
     std::vector<Hand> hs;
     shape_cases(hs);
+    ep_a2a_cases(hs);
     mla_latent_cases(hs);
     if (ck.only_op.empty() || ck.only_op == "mla_attn_sparse") mla_sparse_i8_cases(hs);
     if (ck.only_op.empty() || ck.only_op == "mqa_attn_sparse") mqa_sparse_fp8_cases(hs);

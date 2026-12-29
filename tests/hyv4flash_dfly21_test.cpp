@@ -379,6 +379,7 @@ TEST(hy41_int4_block_fp8_linears_and_own_draft_head) {
     }
 }
 
+
 TEST(dfly21_invalid_config_is_refused_cleanly) {
     auto check_declined = [](const RadModelMeta* meta, int spec_depth, const char* needle) {
         RadBuilder b{};
@@ -411,6 +412,7 @@ TEST(dfly21_invalid_config_is_refused_cleanly) {
         MetaKV mk = make_hy4_meta(/*dfly21=*/true, 7);
         mk.set("dfly_has_own_lm_head", "1");
         mk.set("dfly_enable_logit_correction", "0");
+
         check_declined(mk.meta(), 7, "dfly_has_own_lm_head");
     }
     {

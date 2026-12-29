@@ -83,6 +83,10 @@
 #define O_I8    1073741824
 // The int8 cache's bits together, for a launcher's option set.
 #define O_KVI8  (O_V4 | O_K6 | O_I8)
+// O_KVFP8 (with O_V4): the E4M3 cache (see r4d_attn_decode_h256_gqa6.hip).
+#define O_KVFP8 131072
+// O_KVNFP4 (with O_V4): the NVFP4 cache (see r4d_attn_decode_h256_gqa6.hip).
+#define O_KVNFP4 65536
 // O_I4R (with O_V4 | O_K6): the rotated int4 cache (see r4d_attn_decode_h256_gqa6.hip). K staged
 // widened to its levels, V as fp8_v4's nibbles with one scale a key; the query rotated at load and
 // the output un-rotated at the store (the split form's merge un-rotates instead).
@@ -170,13 +174,20 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     static_assert(!I4R || !(OPT & (O_QK8 | O_PV8)), "the i4r cache has no e4m3 legs");
     static_assert(!I4R || HEAD_DIM == 256, "the rotated int4 cache's transforms are 256 wide");
     constexpr int R6    = (I4R && (OPT & O_R6)) ? 1 : 0;   // i6r: the high-pair planes
+    constexpr int FP8   = ((OPT & O_KVFP8) && V4 && !K6 && !I8 && !I4R) ? 1 : 0;  // the E4M3 cache
+    constexpr int NVFP4 = ((OPT & O_KVNFP4) && V4 && !K6 && !I8 && !I4R && !FP8) ? 1 : 0;
+    static_assert(!NVFP4 || !(OPT & (O_QK8 | O_PV8)), "the nvfp4 cache has no e4m3 legs");
     // A token's row in a page, and where in it V's codes, V's scales and K's scales start (and,
     // i6r, K's and V's high-pair planes).
     constexpr int ROWB  = I8 ? 2 * HEAD_DIM + 4 : I4R ? HEAD_DIM * (R6 ? 6 : 4) / 4 + 4
+                        : NVFP4 ? HEAD_DIM * 9 / 8
+                        : FP8 ? 2 * HEAD_DIM
                         : K6 ? HEAD_DIM * 22 / 16 : V4 ? HEAD_DIM * 25 / 16 : 2 * HEAD_DIM;
-    constexpr int VOFF  = I8 ? HEAD_DIM : I4R ? HEAD_DIM / 2 : K6 ? HEAD_DIM * 3 / 4 : HEAD_DIM;
-    constexpr int KSOFF = I8 ? 2 * HEAD_DIM : I4R ? HEAD_DIM * (R6 ? 6 : 4) / 4 : HEAD_DIM * 5 / 4;
+    constexpr int VOFF  = I8 ? HEAD_DIM : (I4R || NVFP4) ? HEAD_DIM / 2 : K6 ? HEAD_DIM * 3 / 4 : HEAD_DIM;
+    constexpr int KSOFF = I8 ? 2 * HEAD_DIM : I4R ? HEAD_DIM * (R6 ? 6 : 4) / 4
+                        : NVFP4 ? HEAD_DIM : HEAD_DIM * 5 / 4;
     constexpr int VSOFF = I8 ? 2 * HEAD_DIM + 2 : I4R ? KSOFF + 2
+                        : NVFP4 ? HEAD_DIM + HEAD_DIM / 16
                         : K6 ? HEAD_DIM * 21 / 16 : HEAD_DIM * 3 / 2;
     constexpr int KHOFF = HEAD_DIM, VHOFF = HEAD_DIM + HEAD_DIM / 4;
     constexpr int GPREV = ((OPT & O_GPREV) && !V4 && !KVP) ? 1 : 0;
@@ -184,7 +195,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     constexpr int KWIDE = (OPT & O_KWIDE) ? 1 : 0;
     // fp8_v4 takes none of the three (KLATE, the assume, the scale pack): they gain at 100k but lose
     // 3-7 % at 25k and 50k.
-    constexpr int OLDV4 = V4 && !K6;
+    constexpr int OLDV4 = V4 && !K6 && !NVFP4;
     constexpr int KLATE = ((OPT & O_KLATE) && KWIDE && !KVP && !OLDV4) ? 1 : 0;
     constexpr int QK8   = ((OPT & O_QK8) && !KVP) ? 1 : 0;
     constexpr int PV8   = ((OPT & O_PV8) && !KVP) ? 1 : 0;
@@ -339,8 +350,8 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     const int vg = lane >> 3, vj = lane & 7;
     [[maybe_unused]] std::conditional_t<!KVP, r4d_u32x4[KREGS], R4dPrefillEmpty> kreg;
     [[maybe_unused]] std::conditional_t<GPREV != 0, r4d_u32x4[VREGS], R4dPrefillEmpty> vreg;
-    // i8: the K scale of the key a pass stages.
-    uint32_t ksc8[(I8 || I4R) ? KPASS : 1];
+    // i8: the K scale of the key a pass stages. nvfp4: its block's E4M3 scale byte.
+    uint32_t ksc8[(I8 || I4R || NVFP4) ? KPASS : 1];
 
     // ---- fp8_v4 / k6_v4: V is int4 in groups of 32 with an f16 scale (absmax / 7): 16 bytes of
     // codes a group at VOFF (dim d at bits 4*(d%8) of word d/8), the group scales at VSOFF. A thread stages one key pair's 8 dims: two code words and the pair's scale,
@@ -364,7 +375,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
         for (int i = 0; i < NB; ++i) m |= blks[i];
         return m < 0;
     };
-    uint32_t v4c[U4][I8 ? 4 : 2], v4s[U4][2], v4h[R6 ? U4 : 1][2];
+    uint32_t v4c[U4][(I8 || FP8) ? 4 : 2], v4s[U4][2], v4h[R6 ? U4 : 1][2];
     auto fetchV4_impl = [&](auto check_miss_tag, int k0, const int* blks) {
         constexpr bool CHECK_MISS = decltype(check_miss_tag)::value;
         #pragma unroll
@@ -381,7 +392,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                         // A missing page's key is masked below; zero its codes and scale. The clamped
                         // address stays only so the load target keeps a valid page.
                         if (bk_c < 0) {
-                            if constexpr (I8) v4c[r][2 * j] = v4c[r][2 * j + 1] = 0;
+                            if constexpr (I8 || FP8) v4c[r][2 * j] = v4c[r][2 * j + 1] = 0;
                             else              v4c[r][j] = 0;
                             if constexpr (R6) v4h[r][j] = 0;
                             sc[j] = 0;
@@ -390,15 +401,17 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                     }
                     const uint8_t* base = (const uint8_t*)a.kv + (size_t)bk_c * a.kv_block_stride
                                         + (size_t)kvh * a.kv_head_stride + (size_t)(kk % BS) * ROWB;
-                    if constexpr (I8) {
+                    if constexpr (I8 || FP8) {
                         const uint2 cw = *(const uint2*)(base + VOFF + o * 8);
                         v4c[r][2 * j]     = cw.x;
                         v4c[r][2 * j + 1] = cw.y;
-                        sc[j]             = *(const uint16_t*)(base + VSOFF);
+                        sc[j]             = I8 ? *(const uint16_t*)(base + VSOFF) : 0;
                     } else {
-                        // i4r: one scale a key; k6_v4 / fp8_v4: one a 32-dim group.
+                        // i4r: one scale a key; k6_v4 / fp8_v4: one a 32-dim group; nvfp4: one
+                        // E4M3 byte a 16-dim block (the octet's pair shares it).
                         v4c[r][j] = *(const uint32_t*)(base + VOFF + o * 4);
-                        sc[j]     = *(const uint16_t*)(base + VSOFF + (I4R ? 0 : (o >> 2) * 2));
+                        sc[j]     = NVFP4 ? (uint32_t)*(const uint8_t*)(base + VSOFF + (o >> 1))
+                                          : *(const uint16_t*)(base + VSOFF + (I4R ? 0 : (o >> 2) * 2));
                         // i6r: the octet's chunk word of high pairs (dims 16 (o / 2) ..).
                         if constexpr (R6) v4h[r][j] = *(const uint32_t*)(base + VHOFF + (o >> 1) * 4);
                     }
@@ -434,6 +447,45 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
             const int u = tid + r * NTHR;
             if (NP4 % NTHR == 0 || u < NP4) {
                 const int kp = u % (TILE / 2), o = u / (TILE / 2);
+                if constexpr (FP8) {
+                    // E4M3 V: the i8 staging layout, widened by E4M3 decode (no scale).
+                    uint16_t* dst = &sV16[(o * 8) * VSTR + 2 * kp];
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        const h2 vl = { (_Float16)__builtin_amdgcn_cvt_f32_fp8((v4c[r][0] >> (8 * b)) & 0xFFu, 0),
+                                        (_Float16)__builtin_amdgcn_cvt_f32_fp8((v4c[r][2] >> (8 * b)) & 0xFFu, 0) };
+                        const h2 vh = { (_Float16)__builtin_amdgcn_cvt_f32_fp8((v4c[r][1] >> (8 * b)) & 0xFFu, 0),
+                                        (_Float16)__builtin_amdgcn_cvt_f32_fp8((v4c[r][3] >> (8 * b)) & 0xFFu, 0) };
+                        *(uint32_t*)(dst + b * VSTR)       = __builtin_bit_cast(uint32_t, vl);
+                        *(uint32_t*)(dst + (4 + b) * VSTR) = __builtin_bit_cast(uint32_t, vh);
+                    }
+                    continue;
+                }
+                if constexpr (NVFP4) {
+                    // E2M1 V: the pair's E4M3 block scales sit separately in v4s[r][0], v4s[r][1]
+                    // (NVFP4 opts out of OLDV4's pack-at-fetch). Gather each key's f16 hi bytes for
+                    // even/odd dims and cross the keys directly per dim -- 12 perms a pair against 20.
+                    // The packed f16 multiply is exact as the f32 product and narrowing.
+                    const h2 s2 = { (_Float16)__builtin_amdgcn_cvt_f32_fp8(v4s[r][0], 0),
+                                    (_Float16)__builtin_amdgcn_cvt_f32_fp8(v4s[r][1], 0) };
+                    uint32_t e0, o0, e1, o1;
+                    nvfp4x8_f16hi(v4c[r][0], e0, o0);
+                    nvfp4x8_f16hi(v4c[r][1], e1, o1);
+                    uint16_t* dst = &sV16[(o * 8) * VSTR + 2 * kp];
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        // Bytes 1 and 3 take key 0 and key 1's hi bytes at dim 2b (even) / 2b+1 (odd);
+                        // 0x0c is a zero byte (the f16 lo byte).
+                        const uint32_t sel = 0x000c000cu | ((uint32_t)(4 + b) << 24) | ((uint32_t)b << 8);
+                        const uint32_t vl = __builtin_amdgcn_perm(e1, e0, sel);
+                        const uint32_t vh = __builtin_amdgcn_perm(o1, o0, sel);
+                        *(uint32_t*)(dst + (2 * b) * VSTR) =
+                            __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, vl) * s2);
+                        *(uint32_t*)(dst + (2 * b + 1) * VSTR) =
+                            __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, vh) * s2);
+                    }
+                    continue;
+                }
                 // Codes are two's complement nibbles; ^ 8 makes them offset binary (value + 8). i8:
                 // bytes, ^ 0x80; `n` is a key's dims 0-3 of the octet and `m` its dims 4-7.
                 const uint32_t n0 = I8 ? v4c[r][0] ^ 0x80808080u
@@ -505,7 +557,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                             }
                         } else {
                             kreg[p] = (r4d_u32x4){0u, 0u, 0u, 0u};
-                            if constexpr (I8 || I4R) ksc8[p] = 0;
+                            if constexpr (I8 || I4R || NVFP4) ksc8[p] = 0;
                         }
                         continue;
                     }
@@ -545,6 +597,17 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                         kreg[p] = (r4d_u32x4){r.x, r.y, 0u, 0u};
                     }
                     ksc8[p] = *(const uint16_t*)(rp + KSOFF);
+                } else if constexpr (NVFP4) {
+                    // nvfp4: the chunk's E2M1 nibbles and its 16-dim block's scale byte.
+                    const uint8_t* rp = (const uint8_t*)a.kv + o;
+                    if constexpr (KWIDE) {
+                        const uint2 r = *(const uint2*)(rp + ch * 8);
+                        kreg[p] = (r4d_u32x4){r.x, r.y, 0u, 0u};
+                        ksc8[p] = (uint32_t)*(const uint8_t*)(rp + KSOFF + ch);
+                    } else {
+                        kreg[p] = (r4d_u32x4){*(const uint32_t*)(rp + ch * 4), 0u, 0u, 0u};
+                        ksc8[p] = (uint32_t)*(const uint8_t*)(rp + KSOFF + (ch >> 1));
+                    }
                 } else if constexpr (K6) {
                     // k6_v4: the chunk's sixteen low nibbles, its high-bit word, its group's scale.
                     const uint8_t* rp = (const uint8_t*)a.kv + o;
@@ -648,7 +711,9 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                 for (int q = 0; q < KEL / 8; ++q) {
                     uint32_t w4[4];
                     const r4d_u32x4 r = kreg[p];
-                    if constexpr (I4R)
+                    if constexpr (NVFP4)
+                        nvfp4x8_to_16x4w<D>(q ? r.y : r.x, ksc8[p], w4);
+                    else if constexpr (I4R)
                         rq_x8_to_f16x4w_mr<R6 ? 6 : 4>(q ? r.y : r.x, r.z, q,
                                                        ksc8[p] | (ksc8[p] << 16), w4);
                     else if constexpr (I8)

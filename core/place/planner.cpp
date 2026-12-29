@@ -83,6 +83,7 @@ const char* table_placement_name(TablePlacement p) {
         case TablePlacement::Vram: return "vram";
         case TablePlacement::Ram:  return "ram";
         case TablePlacement::Disk: return "disk";
+        case TablePlacement::RamFit: return "ram-fit";
     }
     return "?";
 }
@@ -120,6 +121,7 @@ Budgets Budgets::from(const Config& c, int rank) {
     Budgets b;
     b.vram_weights = c.vram_weights_mib * 1024 * 1024;
     b.host_pool    = c.host_pool_total_mib_for_rank(rank) * 1024 * 1024;
+
     b.ssd          = c.weights_disk_tier;
     return b;
 }
@@ -251,10 +253,10 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
         mu.bytes = align_up(mu.bytes, a) + weight_bytes(wi);
         /* pin_mapped: the whole unit is mapped, not the one weight. */
         if (w < device_ok.size() && !device_ok[w]) mu.mapped = true;
-        if (!weight_file_direct(wi, prog.ctx.world_size)) mu.direct = false;
+        if (!weight_file_direct(wi, rad_build_tp_inner(&prog.ctx))) mu.direct = false;
         if (!container ||
-            !(weight_file_direct(wi, prog.ctx.world_size) ||
-              (file_relayout && weight_file_relaid(prog, wi, prog.ctx.world_size) &&
+            !(weight_file_direct(wi, rad_build_tp_inner(&prog.ctx)) ||
+              (file_relayout && weight_file_relaid(prog, wi, rad_build_tp_inner(&prog.ctx)) &&
                weight_bytes(wi) <= RAD_PLACE_FILE_WINDOW_BYTES)))
             mu.file_ok = false;
         if (w < host_ok.size() && !host_ok[w]) mu.host = false;
@@ -372,7 +374,7 @@ int Planner::pin_mapped(const Program& prog, Plan* p) {
         for (rad_weight w : mu.weights) {
             if (w < device_ok_.size() && !device_ok_[w]) host_only = true;
             if (w < prog.weights.size() &&
-                !weight_file_direct(prog.weights[w], prog.ctx.world_size)) stored = false;
+                !weight_file_direct(prog.weights[w], rad_build_tp_inner(&prog.ctx))) stored = false;
         }
         /* See mapped_unit: on the host backend a non-direct unit goes to the weights pool. */
         host_only = mapped_unit(host_only, in_.container && stored, in_.host_backend);
@@ -394,7 +396,10 @@ int Planner::pin_mapped(const Program& prog, Plan* p) {
                         "at load";
         } else {
             mu.site = Site::Host;
-            mu.reason = "--ngram-placement disk: the host gather reads it from the container";
+            mu.reason = ng == TablePlacement::RamFit
+                ? "--ngram-placement ram-fit: a locked copy in RAM when it fits, else read from "
+                  "the container"
+                : "--ngram-placement disk: the host gather reads it from the container";
             if (!host_kernel(mu)) {
                 note_unfit(p, mu, "--ngram-placement disk needs a host kernel for its gather, "
                                   "and none was loaded");
@@ -408,6 +413,9 @@ int Planner::pin_mapped(const Program& prog, Plan* p) {
             if (host_only) mu.reason = "--ngram-placement ram: a locked copy in RAM, made at load";
             else           p->ngram_copy_card = true;
             p->ngram_copy_bytes += mu.bytes;
+        } else if (ngram && ng == TablePlacement::RamFit) {
+            mu.reason = "--ngram-placement ram-fit: a locked copy in RAM when it fits, the rest "
+                        "read from the container";
         }
         /* Only a weight stored in the container exactly as its kernel reads it can be read from,
          * or copied out of, the mapping; a load-time relayout or a shard cannot (spec §5.1). */
@@ -483,8 +491,8 @@ void Planner::build_units(const Program& prog, Plan* p) {
         mu.offset.push_back(at);
         mu.bytes = at + weight_bytes(wi);
         if (!in_.container ||
-            !(weight_file_direct(wi, prog.ctx.world_size) ||
-              (in_.file_relayout && weight_file_relaid(prog, wi, prog.ctx.world_size) &&
+            !(weight_file_direct(wi, rad_build_tp_inner(&prog.ctx)) ||
+              (in_.file_relayout && weight_file_relaid(prog, wi, rad_build_tp_inner(&prog.ctx)) &&
                weight_bytes(wi) <= RAD_PLACE_FILE_WINDOW_BYTES)))
             mu.file_direct = false;
         /* The drafter's own weights (the "mtp." namespace) run on every draft pass of every
@@ -1373,6 +1381,7 @@ int Planner::pin_embedding(const Program& prog, const Config& cfg, Plan* p) cons
             RAD_ERR("placement: --embedding-placement ram found no model-level weight that only "
                     "a token gather (embed_lookup, embed_tq, embed_exl3i, embed_lookup_ggml) "
                     "reads");
+
         p->notes.push_back("--embedding-placement ram: no token embedding table to place");
         rc = RAD_E_STATE;
     }
@@ -1389,6 +1398,7 @@ int Planner::pin_towers(const Program& prog, const Config& cfg, Plan* p) const {
     const bool disk = cfg.tower_resolved == TablePlacement::Disk;
     if (cfg.tower_resolved != TablePlacement::Ram && !disk) return RAD_OK;
     const char* flag = disk ? "--vision-tower-placement disk" : "--vision-tower-placement ram";
+
     auto tower = [](const MoveUnit& mu) {
         return mu.access == RAD_ACCESS_PER_REQUEST && mu.expert < 0 && mu.tier != Tier::Mapped &&
                !mu.host_forced;
@@ -1403,6 +1413,7 @@ int Planner::pin_towers(const Program& prog, const Config& cfg, Plan* p) const {
     };
     int64_t need = 0, need_own = 0, n = 0, n_shared = 0;
     std::string sharded;
+
     for (const MoveUnit& mu : p->units) {
         if (!tower(mu)) continue;
         ++n;
@@ -1413,10 +1424,12 @@ int Planner::pin_towers(const Program& prog, const Config& cfg, Plan* p) const {
          * that are identical bytes on every rank; a sharded unit is refused by name below. */
         if (disk && cfg.tp > 1 && !rep && sharded.empty())
             sharded = mu.weights.empty() ? std::string() : prog.weights[mu.weights[0]].name;
-        if (!rep || in_.rank == 0) need_own += mu.slot_bytes;
+        if (!rep || in_.rank == cfg.tower_owner_rank()) need_own += mu.slot_bytes;
     }
     /* Engine::plan resolves Ram/Disk only where weight_footprint found a tower by the same test. */
+
     if (!n) {
+        if (cfg.pp > 1) return RAD_OK;
         if (!in_.quiet)
             RAD_ERR("placement: %s found no weight read once per request", flag);
         p->notes.push_back(fmt("%s: no encoder tower to place", flag));
@@ -1439,17 +1452,20 @@ int Planner::pin_towers(const Program& prog, const Config& cfg, Plan* p) const {
                     p->file_stage_reserve ? " after the file tier's staging" : "");
         p->notes.push_back(fmt("%s: the encoder towers (%s) do not fit the host pool", flag,
                                humanb(need_own).c_str()));
+
         return RAD_E_NOMEM;
     }
     for (MoveUnit& mu : p->units) {
         if (!tower(mu)) continue;
         const bool rep = cfg.tp > 1 && is_replicated(mu);
-        if (!disk && (!rep || in_.rank == 0)) {
+        if (!disk && (!rep || in_.rank == cfg.tower_owner_rank())) {
+
             p->host_budget -= mu.slot_bytes;
             p->tower_host_bytes += mu.slot_bytes;
         }
         mu.shared_tower = rep;
         mu.tower_disk = disk;
+
         mu.tier = Tier::HostPinned;
         mu.site = Site::DeviceZeroCopy;
         mu.movable = false;
@@ -1473,6 +1489,7 @@ int Planner::pin_towers(const Program& prog, const Config& cfg, Plan* p) const {
                      "read in place (eligible image GEMMs staged in idle scratch; --vision-tower-placement ram%s)",
                      (long long)n, humanb(need).c_str(), n_shared ? ", shared across TP ranks" : "");
     }
+
     return RAD_OK;
 }
 
@@ -1501,6 +1518,7 @@ int Planner::pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) 
     for (const MoveUnit& mu : p->units)
         if (draft(mu)) { need += mu.slot_bytes; widest = std::max(widest, mu.slot_bytes); ++n; }
     if (!n) {
+        if (cfg.pp > 1) return RAD_OK;
         if (!in_.quiet)
             RAD_ERR("placement: --draft-expert-placement host: the draft head declares no routed "
                     "experts");

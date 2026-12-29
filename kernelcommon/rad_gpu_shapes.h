@@ -1597,6 +1597,18 @@ extern "C" int RAD_SHAPES_FN(shape_all_reduce)(const RadParam* p, int n_p, int o
     RAD_SHAPE_PICK(l);
 }
 
+/* all_reduce2: `numel` is the largest pair, rows * (n1 + n2); x is [rows, n1] and x2 [rows, n2]. */
+extern "C" int RAD_SHAPES_FN(shape_all_reduce2)(const RadParam* p, int n_p, int operand,
+                                    RadOpdDesc* out) {
+
+    const int64_t numel = pi(p, n_p, "numel"), n1 = pi(p, n_p, "n1"), n2 = pi(p, n_p, "n2");
+    if (n1 <= 0 || n2 <= 0 || numel % (n1 + n2)) return RAD_E_SHAPE;
+    const int64_t rows = numel / (n1 + n2);
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, rows, n1), opd(D, rows, n2) };
+    RAD_SHAPE_PICK(l);
+}
+
 extern "C" int RAD_SHAPES_FN(shape_all_gather)(const RadParam* p, int n_p, int operand,
                                     RadOpdDesc* out) {
 
@@ -1606,6 +1618,18 @@ extern "C" int RAD_SHAPES_FN(shape_all_gather)(const RadParam* p, int n_p, int o
     /* `row` absent: the message is one row and `y` the plain concatenation, rank r's slice at
      * r * numel. The row-interleaved form has the same extent, so this covers both. */
     const RadOpdDesc l[] = { opd(D, numel), opd(D, world * numel) };
+    RAD_SHAPE_PICK(l);
+}
+
+/* A pipeline handoff's ends (r4d_p2p.hip): the rows at the band's bound. */
+extern "C" int RAD_SHAPES_FN(shape_p2p_send)(const RadParam* p, int n_p, int operand,
+                                    RadOpdDesc* out) {
+    const RadOpdDesc l[] = { opd(dt_act(p, n_p, "dtype"), pi(p, n_p, "M"), pi(p, n_p, "n")) };
+    RAD_SHAPE_PICK(l);
+}
+extern "C" int RAD_SHAPES_FN(shape_p2p_recv)(const RadParam* p, int n_p, int operand,
+                                    RadOpdDesc* out) {
+    const RadOpdDesc l[] = { opd(dt_act(p, n_p, "dtype"), pi(p, n_p, "M"), pi(p, n_p, "n")) };
     RAD_SHAPE_PICK(l);
 }
 

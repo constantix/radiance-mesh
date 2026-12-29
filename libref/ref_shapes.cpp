@@ -649,6 +649,15 @@ SHAPE_FN(wres_write) {
         .finish("wres_write", operand, out);
 }
 
+/* A junction with both optional parts present: the write and two ports. */
+SHAPE_FN(wres_write_read_rmsnorm) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), s = GD("streams", 3);
+    return Opd().t(D, { M, n }).t(D, { M, n }).f32({ s }).f32({ s }).t(D, { M, s * n })
+        .f32({ s }).f32({ n }).t(D, { M, n }).f32({ s }).f32({ n }).t(D, { M, n })
+        .finish("wres_write_read_rmsnorm", operand, out);
+}
+
 SHAPE_FN(raon_mhc_mix) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), n = G("n"), s = GD("streams", 4);
@@ -945,7 +954,7 @@ SHAPE_FN(relu2_clamped_quant_fp8) {
 SHAPE_FN(relu2_clamped_had_quant_i8g) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), n = G("n"), ng = scale_groups(n, G("group"));
-    return Opd().t(D, { M, n }).i8({ M, n }).f32({ M, ng }).bf16({ M, n })
+    return Opd().t(D, { M, n }).i8({ M, n }).f32({ M, ng }).bf16({ M, n }).skip()
         .finish("relu2_clamped_had_quant_i8g", operand, out);
 }
 
@@ -2549,7 +2558,7 @@ SHAPE_FN(rmsnorm_quant_fp8) {
 SHAPE_FN(gated_quant_fp8) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), n = G("n"), ng = scale_groups(n, G("group"));
-    return Opd().t(D, { M, 2 * n }).fp8({ M, n }).f32({ M, ng }).bf16({ M, n })
+    return Opd().t(D, { M, 2 * n }).fp8({ M, n }).f32({ M, ng }).bf16({ M, n }).skip()
         .finish("gated_quant_fp8", operand, out);
 }
 
@@ -2861,11 +2870,61 @@ SHAPE_FN(all_reduce) {
     return o.t(D, { numel }).finish("all_reduce", operand, out);
 }
 
+SHAPE_FN(all_reduce2) {
+    const int64_t numel = G("numel"), n1 = G("n1"), n2 = G("n2");
+    if (numel <= 0 || n1 <= 0 || n2 <= 0 || numel % (n1 + n2)) return RAD_E_UNSUPPORTED;
+    const int64_t rows = numel / (n1 + n2);
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t(D, { rows, n1 });                            /* x, INOUT */
+    return o.t(D, { rows, n2 }).finish("all_reduce2", operand, out);
+}
+
+SHAPE_FN(p2p_send) {
+    const int64_t M = G("M"), n = G("n");
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    return Opd().t(act_dt(p, n_p), { M, n }).finish("p2p_send", operand, out);
+}
+SHAPE_FN(p2p_recv) {
+    const int64_t M = G("M"), n = G("n");
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    return Opd().t(act_dt(p, n_p), { M, n }).finish("p2p_recv", operand, out);
+}
+
 SHAPE_FN(all_gather) {
     const int64_t numel = G("numel"), W = GD("world_size", 1);
     if (numel <= 0 || W <= 0) return RAD_E_UNSUPPORTED;
     const uint32_t D = act_dt(p, n_p);
     return Opd().t(D, { numel }).t(D, { numel * W }).finish("all_gather", operand, out);
+}
+
+SHAPE_FN(ep_a2a_dispatch) {
+    const int64_t W = GD("world_size", 1), M = G("M"), ne = G("n_embd"), nexp = G("n_expert"),
+                  K = G("top_k"), grp = GD("group", 0);
+    if (W <= 0 || M <= 0 || ne <= 0 || nexp <= 0 || K <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t(D, { M, ne });
+    if (grp > 0) {
+        if (ne % grp) return RAD_E_UNSUPPORTED;
+        o.f32({ M, ne / grp });
+    } else {
+        o.skip();
+    }
+    o.idx({ M, K }, W * nexp).f32({ M, K });
+    o.t(D, { M, ne });
+    if (grp > 0) o.f32({ M, ne / grp }); else o.skip();
+    o.i32({ M * K }).i32({ nexp + 1 }).i32({ nexp }).f32({ M * K }).i32({ 32 + M * (W + K + 1) });
+    return o.finish("ep_a2a_dispatch", operand, out);
+}
+
+SHAPE_FN(ep_a2a_combine) {
+    const int64_t W = GD("world_size", 1), M = G("M"), ne = G("n_embd"), K = G("top_k");
+    if (W <= 0 || M <= 0 || ne <= 0 || K <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M * K, ne }).f32({ M * K }).i32({ 32 + M * (W + K + 1) })
+        .t(D, { M, ne }).t(D, { M, 1 }).t(D, { M, ne })
+        .finish("ep_a2a_combine", operand, out);
 }
 
 /* ================================================================== vocabulary edges */
@@ -4776,6 +4835,7 @@ int ref_swiglu_clamped_had_quant_i8g_shape(const RadParam* p, int n_p, int opera
     o.t((uint32_t)RAD_I8, { M, n });        /* q */
     o.t((uint32_t)RAD_F32, { M, ng });      /* scale (amax / 127) */
     o.t((uint32_t)RAD_BF16, { M, n });      /* out_bf16 -- what the codes were taken over */
+    o.skip();                               /* live (optional dynamic row cap) */
     return o.finish("swiglu_clamped_had_quant_i8g", operand, out);
 }
 
