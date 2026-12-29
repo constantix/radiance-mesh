@@ -825,7 +825,7 @@ constexpr uint32_t moe_waves(uint32_t ntl, int w4, bool es, bool al, uint32_t fk
     uint32_t mode, const MoeTab tab
 template <uint32_t MT, uint32_t NTL, uint32_t WGM, uint32_t WGN, int W4 = 0,
           bool ES = false, bool AL = false, bool SK = false, uint32_t FK = kFK, bool UW = false,
-          bool RS = false, bool I8 = false>
+          bool RS = false, bool I8 = false, bool HAS_SKIP = false>
 __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
     /* `mode`: bit 0 `a_sorted`, bits 1-2 the class shift (1 for two classes, 2 for four), bit 3
      * the activation's scale per 256 of K instead of per 128 (`a_group`: block b reads scale
@@ -941,9 +941,11 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
         /* Keep these two loads first: the counter retires in order. */
         __builtin_amdgcn_sched_barrier(0);
         const uint32_t cls = e_al & ((1u << cshift) - 1u);
-        const MoeCls C_val = HAS_SKIP && moe_absent(e_al, mode) ? MoeCls{}
-            : (cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3);
-        const MoeCls& C = HAS_SKIP ? C_val : (cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3);
+        const MoeCls C_zero{};
+        const MoeCls& C = [&]() -> const MoeCls& {
+            if constexpr (HAS_SKIP) { if (moe_absent(e_al, mode)) return C_zero; }
+            return cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3;
+        }();
         if (!HAS_SKIP || C.n != 0) {
         const uint32_t fy = N / parts, part = n0 / fy, j0 = n0 - part * fy;
         const uint32_t fc = C.n / parts, wn0 = part * fc + j0;
@@ -1183,9 +1185,11 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
          * tile zeroes the run's rows and moves on without LDS or a barrier. `cshift` is 1 for two
          * classes, 2 for four; c_2 and c_3 are unused at two. */
         const uint32_t cls = e & ((1u << cshift) - 1u);
-        const MoeCls C_val = HAS_SKIP && moe_absent(e, mode) ? MoeCls{}
-            : (cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3);
-        const MoeCls& C = HAS_SKIP ? C_val : (cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3);
+        const MoeCls C_zero{};
+        const MoeCls& C = [&]() -> const MoeCls& {
+            if constexpr (HAS_SKIP) { if (moe_absent(e, mode)) return C_zero; }
+            return cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3;
+        }();
         const uint32_t fc = C.n / parts;
         if (j0 >= fc) {
             const uint32_t nr = re - rs;
@@ -1760,9 +1764,11 @@ __device__ __forceinline__ void moe_down_dec_body(R4D_MOEDD_PARAMS) {
     const uint32_t re = rs + FM < r1 ? rs + FM : r1;
 
     const uint32_t cls = e & ((1u << cshift) - 1u);
-    const MoeCls C_val = HAS_SKIP && moe_absent(e, mode) ? MoeCls{}
-            : (cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3);
-    const MoeCls& C = HAS_SKIP ? C_val : (cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3);
+    const MoeCls C_zero{};
+    const MoeCls& C = [&]() -> const MoeCls& {
+        if constexpr (HAS_SKIP) { if (moe_absent(e, mode)) return C_zero; }
+        return cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3;
+    }();
     if constexpr (HAS_SKIP) {
         if (C.n == 0) {
             for (uint32_t r = 0; r < re - rs; ++r)
