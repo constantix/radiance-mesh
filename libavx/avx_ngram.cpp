@@ -263,7 +263,7 @@ struct RowCache {
         if (data)    ::munmap(data,    kRows * (size_t)n);
     }
 
-    uint64_t begin_decode(uint64_t me, const std::vector<int64_t>& slots, const std::vector<long long>& dm) {
+    uint64_t begin_decode(uint64_t me, const std::vector<int64_t>& slots, const std::vector<int64_t>& dm) {
         if (me == 0 || me >= (uint64_t)kMaxOwners) {
             fallback_pin.fetch_add(1, std::memory_order_seq_cst);
             return 0;
@@ -1203,7 +1203,7 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
     constexpr size_t kDecChunk = 512;
     g.src.reserve(std::min(g.dm.size(), kDecChunk));
     g.dst.reserve(std::min(g.dm.size(), kDecChunk));
-    std::vector<long long> chunk_m;
+    std::vector<int64_t> chunk_m;
     std::vector<uint64_t> chunk_w;
     chunk_m.reserve(kDecChunk);
     chunk_w.reserve(kDecChunk);
