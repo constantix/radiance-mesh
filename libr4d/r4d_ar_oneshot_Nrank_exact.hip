@@ -527,8 +527,16 @@ __global__ void r4d_ar_gather_hc_write_wide_reg_kernel(
   const int parity = (int)s_slot;
 
   /* Slot table, as the table form's. */
-  for (int x = tid; x < nrow * K; x += nt) s_i[x] = -1;
-  __syncthreads();
+  for (int x = tid; x < nrow * K; x += nt) {
+    s_i[x] = -1;
+    s_w[x] = bf2f(G.ew[(long)(row_lo + x / K) * G.ew_ld + x % K]);
+  }
+  if (G.sh)
+    for (int r = tid; r < nrow; r += nt) {
+      const float v0 = bf2f(G.sg[(long)(row_lo + r) * G.sg_ld]);
+      s_g[r] = G.sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
+    }
+  r4d_lds_barrier();
   {
     const int lo = row_lo * K, hi = (row_lo + nrow) * K;
     for (int i = tid; i < G.T; i += nt) {
@@ -536,14 +544,7 @@ __global__ void r4d_ar_gather_hc_write_wide_reg_kernel(
       if (f >= lo && f < hi) s_i[f - lo] = i;
     }
   }
-  for (int x = tid; x < nrow * K; x += nt)
-    s_w[x] = bf2f(G.ew[(long)(row_lo + x / K) * G.ew_ld + x % K]);
-  if (G.sh)
-    for (int r = tid; r < nrow; r += nt) {
-      const float v0 = bf2f(G.sg[(long)(row_lo + r) * G.sg_ld]);
-      s_g[r] = G.sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
-    }
-  __syncthreads();
+  r4d_lds_barrier();
 
   int4 v = make_int4(0, 0, 0, 0);
   if (live) {
