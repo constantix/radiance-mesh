@@ -936,13 +936,19 @@ __global__ __launch_bounds__(1024) void r4d_ar_hc_write_kernel(ArHcKargs K_arg) 
     const r4d_u32x4* const ms = r4d_archk_moved(ms0, r4d_archk_md(Ke->stage, Ke->my_base));
     const int n = Ke->n;
     const int wpr = n >> 3;
-    for (int k = start + tid; k < end; k += nt) {
-      const r4d_u32x4 r = ar_add_bf16x8_u4(y4[k], ms[k]);
-      y4[k] = r;
-      const int row = k / wpr, i0 = (k - row * wpr) * 8;
-      const int4 ri = ar_u4_to_i4(r);
-      r4d_ar_hc_write_word(Ke->inj, Ke->h, row, i0, n, Ke->hc, Ke->irow, Ke->hrow,
-                           reinterpret_cast<const unsigned short*>(&ri));
+    int k0 = start + tid;
+    if (k0 < end) {
+      int row = k0 / wpr, col = k0 - row * wpr;
+      const int step_r = nt / wpr, step_c = nt - step_r * wpr;
+      for (int k = k0; k < end; k += nt) {
+        const r4d_u32x4 r = ar_add_bf16x8_u4(y4[k], ms[k]);
+        y4[k] = r;
+        const int4 ri = ar_u4_to_i4(r);
+        r4d_ar_hc_write_word(Ke->inj, Ke->h, row, col * 8, n, Ke->hc, Ke->irow, Ke->hrow,
+                             reinterpret_cast<const unsigned short*>(&ri));
+        row += step_r; col += step_c;
+        if (col >= wpr) { col -= wpr; ++row; }
+      }
     }
   }
   if (CH::on) r4d_chain_done();
@@ -1501,23 +1507,28 @@ __global__ __launch_bounds__(1024) void r4d_ar_hc_write_coded_staged_kernel(ArHc
             r4d_arc2_at(Kd->my_base + (size_t)s_slot * Kd->slot_stride16, Kd->n16);
         const int n = Kd->n;
         const int wpr = n >> 3;
-        int pass = 0;
-        for (int k = s0 + tid; k < e; k += nt, ++pass) {
-          r4d_u32x4 pv;
-          if (pass < kCacheP) {
-            if (pass == 0)      pv = pv0;
-            else if (pass == 1) pv = pv1;
-            else if (pass == 2) pv = pv2;
-            else                pv = pv3;
-          } else {
-            pv = ar_i4_to_u4(r4d_arc2_get(ms, k - lane));
+        int k0 = s0 + tid;
+        if (k0 < e) {
+          int pass = 0, row = k0 / wpr, col = k0 - row * wpr;
+          const int step_r = nt / wpr, step_c = nt - step_r * wpr;
+          for (int k = k0; k < e; k += nt, ++pass) {
+            r4d_u32x4 pv;
+            if (pass < kCacheP) {
+              if (pass == 0)      pv = pv0;
+              else if (pass == 1) pv = pv1;
+              else if (pass == 2) pv = pv2;
+              else                pv = pv3;
+            } else {
+              pv = ar_i4_to_u4(r4d_arc2_get(ms, k - lane));
+            }
+            const r4d_u32x4 r = ar_add_bf16x8_u4(y4[k], pv);
+            y4[k] = r;
+            const int4 ri = ar_u4_to_i4(r);
+            r4d_ar_hc_write_word(Kd->inj, Kd->h, row, col * 8, n, Kd->hc, Kd->irow, Kd->hrow,
+                                 reinterpret_cast<const unsigned short*>(&ri));
+            row += step_r; col += step_c;
+            if (col >= wpr) { col -= wpr; ++row; }
           }
-          const r4d_u32x4 r = ar_add_bf16x8_u4(y4[k], pv);
-          y4[k] = r;
-          const int row = k / wpr, i0 = (k - row * wpr) * 8;
-          const int4 ri = ar_u4_to_i4(r);
-          r4d_ar_hc_write_word(Kd->inj, Kd->h, row, i0, n, Kd->hc, Kd->irow, Kd->hrow,
-                               reinterpret_cast<const unsigned short*>(&ri));
         }
       }
     }
