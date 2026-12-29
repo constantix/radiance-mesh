@@ -13,6 +13,9 @@
 #include <cstring>
 #include <cstdlib>
 
+/* Optional AQL multi-rank flush batching (no-op on non-AQL backends). */
+extern "C" __attribute__((weak)) void rad_aql_batch_begin(RadStream* ss, int n);
+extern "C" __attribute__((weak)) void rad_aql_batch_end(RadStream* ss, int n);
 namespace rad {
 
 /* Steps of the following prompt a prefill batch carries for the PLE read-ahead queue
@@ -1603,6 +1606,17 @@ const RadBatch* BatchBuilder::build_impl(const StepPlan& plan, const IKVManager&
         }
         if (sync_err < 0) fatal("step staging failed without proven completion");
     };
+    std::vector<RadStream> _bss;
+    struct _BGuard {
+        RadStream* p; int n;
+        ~_BGuard(){ if (n && rad_aql_batch_end) rad_aql_batch_end(p, n); }
+    } _bg{nullptr, 0};
+    if (rad_aql_batch_begin && rad_aql_batch_end && ranks_.size() > 1) {
+        _bss.reserve(ranks_.size());
+        for (size_t r = 0; r < ranks_.size(); ++r) _bss.push_back(ranks_[r].stream);
+        _bg = {_bss.data(), (int)_bss.size()};
+        rad_aql_batch_begin(_bss.data(), (int)_bss.size());
+    }
     for (size_t r = 0; r < ranks_.size(); ++r) {
         const int st = rad_memcpy_ranges_async(s.dev[r], ring_.host + off, s.bt_base, rng, n_rng,
                                                ranks_[r].stream);
@@ -1613,6 +1627,7 @@ const RadBatch* BatchBuilder::build_impl(const StepPlan& plan, const IKVManager&
             return fail(st, 0, "step slab upload failed");
         }
     }
+    if (_bg.n && rad_aql_batch_end) { rad_aql_batch_end(_bg.p, _bg.n); _bg.n = 0; }
 
     /* Derivations read the host staging: after the fills, before the event. */
     if (const int st = run_derivations(plan, s, step, n_out, ck_cut); st < 0) {

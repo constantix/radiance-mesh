@@ -22,6 +22,9 @@
 #include <vector>
 
 
+/* Optional AQL multi-rank flush batching (no-op on non-AQL backends). */
+extern "C" __attribute__((weak)) void rad_aql_batch_begin(RadStream* ss, int n);
+extern "C" __attribute__((weak)) void rad_aql_batch_end(RadStream* ss, int n);
 namespace rad {
 
 /* ------------------------------------------------------------------ the card's step state */
@@ -456,6 +459,17 @@ int Engine::advance_rank(int ri, Scheduler& sched, int mode, int round, bool fro
 /* One advance on every rank against the scheduler's latest build, over its first `rows` rows
  * when given, else all. */
 int Engine::advance_all(int mode, int round, bool from_proposal, int rows) {
+    RadStream _ass[32];
+    int _asn = 0;
+    struct _AGuard {
+        RadStream* p; int n;
+        ~_AGuard(){ if (n && rad_aql_batch_end) rad_aql_batch_end(p, n); }
+    } _ag{nullptr, 0};
+    if (rad_aql_batch_begin && rad_aql_batch_end && ranks_.size() > 1 && ranks_.size() <= 32) {
+        for (size_t i = 0; i < ranks_.size(); ++i) _ass[_asn++] = ranks_[i]->ctx.stream();
+        _ag = {_ass, _asn};
+        rad_aql_batch_begin(_ass, _asn);
+    }
     for (size_t i = 0; i < ranks_.size(); ++i)
         RAD_TRY(advance_rank((int)i, sched_, mode, round, from_proposal, rows));
     return RAD_OK;

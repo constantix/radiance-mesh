@@ -744,6 +744,9 @@ struct Stream {
     std::atomic<bool> busy{false};
     uint64_t        wr = 0;                   /* next packet index */
     uint64_t        rd = 0;                   /* last read index seen */
+    bool            karg_dirty = false;       /* VRAM karg slot written since last HDP flush */
+    int             defer_flush = 0;          /* >0: defer HDP flush + doorbell until batch_end */
+    int             unrung = 0;               /* packets written since last doorbell */
     int64_t         last_sys_acq = -(int64_t)kQueuePackets;
     uint64_t        epoch = 0;                /* host epoch at the last system acquire */
     hsa_signal_t    ride{};                   /* rad_ride: the next dispatch's completion signal */
@@ -1400,10 +1403,12 @@ inline void full_nap() {
     nanosleep(&ts, nullptr);
 }
 
+inline void flush_locked(Stream* s);
 inline int reserve(Stream* s, uint64_t* out) {
     const uint64_t idx = s->wr;
     const uint64_t size = s->mask + 1;
     if (idx + kReserveMargin - s->rd > size) {
+        flush_locked(s);
         Stall st("a full queue", s->owner.load(std::memory_order_acquire));
         for (;;) {
             s->rd = hsa_queue_load_read_index_scacquire(s->q);
@@ -1446,28 +1451,43 @@ inline int reserve(Stream* s, uint64_t* out) {
  * doorbell's: the order the driver's own submissions use. It goes in front of every doorbell, a
  * chained launch's or not: no launch was ordered against the write. */
 inline void host_writes_out(Stream* s) {
+    if (!s->karg_dirty) return;
     _mm_sfence();
     if (s->hdp) {
         *s->hdp = 1;
-        /* The flush request is a posted PCIe write, so the CPU moves on before the GPU has
-         * flushed its host data path (HDP). The doorbell the caller rings next can then start
-         * the kernel on stale arguments, usually what this ring slot held before the ring
-         * wrapped. PCIe does not let the read pass the write, and the GPU answers it only after
-         * the flush, so the arguments are in VRAM before the doorbell. This costs one uncached
-         * round trip per dispatch; do not remove it. */
+        /* Wait for the GPU's HDP flush to complete before ringing the doorbell so VRAM kernargs
+         * are visible to the CP and launched waves. */
         (void)*s->hdp;
     }
+    s->karg_dirty = false;
+}
+
+inline void flush_locked(Stream* s) {
+    if (!s->unrung) return;
+    host_writes_out(s);
+    hsa_queue_store_write_index_screlease(s->q, s->wr);
+    hsa_signal_store_relaxed(s->q->doorbell_signal, (hsa_signal_value_t)(s->wr - 1));
+    s->unrung = 0;
 }
 
 inline void publish(Stream* s, uint64_t idx, uint16_t header, uint16_t setup) {
     s->wr = idx + 1;
-    host_writes_out(s);                 /* the argument slot, in VRAM before the header */
+    if (s->defer_flush > 0 && s->unrung < 63) {
+        __atomic_store_n(reinterpret_cast<uint32_t*>(
+                             static_cast<hsa_kernel_dispatch_packet_t*>(s->q->base_address) +
+                             (idx & s->mask)),
+                         (uint32_t)header | ((uint32_t)setup << 16), __ATOMIC_RELEASE);
+        ++s->unrung;
+        return;
+    }
+    host_writes_out(s);
     __atomic_store_n(reinterpret_cast<uint32_t*>(
                          static_cast<hsa_kernel_dispatch_packet_t*>(s->q->base_address) +
                          (idx & s->mask)),
                      (uint32_t)header | ((uint32_t)setup << 16), __ATOMIC_RELEASE);
     hsa_queue_store_write_index_screlease(s->q, idx + 1);
     hsa_signal_store_relaxed(s->q->doorbell_signal, (hsa_signal_value_t)idx);
+    s->unrung = 0;
 }
 
 /* ------------------------------------------------------------------ recorded passes
@@ -1751,6 +1771,7 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     if (rc < 0) { s->unlock(); return rc; }
     char* slot = s->karg + (size_t)(idx & s->mask) * kKargSlot;
     std::memcpy(slot, ka, n);
+    s->karg_dirty = true;
     auto* p = static_cast<hsa_kernel_dispatch_packet_t*>(s->q->base_address) + (idx & s->mask);
     p->workgroup_size_x = (uint16_t)b.x;
     p->workgroup_size_y = (uint16_t)b.y;
@@ -1880,6 +1901,7 @@ struct PlayRun {
             s = r.s;
             s->lock();
             sync_profiler(s);
+            flush_locked(s);
             foreign = moved(s);
         }
         const uint64_t idx = s->wr;
@@ -1922,6 +1944,7 @@ struct PlayRun {
         if (r.kind == kTapeDispatch && qkarg) {
             char* slot = s->karg + (size_t)(idx & s->mask) * kKargSlot;
             std::memcpy(slot, tape->karg_host.data() + r.karg_off, r.karg_len);
+            s->karg_dirty = true;
             p->kernarg_address = slot;
             if (chain) {
                 /* An overlap waits for the blocks before the packet it runs beside, and adds its
@@ -2330,6 +2353,9 @@ int a_stream_create(RadStream* out, int high_priority) {
                 r->frontier_open = false;
                 r->prev_chained = false;
                 r->unbarred = 0;
+                r->karg_dirty = false;
+                r->defer_flush = 0;
+                r->unrung = 0;
                 r->plain_inflight = false;
                 r->peer_inflight = false;
                 r->ride.handle = 0;
@@ -2603,6 +2629,47 @@ int a_stream_trim(int ord, int keep) {
     return (int)go.size();
 }
 
+
+extern "C" void rad_aql_batch_begin(RadStream* ss, int n) {
+    for (int i = 0; i < n; ++i) {
+        Stream* s = ours(ss[i]);
+        if (!s) continue;
+        s->lock();
+        ++s->defer_flush;
+        s->unlock();
+    }
+}
+extern "C" void rad_aql_batch_end(RadStream* ss, int n) {
+    for (int base = 0; base < n; base += 32) {
+        Stream* arr[32];
+        int m = 0;
+        const int lim = (n - base < 32) ? (n - base) : 32;
+        for (int i = 0; i < lim; ++i) {
+            Stream* s = ours(ss[base + i]);
+            if (!s) continue;
+            s->lock();
+            if (s->defer_flush > 0) --s->defer_flush;
+            if (s->defer_flush == 0 && s->unrung > 0) arr[m++] = s;
+            else s->unlock();
+        }
+        if (!m) continue;
+        _mm_sfence();
+        /* Post all HDP flushes before reading any back so the PCIe round trips overlap. */
+        for (int i = 0; i < m; ++i)
+            if (arr[i]->karg_dirty && arr[i]->hdp) *arr[i]->hdp = 1;
+        for (int i = 0; i < m; ++i) {
+            if (arr[i]->karg_dirty && arr[i]->hdp) (void)*arr[i]->hdp;
+            arr[i]->karg_dirty = false;
+        }
+        for (int i = 0; i < m; ++i) {
+            hsa_queue_store_write_index_screlease(arr[i]->q, arr[i]->wr);
+            hsa_signal_store_relaxed(arr[i]->q->doorbell_signal, (hsa_signal_value_t)(arr[i]->wr - 1));
+            arr[i]->unrung = 0;
+            arr[i]->unlock();
+        }
+    }
+}
+
 int a_stream_sync(RadStream rs) {
     Stream* s = ours(rs);
     if (!s) { device_set_error("rad_stream_sync: not a stream of this backend"); return RAD_E_INVAL; }
@@ -2611,6 +2678,7 @@ int a_stream_sync(RadStream rs) {
                          "rad_gate_open releases");
         return RAD_E_STATE;
     }
+    s->lock(); flush_locked(s); s->unlock();
     const int rc = stream_drain(s);
     if (rc < 0) device_set_error("rad_stream_sync: the queue on device %d faulted", s->ord);
     return rc;
@@ -4265,7 +4333,7 @@ int a_gate_open(void* p) {
 int64_t a_gate_room(RadStream rs) {
     Stream* s = ours(rs);
     if (!s) return 0;
-    s->lock();
+    s->lock(); flush_locked(s);
     const uint64_t rd = hsa_queue_load_read_index_scacquire(s->q);
     const int64_t cap = (int64_t)(rd + s->mask + 1) - (int64_t)kReserveMargin - (int64_t)s->wr;
     const int64_t lap = s->last_sys_acq + (int64_t)(kQueuePackets / 2) - (int64_t)s->wr;
