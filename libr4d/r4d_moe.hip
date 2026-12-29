@@ -941,12 +941,10 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
         /* Keep these two loads first: the counter retires in order. */
         __builtin_amdgcn_sched_barrier(0);
         const uint32_t cls = e_al & ((1u << cshift) - 1u);
-        const MoeCls C_zero{};
-        const MoeCls& C = [&]() -> const MoeCls& {
-            if constexpr (HAS_SKIP) { if (moe_absent(e_al, mode)) return C_zero; }
-            return cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3;
-        }();
-        if (!HAS_SKIP || C.n != 0) {
+        const MoeCls& C = cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3;
+        bool al_live = true;
+        if constexpr (HAS_SKIP) al_live = !moe_absent(e_al, mode) && C.n != 0;
+        if (al_live) {
         const uint32_t fy = N / parts, part = n0 / fy, j0 = n0 - part * fy;
         const uint32_t fc = C.n / parts, wn0 = part * fc + j0;
         const uint32_t e_al_idx = HAS_SKIP ? moe_table_index(e_al, mode) : (e_al >> cshift);
@@ -1185,12 +1183,10 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
          * tile zeroes the run's rows and moves on without LDS or a barrier. `cshift` is 1 for two
          * classes, 2 for four; c_2 and c_3 are unused at two. */
         const uint32_t cls = e & ((1u << cshift) - 1u);
-        const MoeCls C_zero{};
-        const MoeCls& C = [&]() -> const MoeCls& {
-            if constexpr (HAS_SKIP) { if (moe_absent(e, mode)) return C_zero; }
-            return cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3;
-        }();
-        const uint32_t fc = C.n / parts;
+        const MoeCls& C = cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3;
+        bool e_absent = false;
+        if constexpr (HAS_SKIP) e_absent = moe_absent(e, mode);
+        const uint32_t fc = e_absent ? 0u : (C.n / parts);
         if (j0 >= fc) {
             const uint32_t nr = re - rs;
             for (uint32_t x = tid; x < nr * FN; x += NTHR) {
@@ -1764,13 +1760,9 @@ __device__ __forceinline__ void moe_down_dec_body(R4D_MOEDD_PARAMS) {
     const uint32_t re = rs + FM < r1 ? rs + FM : r1;
 
     const uint32_t cls = e & ((1u << cshift) - 1u);
-    const MoeCls C_zero{};
-    const MoeCls& C = [&]() -> const MoeCls& {
-        if constexpr (HAS_SKIP) { if (moe_absent(e, mode)) return C_zero; }
-        return cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3;
-    }();
+    const MoeCls& C = cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3;
     if constexpr (HAS_SKIP) {
-        if (C.n == 0) {
+        if (moe_absent(e, mode) || C.n == 0) {
             for (uint32_t r = 0; r < re - rs; ++r)
                 for (uint32_t c = cg0 + tid; c < cend; c += NTHR)
                     Y[(size_t)(rs + r) * y_ld + c] = 0;
