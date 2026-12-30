@@ -136,7 +136,6 @@ MODELS = {
         },
         "prefill_lens": {"32k": 128000, "128k": 512000},
         "depth_lens": {"32k": 128000, "64k": 256000},
-        "c1_max_tok": 256,
         "concs": [4],
     },
     "nemochonk-flash-pp2": {
@@ -164,7 +163,6 @@ MODELS = {
         },
         "prefill_lens": {"64k": 256000},
         "depth_lens": {"32k": 128000},
-        "c1_max_tok": 2048,
         "concs": [2],
         "vision_bench": True,
     },
@@ -176,13 +174,12 @@ MODELS = {
             "tp": 4, "pp": 2, "pp-split": "26,26", "tp-wire": "exact",
             "kv-cache-dtype": "bf16", "embedding-placement": "vram",
             "gpu-headroom-mib": 64,
-            "max-model-len": 262144, "max-num-seqs": 4, "max-num-batched-tokens": 2048,
-            "num-speculative-tokens": "auto", "draft-window": "fixed", "draft-coupling": "off",
+            "max-model-len": 262144, "max-num-seqs": 16, "max-num-batched-tokens": 2048,
+            "num-speculative-tokens": "auto", "draft-window": "fixed", "draft-coupling": "on",
         },
         "prefill_lens": {"32k": 128000, "128k": 512000},
         "depth_lens": {"32k": 128000, "64k": 256000},
-        "c1_max_tok": 256,
-        "concs": [4],
+        "concs": [4, 8, 16],
         "vision_bench": True,
     },
 }
@@ -490,7 +487,9 @@ def bench_one(version, model_key, build_dir, repo_root, port, out_root):
             print(f"  prefill-{label:<4s} : prompt={pt:6d} step={ss:5.2f}s step_tps={pt/ss:7.0f} wall={dt:5.2f}s", flush=True)
 
         # 2. Shallow C=1 decode (prose + code prompts)
-        c1_tok = spec.get("c1_max_tok", 256)
+        c1_tok = spec.get("c1_max_tok", 2048)
+        depth_tok = spec.get("depth_max_tok", 2048)
+        conc_tok = spec.get("conc_max_tok", 2048)
         c1_res = {}
         for kind, ptext in P_DECODE_PROMPTS.items():
             s0 = stats()
@@ -515,11 +514,11 @@ def bench_one(version, model_key, build_dir, repo_root, port, out_root):
         c1_res["mean_ms_step"] = round(sum(v["ms_step"] for v in c1_res.values() if isinstance(v, dict)) / len(P_DECODE_PROMPTS), 2)
         result["decode_c1"] = c1_res
 
-        # 3. Decode at depth (32K / 64K cold prompt -> 256 tok decode)
+        # 3. Decode at depth (32K / 64K cold prompt -> depth_tok decode)
         for label, nchars in spec["depth_lens"].items():
             prompt = f"[depth-{label}-const] " + ((corpus + "\n") * ((nchars // len(corpus)) + 2))[:nchars]
             s0 = stats()
-            dt, pt, gt = req_one(prompt, 256)
+            dt, pt, gt = req_one(prompt, depth_tok)
             s1 = stats()
             ds = max((s1["step_ns_decode"] - s0["step_ns_decode"]) / 1e9, 1e-6)
             steps = max(s1["steps_decode"] - s0["steps_decode"], 1)
@@ -544,7 +543,7 @@ def bench_one(version, model_key, build_dir, repo_root, port, out_root):
             t0 = time.time()
             lats, tot_g, errs = [], 0, 0
             with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as ex:
-                futs = [ex.submit(req_one, f"[c{conc}-const-{i}] " + P_DECODE_PROMPTS["prose"], 256) for i in range(conc)]
+                futs = [ex.submit(req_one, f"[c{conc}-const-{i}] " + P_DECODE_PROMPTS["prose"], conc_tok) for i in range(conc)]
                 for f in concurrent.futures.as_completed(futs):
                     try:
                         dt_i, _, gt_i = f.result()

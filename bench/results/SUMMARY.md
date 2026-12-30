@@ -37,7 +37,7 @@
 
 | Version | 32K prefill | 64K prefill | 128K prefill | C=1 prose | C=1 code | 32K-depth dec | 64K-depth dec | conc agg |
 |---|---|---|---|---|---|---|---|---|
-| `2.14.0+mesh-v3` | 11599 t/s (4.68s) | - | 5722 t/s (23.01s) | 124.5 t/s (22.84ms) | 249.8 t/s (22.77ms) | 93.3 t/s (28.29ms) | 152.9 t/s (26.57ms) | C4: 321.4 (17.65ms) |
+| `2.14.0+mesh-v3` | 11756 t/s (4.63s) | - | 5709 t/s (23.06s) | 115.7 t/s (23.44ms) | 160.3 t/s (23.61ms) | 281.7 t/s (28.40ms) | 389.9 t/s (27.79ms) | C16: 438.3 (51.61ms) / C4: 353.1 (17.43ms) / C8: 454.0 (24.68ms) |
 
 ## nemochonk-flash-pp2
 
@@ -104,7 +104,7 @@
 
 | Model | Version | 128x128 ttft (wall) | 1024x1024 cold ttft (wall) | 1024x1024 repeat ttft (wall) | cache hit |
 |---|---|---|---|---|---|
-| muse-glimmer-iq6r-pp2 | `2.14.0+mesh-v3` | 0.16s (0.55s) | 0.73s (1.01s) | 0.74s (1.03s) | no |
+| muse-glimmer-iq6r-pp2 | `2.14.0+mesh-v3` | 0.16s (0.55s) | 0.74s (1.05s) | 0.76s (1.05s) | no |
 | nemochonk-flash-pp2 | `2.12.1+mesh` | 0.99s (3.35s) | 1.84s (3.38s) | 0.89s (1.62s) | yes |
 | nemochonk-flash-pp2 | `2.12.1+mesh-v2` | 1.05s (3.30s) | 1.86s (3.37s) | 0.95s (1.69s) | yes |
 | nemochonk-flash-pp2 | `2.14.0+mesh` | 0.99s (3.35s) | 1.82s (3.49s) | 0.89s (1.65s) | yes |
