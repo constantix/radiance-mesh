@@ -1,0 +1,124 @@
+{
+  "version": "2.14.0+mesh-v4",
+  "model": "muse-glimmer-iq6r-tp4",
+  "served_name": "muse-glimmer-1.5-30b-iq6r-df2",
+  "build_dir": "/mnt/gostar_data/radiance-builds/mesh-r214",
+  "memory": {
+    "vram_weights_gib": 9.92,
+    "vram_kv_gib": 19.94,
+    "pinned_gib": 11.93
+  },
+  "prefill": {
+    "32k": {
+      "prompt_tokens": 32255,
+      "step_s": 5.825,
+      "step_tps": 5537.4,
+      "wall_s": 6.155
+    },
+    "128k": {
+      "prompt_tokens": 131530,
+      "step_s": 30.533,
+      "step_tps": 4307.8,
+      "wall_s": 30.713
+    }
+  },
+  "decode_c1": {
+    "prose": {
+      "gen_tokens": 2048,
+      "decode_s": 12.142,
+      "tps": 168.7,
+      "steps": 714,
+      "ms_step": 17.01,
+      "wall_s": 12.192
+    },
+    "code": {
+      "gen_tokens": 2048,
+      "decode_s": 8.672,
+      "tps": 236.2,
+      "steps": 507,
+      "ms_step": 17.1,
+      "wall_s": 8.72
+    },
+    "mean_tps": 202.4,
+    "mean_ms_step": 17.05
+  },
+  "decode_depth": {
+    "32k": {
+      "prompt_tokens": 32255,
+      "gen_tokens": 2048,
+      "decode_s": 27.496,
+      "decode_tps": 74.5,
+      "steps": 1425,
+      "ms_step": 19.3,
+      "wall_s": 33.635
+    },
+    "64k": {
+      "prompt_tokens": 65700,
+      "gen_tokens": 2048,
+      "decode_s": 3.688,
+      "decode_tps": 555.3,
+      "steps": 190,
+      "ms_step": 19.41,
+      "wall_s": 17.306
+    }
+  },
+  "decode_conc": {
+    "C4": {
+      "gen_tokens": 8192,
+      "agg_tps": 403.3,
+      "step_tps": 405.8,
+      "steps": 725,
+      "ms_step": 27.85,
+      "wall_s": 20.312,
+      "p50_s": 19.759,
+      "max_s": 20.301,
+      "errs": 0
+    },
+    "C8": {
+      "gen_tokens": 16384,
+      "agg_tps": 460.0,
+      "step_tps": 461.6,
+      "steps": 761,
+      "ms_step": 46.64,
+      "wall_s": 35.619,
+      "p50_s": 34.5,
+      "max_s": 35.612,
+      "errs": 0
+    },
+    "C16": {
+      "gen_tokens": 32768,
+      "agg_tps": 555.8,
+      "step_tps": 557.5,
+      "steps": 750,
+      "ms_step": 78.37,
+      "wall_s": 58.954,
+      "p50_s": 57.517,
+      "max_s": 58.943,
+      "errs": 0
+    }
+  },
+  "vision": {
+    "small_128": {
+      "prompt_tokens": 180,
+      "gen_tokens": 64,
+      "ttft_s": 0.123,
+      "wall_s": 0.399,
+      "dec_tps": 232.0
+    },
+    "large_1024_cold": {
+      "prompt_tokens": 1533,
+      "gen_tokens": 64,
+      "ttft_s": 0.681,
+      "wall_s": 0.922,
+      "dec_tps": 266.1
+    },
+    "large_1024_repeat": {
+      "prompt_tokens": 1534,
+      "gen_tokens": 64,
+      "ttft_s": 0.655,
+      "wall_s": 0.92,
+      "dec_tps": 241.4
+    },
+    "cache_hit_logged": false
+  }
+}

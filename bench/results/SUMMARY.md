@@ -40,6 +40,12 @@
 | `2.14.0+mesh-v3` | 11756 t/s (4.63s) | - | 5709 t/s (23.06s) | 115.7 t/s (23.44ms) | 160.3 t/s (23.61ms) | 281.7 t/s (28.40ms) | 389.9 t/s (27.79ms) | C16: 438.3 (51.61ms) / C4: 353.1 (17.43ms) / C8: 454.0 (24.68ms) |
 | `2.14.0+mesh-v4` | 11613 t/s (4.67s) | - | 5710 t/s (23.05s) | 115.6 t/s (23.46ms) | 160.4 t/s (23.60ms) | 286.0 t/s (27.98ms) | 389.2 t/s (27.84ms) | C16: 569.5 (38.17ms) / C4: 335.4 (17.49ms) / C8: 454.4 (24.60ms) |
 
+## muse-glimmer-iq6r-tp4
+
+| Version | 32K prefill | 64K prefill | 128K prefill | C=1 prose | C=1 code | 32K-depth dec | 64K-depth dec | conc agg |
+|---|---|---|---|---|---|---|---|---|
+| `2.14.0+mesh-v4` | 5537 t/s (6.16s) | - | 4308 t/s (30.71s) | 168.7 t/s (17.01ms) | 236.2 t/s (17.10ms) | 74.5 t/s (19.30ms) | 555.3 t/s (19.41ms) | C16: 555.8 (78.37ms) / C4: 403.3 (27.85ms) / C8: 460.0 (46.64ms) |
+
 ## nemochonk-flash-pp2
 
 | Version | 32K prefill | 64K prefill | 128K prefill | C=1 prose | C=1 code | 32K-depth dec | 64K-depth dec | conc agg |
@@ -121,6 +127,7 @@
 |---|---|---|---|---|---|
 | muse-glimmer-iq6r-pp2 | `2.14.0+mesh-v3` | 0.16s (0.55s) | 0.74s (1.05s) | 0.76s (1.05s) | no |
 | muse-glimmer-iq6r-pp2 | `2.14.0+mesh-v4` | 0.16s (0.55s) | 0.75s (1.06s) | 0.76s (1.05s) | no |
+| muse-glimmer-iq6r-tp4 | `2.14.0+mesh-v4` | 0.12s (0.40s) | 0.68s (0.92s) | 0.66s (0.92s) | no |
 | nemochonk-flash-pp2 | `2.12.1+mesh` | 0.99s (3.35s) | 1.84s (3.38s) | 0.89s (1.62s) | yes |
 | nemochonk-flash-pp2 | `2.12.1+mesh-v2` | 1.05s (3.30s) | 1.86s (3.37s) | 0.95s (1.69s) | yes |
 | nemochonk-flash-pp2 | `2.14.0+mesh` | 0.99s (3.35s) | 1.82s (3.49s) | 0.89s (1.65s) | yes |
