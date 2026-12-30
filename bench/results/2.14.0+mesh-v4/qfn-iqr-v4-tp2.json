@@ -1,0 +1,101 @@
+{
+  "version": "2.14.0+mesh-v4",
+  "model": "qfn-iqr-v4-tp2",
+  "served_name": "qwen3.8-next-flash-iqr-v4",
+  "build_dir": "/mnt/gostar_data/radiance-builds/mesh-r214",
+  "memory": {
+    "arena_gib": 2.53,
+    "vram_weights_gib": 5.58,
+    "vram_kv_gib": 21.58,
+    "pinned_gib": 76.32
+  },
+  "prefill": {
+    "32k": {
+      "prompt_tokens": 33748,
+      "step_s": 7.038,
+      "step_tps": 4794.8,
+      "wall_s": 7.511
+    },
+    "128k": {
+      "prompt_tokens": 140118,
+      "step_s": 24.01,
+      "step_tps": 5835.7,
+      "wall_s": 23.909
+    }
+  },
+  "decode_c1": {
+    "prose": {
+      "gen_tokens": 2048,
+      "decode_s": 10.251,
+      "tps": 199.8,
+      "steps": 660,
+      "ms_step": 15.53,
+      "wall_s": 10.578
+    },
+    "code": {
+      "gen_tokens": 2048,
+      "decode_s": 7.901,
+      "tps": 259.2,
+      "steps": 570,
+      "ms_step": 13.86,
+      "wall_s": 7.98
+    },
+    "mean_tps": 229.5,
+    "mean_ms_step": 14.7
+  },
+  "decode_depth": {
+    "32k": {
+      "prompt_tokens": 33748,
+      "gen_tokens": 2048,
+      "decode_s": 9.951,
+      "decode_tps": 205.8,
+      "steps": 570,
+      "ms_step": 17.46,
+      "wall_s": 16.188
+    },
+    "64k": {
+      "prompt_tokens": 69841,
+      "gen_tokens": 2048,
+      "decode_s": 9.367,
+      "decode_tps": 218.6,
+      "steps": 564,
+      "ms_step": 16.61,
+      "wall_s": 21.054
+    }
+  },
+  "decode_conc": {
+    "C4": {
+      "gen_tokens": 8192,
+      "agg_tps": 490.8,
+      "step_tps": 497.4,
+      "steps": 743,
+      "ms_step": 22.17,
+      "wall_s": 16.692,
+      "p50_s": 16.639,
+      "max_s": 16.69,
+      "errs": 0
+    },
+    "C8": {
+      "gen_tokens": 16384,
+      "agg_tps": 684.1,
+      "step_tps": 690.0,
+      "steps": 759,
+      "ms_step": 31.28,
+      "wall_s": 23.948,
+      "p50_s": 23.32,
+      "max_s": 23.945,
+      "errs": 0
+    },
+    "C16": {
+      "gen_tokens": 32768,
+      "agg_tps": 973.0,
+      "step_tps": 980.6,
+      "steps": 728,
+      "ms_step": 45.9,
+      "wall_s": 33.678,
+      "p50_s": 32.638,
+      "max_s": 33.674,
+      "errs": 0
+    }
+  }
+}
