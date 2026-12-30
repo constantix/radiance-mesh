@@ -168,6 +168,23 @@ MODELS = {
         "concs": [2],
         "vision_bench": True,
     },
+    "muse-glimmer-iq6r-pp2": {
+        "served_name": "muse-glimmer-1.5-30b-iq6r-df2",
+        "model": "/mnt/gostar_data/build/muse-iq6r/publish/model/muse-glimmer-1.5-30b-iq6r-v4-radiance/muse-glimmer-1.5-30b-iq6r-v4-df2.rad",
+        "yaml_cfg": {
+            "override-chat-template": "/mnt/gostar_data/models/muse-glimmer-1.5-30b-iq4r-rtn/chat_template.radiance.jinja",
+            "tp": 4, "pp": 2, "pp-split": "26,26", "tp-wire": "exact",
+            "kv-cache-dtype": "bf16", "embedding-placement": "vram",
+            "gpu-headroom-mib": 64,
+            "max-model-len": 262144, "max-num-seqs": 4, "max-num-batched-tokens": 2048,
+            "num-speculative-tokens": "auto", "draft-window": "fixed", "draft-coupling": "off",
+        },
+        "prefill_lens": {"32k": 128000, "128k": 512000},
+        "depth_lens": {"32k": 128000, "64k": 256000},
+        "c1_max_tok": 256,
+        "concs": [4],
+        "vision_bench": True,
+    },
 }
 
 P_DECODE_PROMPTS = {
