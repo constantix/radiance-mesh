@@ -393,7 +393,7 @@ def bench_one(version, model_key, build_dir, repo_root, port, out_root):
             headers={"Content-Type": "application/json"},
         )
         t0 = time.time()
-        with urllib.request.urlopen(req, timeout=300) as resp:
+        with urllib.request.urlopen(req, timeout=900) as resp:
             out = json.loads(resp.read().decode())
         return time.time() - t0, out["usage"]["prompt_tokens"], out["usage"]["completion_tokens"]
 
