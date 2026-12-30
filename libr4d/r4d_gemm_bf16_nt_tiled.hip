@@ -394,6 +394,7 @@ static int gemm_bf16_tiled_p(long a, long w, long c, int M, int K, int N, int SK
 }
 
 // ============================================================== the plugin ABI entry point
+extern "C" int r4d_rad_gemm_bf16_m64(const RadArgs* a, RadStream s);
 extern "C" int r4d_rad_gemm_bf16_tiled(const RadArgs* a, RadStream s) {
   GemmOps g;
   int rc = gemm_ops(a, &g, 0, 0, /*pitched=*/1);
@@ -405,6 +406,28 @@ extern "C" int r4d_rad_gemm_bf16_tiled(const RadArgs* a, RadStream s) {
   const bool f32_c = g.y->dtype == RAD_F32;
   if (!r4d_bf16_gemm_chunk_rows(g.M, g.N, g.K, 64, 64)) return R4D_NO(RAD_E_SHAPE);
   if (g.lda % 8) return R4D_NO(RAD_E_STRIDE);
+  /* Small N x M tiled grids (e.g. M=128, N=128 -> 2x2=4 blocks on 64 CUs) underfill the card;
+   * route auto launches to gemm_bf16_nt_m64 at mb=1 (same BR_FLAT SK split -> same bits). */
+  if (!f32_c && r4d_geti_or(a, "tile", 0) == 0 && r4d_geti_or(a, "mb", 0) == 0 &&
+      r4d_geti_or(a, "wv", 0) == 0 && r4d_geti_or(a, "npw", 0) == 0 &&
+      g.M <= 256 && g.N <= 256 && g.N % 16 == 0 &&
+      ((g.N + 63) / 64) * ((g.M + 63) / 64) <= 16) {
+    RadParam ps[32];
+    int np = 0;
+    for (int i = 0; i < a->n_p && np < 31; ++i) {
+      if (a->p[i].key && std::strcmp(a->p[i].key, "mb") == 0) continue;
+      ps[np++] = a->p[i];
+    }
+    RadParam mbp{};
+    mbp.key = "mb";
+    mbp.kind = RAD_P_INT;
+    mbp.ival = 1;
+    ps[np++] = mbp;
+    RadArgs sub = *a;
+    sub.p = ps;
+    sub.n_p = np;
+    return r4d_rad_gemm_bf16_m64(&sub, s);
+  }
   // The skinny row's split rule with the same arguments keeps the two rows' outputs identical.
   Cfg c;
   rc = cfg_for(a, g.K, g.M, 16, BR_FLAT, &c, (g.N + 15) / 16);

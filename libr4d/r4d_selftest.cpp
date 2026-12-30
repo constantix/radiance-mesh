@@ -43383,6 +43383,15 @@ static void device_cases(const Plugin& pl, const std::vector<int>& devs) {
             for (const IqrCase& f : fs)
                 for (const auto& s : kIqrShapes) iqr_gemm_case(pl, f, s[0], s[1], s[2]);
             iqr_gemm_case(pl, { 6, 4, 0, 16, 1, false, true, true }, 278, 3584, 18944);
+            /* kRowF32 M = 65..128 mid-tile: N <= 2048 m16 chunks, ksplit > 1, and ksplit == 1. */
+            const IqrCase rf6 = { 6, 6, 0, 16, 1, false, true, true };
+            iqr_gemm_case(pl, rf6, 80, 512, 1024);
+            iqr_gemm_case(pl, rf6, 128, 512, 1024);
+            iqr_gemm_case(pl, rf6, 65, 3328, 1024);
+            iqr_gemm_case(pl, rf6, 95, 3328, 1024);
+            iqr_gemm_case(pl, rf6, 112, 3328, 1280);
+            iqr_gemm_case(pl, rf6, 128, 3328, 2560);
+            iqr_gemm_case(pl, rf6, 128, 8192, 1280);
         }
         struct BiasSpec { int64_t M, N, K; int act; bool bias, pitch; bool f32 = false; };
         for (const BiasSpec& s : {
@@ -45045,6 +45054,7 @@ static void device_cases(const Plugin& pl, const std::vector<int>& devs) {
         bf16_tiled_identity(pl, 1000, 2560, 2560);    /* the PLE value projection: one slice */
         bf16_tiled_identity(pl, 333, 1040, 2560);     /* ragged M and N, two slices */
         bf16_tiled_identity(pl, 77, 128, 64);         /* one slice per k step, the band's floor */
+        bf16_tiled_identity(pl, 128, 128, 6656);      /* small-grid auto route to _m64 mb=1 */
         bf16_gemm_numeric(pl, "gemm_bf16_nt_tiled", 300, 1040, 2560);
         /* Qwen3.8 27B at TP2: the delta net's in/z/out, the MLP, the attention's q/k/v and o */
         static const int64_t kNK[][2] = { { 5168, 5120 }, { 3072, 5120 }, { 5120, 3072 },

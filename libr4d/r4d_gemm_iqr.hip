@@ -728,10 +728,10 @@ __device__ __forceinline__ void iqr_m64_body(R4D_IQR_M64_PARAMS) {
             if (tid == 0)
                 __hip_atomic_store(&Ctr[blockIdx.x], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             __threadfence();
-            const uint32_t rlo = m0, rhi = min(m0 + FM, rows);
+            const uint32_t rlo = m0, rhi = min(m0 + FM, rows), nr = rhi - rlo;
             const float* const w0 = (const float*)Y;
-            for (uint32_t idx = tid; idx < (rhi - rlo) * nb; idx += MW * kWave) {
-                const uint32_t r = rlo + idx / nb, col = idx % nb;
+            for (uint32_t idx = tid; idx < nr * nb; idx += MW * kWave) {
+                const uint32_t r = rlo + (idx % nr), col = idx / nr;
                 const size_t o = (size_t)col * rows + r;
                 float acc = 0.0f;
                 for (uint32_t z = 0; z < gridDim.z; ++z) acc += w0[(size_t)z * rows * nb + o];
@@ -751,6 +751,180 @@ void iqr_m64_kernel(R4D_IQR_M64_PARAMS) {
     if (CH::on) r4d_chain_done();
 }
 #undef R4D_IQR_M64_PARAMS
+
+/* ---- the mid tile: 64 < M <= 128 for kRowF32 ------------------------------------------------
+ *
+ * Same cooperative activation LDS staging and split-K finisher as iqr_m64_body, with FK = kBlock
+ * (128) and a single biased `raw` accumulator reused across NT token tiles so NT = 5..8 fits in
+ * registers with zero DRAM fragp round-trip. Each wave decodes its 16-row weight tile once per
+ * 128-K unit and multiplies it against all NT activation tiles staged in s_b. */
+template <class F, uint32_t NT, uint32_t MW>
+__global__ __launch_bounds__(MW * kWave) R4D_WAVES(MW >= 8u ? 3u : 4u)
+void iqr_m128_kernel(Ctx c0, const uint8_t* __restrict__ Bp, const float* __restrict__ Sb,
+                     void* __restrict__ Y, uint16_t* __restrict__ C, unsigned int* __restrict__ Ctr,
+                     uint32_t rows, uint32_t cols, uint32_t nb, uint32_t b_ld, uint32_t sb_ld,
+                     uint32_t ck) {
+    static_assert(F::SC == kRowF32, "iqr_m128_kernel uses kRbBias folding for kRowF32");
+    using D = Dec<F>;
+    constexpr uint32_t FK = kBlock, FN = NT * 16u, FM = MW * 16u;
+    __shared__ __attribute__((aligned(16))) uint8_t s_b[FN * lds_pitch<FK>()];
+    __shared__ __attribute__((aligned(16))) int8_t s_tab[D::kTab];
+    __shared__ __attribute__((aligned(16))) uint8_t s_tr[MW * kTrBytes];
+
+    const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1u), wave = tid / kWave;
+    const uint32_t kbeg = ck ? blockIdx.z * ck : 0u;
+    const uint32_t kend = ck ? min(cols, kbeg + ck) : cols;
+    if (kbeg >= kend) return;
+
+    Ctx c = c0;
+    c.tab = s_tab;
+    uint8_t* const tr = s_tr + wave * kTrBytes;
+    D::stage(s_tab, c, tid, MW * kWave);
+
+    const uint32_t m0 = blockIdx.x * FM;
+    const uint32_t wrow0 = m0 + wave * 16u;
+
+    f8v out[NT];
+    float corr[NT];
+#pragma unroll
+    for (uint32_t j = 0; j < NT; ++j) { out[j] = acc_zero(); corr[j] = 0.0f; }
+    uint32_t nflush = 0;
+
+    constexpr uint32_t kSeg = 32u, kTPR = FK / kSeg, kRPP = (MW * kWave) / kTPR;
+    constexpr uint32_t kBP = (FN + kRPP - 1u) / kRPP;
+    const uint32_t sn = tid / kTPR, sk = (tid % kTPR) * kSeg;
+    const uint32_t brow0 = frag_c(lane);
+    const uint8_t* bsrc = Bp + (size_t)sn * b_ld + sk;
+    const uint32_t arow = wrow0 / 16u;
+    const bool alive = wrow0 < rows;
+    const bool k_live = kbeg + sk + kSeg <= cols;
+
+    Stage8 pb[kBP];
+#pragma unroll
+    for (uint32_t p = 0; p < kBP; ++p) {
+        const uint32_t r = sn + p * kRPP;
+        pb[p] = stage8_load(bsrc + (size_t)p * kRPP * b_ld + kbeg, k_live && r < FN && r < nb);
+    }
+    typename D::Raw pf = D::fetch(c, arow, kbeg / kBlock, lane, alive && kbeg / kBlock < c.nkb), pfn;
+    __syncthreads();
+
+    for (uint32_t c0k = kbeg; c0k < kend; c0k += FK) {
+#pragma unroll
+        for (uint32_t p = 0; p < kBP; ++p) {
+            const uint32_t r = sn + p * kRPP;
+            if (r < FN) stage8_store<FK>(s_b, r, sk, pb[p]);
+        }
+        lds_barrier();
+        const uint32_t c1 = c0k + FK;
+        if (c1 < kend) {
+            const bool live = c1 + sk + kSeg <= cols;
+#pragma unroll
+            for (uint32_t p = 0; p < kBP; ++p) {
+                const uint32_t r = sn + p * kRPP;
+                if (r < FN) pb[p] = stage8_load(bsrc + (size_t)p * kRPP * b_ld + c1, live && r < nb);
+            }
+            const uint32_t kb1 = c1 / kBlock;
+            pfn = D::fetch(c, arow, kb1, lane, alive && kb1 < c.nkb);
+        }
+
+        const uint32_t kb = c0k / kBlock;
+        /* Clamped activation-scale loads ahead of decode/WMMA: no exec-mask split inside j. */
+        float as_v[NT];
+#pragma unroll
+        for (uint32_t j = 0; j < NT; ++j)
+            as_v[j] = Sb[(size_t)min(brow0 + j * 16u, nb - 1u) * sb_ld + kb];
+        uint32_t w[16];
+        D::rows(pf, c, alive ? rb_ratio<F>(c, wrow0 + (lane & 15u), kb) : 0.0f, w);
+        D::unzero(c, arow, kb, w);
+        Stage8 a8[2];
+        frag(w, tr, lane, a8);
+        const float sbw = alive ? fold_f32<F>(c, wrow0, kb) : 0.0f;
+
+#pragma unroll
+        for (uint32_t j = 0; j < NT; ++j) {
+            f8v raw = rb_first<32>();
+            i2v bf[2];
+            bf[0] = frag<FK>(s_b, j * 16u, 0u, lane);
+#pragma unroll
+            for (uint32_t kk = 0; kk < kBlock / kK; ++kk) {
+                if (kk + 1u < kBlock / kK)
+                    bf[(kk + 1u) & 1u] = frag<FK>(s_b, j * 16u, (kk + 1u) * kK, lane);
+                raw = mma_i8(frag_of(a8[kk / 4u], kk % 4u), bf[kk & 1u], raw);
+            }
+            const float sb = (brow0 + j * 16u < nb) ? (sbw * as_v[j]) : 0.0f;
+            corr[j] += sb;
+#pragma unroll
+            for (uint32_t t = 0; t < 8; ++t) out[j][t] = __builtin_fmaf(raw[t], sb, out[j][t]);
+        }
+        if (++nflush == kRbFlush) {
+#pragma unroll
+            for (uint32_t j = 0; j < NT; ++j) {
+#pragma unroll
+                for (uint32_t t = 0; t < 8; ++t)
+                    out[j][t] = __builtin_fmaf(-kRbBiasF, corr[j], out[j][t]);
+                corr[j] = 0.0f;
+            }
+            nflush = 0;
+        }
+        pf = pfn;
+        lds_barrier();
+    }
+
+    if (nflush) {
+#pragma unroll
+        for (uint32_t j = 0; j < NT; ++j)
+#pragma unroll
+            for (uint32_t t = 0; t < 8; ++t)
+                out[j][t] = __builtin_fmaf(-kRbBiasF, corr[j], out[j][t]);
+    }
+
+    float* const part = ck ? (float*)Y + (size_t)blockIdx.z * rows * nb : nullptr;
+    const uint32_t cl = frag_c(lane);
+#pragma unroll
+    for (uint32_t j = 0; j < NT; ++j) {
+        const uint32_t col = j * 16u + cl;
+        const uint32_t r0 = wrow0 + acc_row(lane, 0);
+        if (col >= nb || r0 >= rows) continue;
+        f8v ov = out[j];
+#pragma unroll
+        for (uint32_t t = 0; t < 8; ++t) ov[t] *= row_scale<F>(c, r0 + t);
+        const size_t o = (size_t)col * rows + r0;
+        if (ck) {
+            __attribute__((aligned(16))) float pv[8];
+#pragma unroll
+            for (uint32_t t = 0; t < 8; ++t) pv[t] = ov[t];
+            *(uint4*)(part + o) = *(const uint4*)pv;
+            *(uint4*)(part + o + 4) = *(const uint4*)(pv + 4);
+        } else {
+            *(uint4*)(C + o) = make_uint4(bf16x2_rne(ov[0], ov[1]), bf16x2_rne(ov[2], ov[3]),
+                                          bf16x2_rne(ov[4], ov[5]), bf16x2_rne(ov[6], ov[7]));
+        }
+    }
+
+    if (ck && Ctr) {
+        __threadfence();
+        __syncthreads();
+        __shared__ unsigned int s_arrived;
+        if (tid == 0)
+            s_arrived = __hip_atomic_fetch_add(&Ctr[blockIdx.x], 1u, __ATOMIC_ACQ_REL,
+                                               __HIP_MEMORY_SCOPE_AGENT);
+        __syncthreads();
+        if (s_arrived + 1u == gridDim.z) {
+            if (tid == 0)
+                __hip_atomic_store(&Ctr[blockIdx.x], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __threadfence();
+            const uint32_t rlo = m0, rhi = min(m0 + FM, rows), nr = rhi - rlo;
+            const float* const w0 = (const float*)Y;
+            for (uint32_t idx = tid; idx < nr * nb; idx += MW * kWave) {
+                const uint32_t r = rlo + (idx % nr), col = idx / nr;
+                const size_t o = (size_t)col * rows + r;
+                float acc = 0.0f;
+                for (uint32_t z = 0; z < gridDim.z; ++z) acc += w0[(size_t)z * rows * nb + o];
+                C[o] = f32_to_bf16(acc);
+            }
+        }
+    }
+}
 
 /* The split's separate reduce, for a split with no counter block (r4d_gemm_i8a8.hip's). */
 __global__ void iqr_splitk_reduce(const float* __restrict__ ws, uint16_t* __restrict__ y,
@@ -1114,8 +1288,96 @@ long long tiled_scratch(const Form& f, long long N, long long K) {
     return align256(N * K) + (own_scales_serve(f) ? 0 : align256(N * (K / kBlock) * 2));
 }
 
+/* LDS-staged on-the-fly path for kRowF32 computed-trellis weights at M = 65..256: avoids IqrPre's
+ * global fragp decode, fence, and re-read (~450 us fixed overhead on gate_up at M = 128). */
+template <class F>
+int m128_launch(const Operands& g, void* scratch, long long scratch_bytes, RadStream stream) {
+    const uint32_t N = (uint32_t)g.N, K = (uint32_t)g.K;
+    const Ctx c = ctx_of(g);
+    const GatedOut gz{};
+    const uint32_t mw = 8u;
+    const uint32_t gx = N / (mw * 16u);
+    const uint32_t tot_nkb = K / kBlock;
+    for (int64_t m0 = 0; m0 < g.M; m0 += 128) {
+        const uint32_t mm = (uint32_t)std::min<int64_t>(128, g.M - m0);
+        const uint32_t nt = (mm + 15u) / 16u;
+        const uint8_t* xp = (const uint8_t*)g.a->data + m0 * g.a_ld;
+        const float* xsp = (const float*)g.as->data + m0 * g.sa_ld;
+        uint16_t* yp = (uint16_t*)g.y->data + m0 * g.N;
+        int rc = RAD_E_SHAPE;
+        if (nt <= 4u || N <= 2048u) {
+            const uint32_t kw = (N >= 4096u || (N >= 2048u && c.nkb <= 8u)) ? 4u : 8u;
+            for (uint32_t s0 = 0; s0 < mm; s0 += 64u) {
+                const uint32_t sm = std::min(64u, mm - s0);
+                const uint32_t snt = (sm + 15u) / 16u;
+                const int8_t* sxp = (const int8_t*)xp + (size_t)s0 * g.a_ld;
+                const float* sxsp = xsp + (size_t)s0 * g.sa_ld;
+                uint16_t* syp = yp + (size_t)s0 * N;
+#define R4D_IQR_MT_P(kw_, nt_)                                                                   \
+    rc = R4D_EMIT(stream, (iqr_m16_kernel<F, kw_, false, nt_, R4dUnchained>), dim3(N / 16u),     \
+                  dim3(kw_ * kWave), 0, c, sxp, sxsp, syp, N, sm, (uint32_t)g.a_ld,              \
+                  (uint32_t)g.sa_ld, gz)
+#define R4D_IQR_MT(kw_)                                                                          \
+    do { switch (snt) {                                                                          \
+        case 1u: R4D_IQR_MT_P(kw_, 1u); break;                                                   \
+        case 2u: R4D_IQR_MT_P(kw_, 2u); break;                                                   \
+        case 3u: R4D_IQR_MT_P(kw_, 3u); break;                                                   \
+        default: R4D_IQR_MT_P(kw_, 4u); break;                                                   \
+    } } while (0)
+                if (kw == 4u) R4D_IQR_MT(4u);
+                else          R4D_IQR_MT(8u);
+#undef R4D_IQR_MT
+#undef R4D_IQR_MT_P
+                if (rc != RAD_OK || hipGetLastError() != hipSuccess) return R4D_NO(RAD_E_DEVICE);
+            }
+            continue;
+        }
+        uint32_t ksplit = 1u, ck = 0u;
+        if (gx * mw < 512u && tot_nkb >= 4u) {
+            uint32_t want = (512u + gx * mw - 1u) / (gx * mw);
+            if (want > 16u) want = 16u;
+            uint32_t uk = (tot_nkb + want - 1u) / want;
+            if (uk < 4u) uk = 4u;
+            ksplit = (tot_nkb + uk - 1u) / uk;
+            if (ksplit >= 2u) ck = uk * kBlock;
+            else ksplit = 1u;
+        }
+        const long long need = ksplit > 1u ? (long long)ksplit * mm * g.N * 4 : 0;
+        if (need && (!scratch || scratch_bytes < need)) { ksplit = 1u; ck = 0u; }
+        unsigned int* const ctr =
+            ksplit > 1u && gx <= 8192u ? r4d_8a8_split_ctr(stream, yp) : nullptr;
+        void* const dst = ksplit > 1u ? scratch : (void*)yp;
+        const dim3 grid(gx, 1u, ksplit);
+#define R4D_IQR_M128_E(nt_, mw_)                                                                 \
+    rc = R4D_EMIT(stream, (iqr_m128_kernel<F, nt_, mw_>), grid, dim3(mw_ * kWave), 0, c, xp,     \
+                  xsp, dst, yp, ctr, N, K, mm, (uint32_t)g.a_ld, (uint32_t)g.sa_ld, ck)
+#define R4D_IQR_M128_NT(mw_)                                                                     \
+    do { switch (nt) {                                                                           \
+        case 5u: R4D_IQR_M128_E(5u, mw_); break;                                                 \
+        case 6u: R4D_IQR_M128_E(6u, mw_); break;                                                 \
+        case 7u: R4D_IQR_M128_E(7u, mw_); break;                                                 \
+        default: R4D_IQR_M128_E(8u, mw_); break;                                                 \
+    } } while (0)
+        R4D_IQR_M128_NT(8u);
+#undef R4D_IQR_M128_NT
+#undef R4D_IQR_M128_E
+        if (rc != RAD_OK || hipGetLastError() != hipSuccess) return R4D_NO(RAD_E_DEVICE);
+        if (ksplit > 1u && !ctr) {
+            const uint32_t n = mm * N;
+            if (R4D_EMIT(stream, iqr_splitk_reduce, dim3((n + 255u) / 256u), dim3(256u), 0,
+                         (const float*)scratch, yp, n, ksplit) != RAD_OK)
+                return R4D_NO(RAD_E_DEVICE);
+        }
+    }
+    return RAD_OK;
+}
+
 template <class F>
 int tiled_launch(const Operands& g, void* scratch, long long scratch_bytes, RadStream stream) {
+    if constexpr (F::KIND == kTrellisMad && F::LRB == 0 && F::SC == kRowF32) {
+        if (g.M >= 65 && g.M <= 128 && g.a_ld % 16 == 0 && ((uintptr_t)g.y->data & 15u) == 0u)
+            return m128_launch<F>(g, scratch, scratch_bytes, stream);
+    }
     const Form f = form(g.word);
     if (!scratch || scratch_bytes < tiled_scratch(f, g.N, g.K)) return R4D_NO(RAD_E_SHAPE);
     if (g.N % kPBN || (uintptr_t)g.y->data & 15u) return R4D_NO(RAD_E_SHAPE);
