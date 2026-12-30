@@ -543,10 +543,10 @@ void iqr_m16_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restric
     Ctx c0, const uint8_t* __restrict__ Bp, const float* __restrict__ Sb, void* __restrict__ Y,   \
     uint16_t* __restrict__ C, unsigned int* __restrict__ Ctr, uint32_t rows, uint32_t cols,       \
     uint32_t nb, uint32_t b_ld, uint32_t sb_ld, uint32_t ck
-template <class F, uint32_t NT, uint32_t MW>
+template <class F, uint32_t NT, uint32_t MW, uint32_t FK = kFK>
 __device__ __forceinline__ void iqr_m64_body(R4D_IQR_M64_PARAMS) {
     using D = Dec<F>;
-    constexpr uint32_t FK = kFK, FN = NT * 16, FM = MW * 16, kU = FK / kBlock;
+    constexpr uint32_t FN = NT * 16, FM = MW * 16, kU = FK / kBlock;
     __shared__ uint8_t s_b[FN * lds_pitch<FK>()];
     __shared__ __attribute__((aligned(16))) int8_t s_tab[D::kTab];
     __shared__ __attribute__((aligned(16))) uint8_t s_tr[MW * kTrBytes];
@@ -743,11 +743,11 @@ __device__ __forceinline__ void iqr_m64_body(R4D_IQR_M64_PARAMS) {
 
 /* The kernel around the body, whose blocks past the split's K return at once: CH `r4dchain` is
  * the chained form (r4d_chain.h). */
-template <class F, uint32_t NT, uint32_t MW, class CH>
+template <class F, uint32_t NT, uint32_t MW, class CH, uint32_t FK = kFK>
 __global__ __launch_bounds__(MW * kWave) R4D_WAVES(MW >= 8u ? 4u : 6u)
 void iqr_m64_kernel(R4D_IQR_M64_PARAMS) {
     if (CH::on) r4d_chain_wait_vec();
-    iqr_m64_body<F, NT, MW>(c0, Bp, Sb, Y, C, Ctr, rows, cols, nb, b_ld, sb_ld, ck);
+    iqr_m64_body<F, NT, MW, FK>(c0, Bp, Sb, Y, C, Ctr, rows, cols, nb, b_ld, sb_ld, ck);
     if (CH::on) r4d_chain_done();
 }
 #undef R4D_IQR_M64_PARAMS
@@ -1095,7 +1095,7 @@ int operands(const RadArgs* a, Operands* g) {
     if (g->M < 1 || r4d_numel(g->y) % g->M) return R4D_NO(RAD_E_SHAPE);
     g->N = r4d_numel(g->y) / g->M;
     g->K = g->b->shape[1];
-    if (g->b->shape[0] != g->N || g->N % 16 || g->K % kFK) return R4D_NO(RAD_E_SHAPE);
+    if (g->b->shape[0] != g->N || g->N % 16 || g->K % kBlock) return R4D_NO(RAD_E_SHAPE);
     g->nkb = g->K / kBlock;
     if (g->a->shape[0] != g->M || r4d_numel(g->a) != g->M * g->K) return R4D_NO(RAD_E_SHAPE);
     if (g->as->shape[0] != g->M || g->as->shape[1] != g->nkb) return R4D_NO(RAD_E_SHAPE);
@@ -1249,23 +1249,27 @@ int m64_launch(const Operands& g, void* scratch, long long scratch_bytes, int sp
     const Ctx c = ctx_of(g);
     const dim3 grid(gx, 1, ksplit);
     int rc = RAD_E_SHAPE;
-#define R4D_IQR_M64_E(mw_, nt_, ch_)                                                             \
-    rc = R4D_EMIT(stream, (iqr_m64_kernel<F, nt_, mw_, ch_>), grid, dim3(mw_ * kWave), 0, c,     \
+#define R4D_IQR_M64_E(mw_, nt_, ch_, fk_)                                                        \
+    rc = R4D_EMIT(stream, (iqr_m64_kernel<F, nt_, mw_, ch_, fk_>), grid, dim3(mw_ * kWave), 0, c,\
                   (const uint8_t*)g.a->data, (const float*)g.as->data, dst, (uint16_t*)g.y->data, \
                   ctr, N, K, M, (uint32_t)g.a_ld, (uint32_t)g.sa_ld, ck)
-#define R4D_IQR_M64(mw_, nt_)                                                                    \
-    do { if constexpr (chained_form<F>()) {                                                      \
-             if (g.chain) R4D_IQR_M64_E(mw_, nt_, r4dchain);                                     \
-             else         R4D_IQR_M64_E(mw_, nt_, R4dUnchained);                                 \
+#define R4D_IQR_M64(mw_, nt_, fk_)                                                               \
+    do { if constexpr (chained_form<F>() && (fk_) == kFK) {                                      \
+             if (g.chain) R4D_IQR_M64_E(mw_, nt_, r4dchain, fk_);                                \
+             else         R4D_IQR_M64_E(mw_, nt_, R4dUnchained, fk_);                            \
          } else {                                                                                \
-             R4D_IQR_M64_E(mw_, nt_, R4dUnchained);                                              \
+             R4D_IQR_M64_E(mw_, nt_, R4dUnchained, fk_);                                         \
          } } while (0)
-#define R4D_IQR_M64_NT(mw_)                                                                      \
-    do { if (nt == 4u) R4D_IQR_M64(mw_, 4u); else if (nt == 3u) R4D_IQR_M64(mw_, 3u);           \
-         else if (nt == 2u) R4D_IQR_M64(mw_, 2u); else R4D_IQR_M64(mw_, 1u); } while (0)
-    if (mw == 4u) R4D_IQR_M64_NT(4u);
-    else if (mw == 8u) R4D_IQR_M64_NT(8u);
-    else return R4D_NO(RAD_E_SHAPE);
+#define R4D_IQR_M64_NT(mw_, fk_)                                                                 \
+    do { if (nt == 4u) R4D_IQR_M64(mw_, 4u, fk_); else if (nt == 3u) R4D_IQR_M64(mw_, 3u, fk_);  \
+         else if (nt == 2u) R4D_IQR_M64(mw_, 2u, fk_); else R4D_IQR_M64(mw_, 1u, fk_); } while (0)
+#define R4D_IQR_M64_MW(fk_)                                                                      \
+    do { if (mw == 4u) R4D_IQR_M64_NT(4u, fk_);                                                  \
+         else if (mw == 8u) R4D_IQR_M64_NT(8u, fk_);                                             \
+         else return R4D_NO(RAD_E_SHAPE); } while (0)
+    if (K % kFK == 0u) R4D_IQR_M64_MW(kFK);
+    else               R4D_IQR_M64_MW(kBlock);
+#undef R4D_IQR_M64_MW
 #undef R4D_IQR_M64_NT
 #undef R4D_IQR_M64
 #undef R4D_IQR_M64_E
