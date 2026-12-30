@@ -1245,17 +1245,19 @@ TEST(the_kv_cache_dtype_is_one_of_five_names) {
         int rc = RAD_OK;
         const std::string err = stderr_of([&] { rc = parse({ "--kv-cache-dtype", bad }, &c); });
         CHECK_EQ(rc, RAD_E_INVAL);
-        CHECK(err.find("bf16, i8, i6r, i4r or fp8") != std::string::npos);
+        CHECK(err.find("bf16, i8, i6r, i4r, fp8 or nvfp4") != std::string::npos);
     }
     CHECK_EQ(parse({ "--kv-cache-dtype", "i8" }, &c), RAD_OK);
     CHECK_EQ(c.kv_cache_dtype, std::string("i8"));
+    CHECK_EQ(parse({ "--kv-cache-dtype", "nvfp4" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_cache_dtype, std::string("nvfp4"));
     /* The rotated caches parse and reach RadBuildCtx::kv_dtype; a plugin that does not ask for
      * them refuses them at declare (arch/common/rad_arch.h, tests/arch_test.cpp). */
     CHECK_EQ(parse({ "--kv-cache-dtype", "i6r" }, &c), RAD_OK);
     CHECK_EQ(c.kv_cache_dtype, std::string("i6r"));
     CHECK_EQ(parse({ "--kv-cache-dtype", "i4r" }, &c), RAD_OK);
     CHECK_EQ(c.kv_cache_dtype, std::string("i4r"));
-    /* Five values only: an "auto" resolving to bf16 would be a second name for the default, and
+    /* Six values only: an "auto" resolving to bf16 would be a second name for the default, and
      * each value should be unambiguous in a log. The packed caches are refused by name, with the
      * cache that serves in their place. */
     CHECK_EQ(parse({ "--kv-cache-dtype", "auto" }, &c), RAD_E_INVAL);
@@ -1264,7 +1266,7 @@ TEST(the_kv_cache_dtype_is_one_of_five_names) {
         int rc = RAD_OK;
         const std::string err = stderr_of([&] { rc = parse({ "--kv-cache-dtype", bad }, &c); });
         CHECK_EQ(rc, RAD_E_INVAL);
-        CHECK(err.find("bf16, i8, i6r, i4r or fp8") != std::string::npos);
+        CHECK(err.find("bf16, i8, i6r, i4r, fp8 or nvfp4") != std::string::npos);
     }
     for (const char* gone : { "fp8_v4", "k6_v4" }) {
         int rc = RAD_OK;
@@ -1355,7 +1357,7 @@ TEST(the_embedding_is_ram_or_vram_and_the_ngram_table_takes_four) {
     CHECK_EQ(parse({ "--ngram-placement" }, &c), RAD_E_INVAL);
 }
 
-/* The encoder towers: vram (the default, which auto names too) or ram; never disk. Whether there
+/* The encoder towers: vram (the default, which auto names too), ram or disk. Whether there
  * is a tower to place is Engine::plan's question, which places nothing either way without one. */
 TEST(the_encoder_towers_are_vram_or_ram_and_auto_is_vram) {
     Config d;
@@ -1367,8 +1369,11 @@ TEST(the_encoder_towers_are_vram_or_ram_and_auto_is_vram) {
     Config r;
     CHECK_EQ(parse({ "--vision-tower-placement", "ram", "--mm-max-patches", "0" }, &r), RAD_OK);
     CHECK(r.tower_placement == TablePlacement::Ram);
+    Config k;
+    CHECK_EQ(parse({ "--vision-tower-placement", "disk" }, &k), RAD_OK);
+    CHECK(k.tower_placement == TablePlacement::Disk);
     Config b;
-    for (const char* bad : { "disk", "RAM", "host", "" })
+    for (const char* bad : { "RAM", "host", "" })
         CHECK_EQ(parse({ "--vision-tower-placement", bad }, &b), RAD_E_INVAL);
 }
 

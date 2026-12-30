@@ -907,7 +907,8 @@ const std::vector<ConfigOpt>& config_opts() {
                 [](const char*, const char* v, Config* c, ParseCtx*) {
                     TablePlacement p;
                     if (!parse_table_placement(v, &p) ||
-                        (p != TablePlacement::Ram && p != TablePlacement::Vram && p != TablePlacement::Disk)) {
+                        (p != TablePlacement::Ram && p != TablePlacement::Vram &&
+                         p != TablePlacement::Disk && p != TablePlacement::Auto)) {
                         RAD_ERR("--vision-tower-placement takes vram, ram, disk or auto, not '%s'", v); return false;
                     }
                     c->tower_placement = p == TablePlacement::Auto ? TablePlacement::Vram : p; return true;

@@ -1408,6 +1408,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         { g.n_vocab, g.n_embd }, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
         if (!m.head) return RAD_E_INVAL;
     }
+    if (g.world > 1 && g.n_vocab_all % g.world) {
+        if (m.token)
+            RAD_ARCH_TRY(rad_weight_shard_span(b, m.token, g.vocab_off, g.vocab_off + g.n_vocab));
+        if (m.head)
+            RAD_ARCH_TRY(rad_weight_shard_span(b, m.head, g.vocab_off, g.vocab_off + g.n_vocab));
+    }
     m.media = PixtralNative::present(meta) && ctx->max_enc_patches > 0;
     if (m.first) {
         m.embed = rw(b,

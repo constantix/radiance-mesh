@@ -262,13 +262,19 @@ int ref_all_gather(const RadArgs* a, RadStream) {
     /* The contribution is the operand; `numel` is the band. See band_rows in ref_common.h. */
     const int64_t nel = band_rows(numel(x), p_int(a, "numel", 0));
     const int world = (int)p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
+    if (world < 1) return RAD_E_INVAL;
     if (nel <= 0 || numel(y) < nel * world) return RAD_E_SHAPE;
     /* A byte copy needs whole-byte elements; sub-byte codes are refused (no caller gathers packed
      * weights). */
     const int64_t esz = rad_dtype_bytes(x->dtype, 1);
     if (esz <= 0 || y->dtype != x->dtype) return RAD_E_DTYPE;
 
-    if (world <= 1) {
+    /* Validate row-interleaving before any barrier so peers cannot deadlock on a bad geometry. */
+    const int64_t row = p_int(a, "row", 0);
+    if (row < 0 || (row > 0 && nel % row)) return RAD_E_SHAPE;
+
+    if (world == 1) {
+        if (y->data == x->data) return RAD_OK;
         for (int64_t i = 0; i < nel; ++i)
             std::memcpy((char*)y->data + offlin(y, i) * esz,
                         (const char*)x->data + offlin(x, i) * esz, (size_t)esz);
@@ -277,23 +283,26 @@ int ref_all_gather(const RadArgs* a, RadStream) {
 
     Group& g = group_of(a, world);
     RAD_REF_TRY(publish(g, a->rank, world, x, nel));
+    /* Stage peer bytes before the second barrier so y aliasing x cannot corrupt peer reads. */
+    static thread_local std::vector<char> stage;
+    stage.resize((size_t)((int64_t)world * nel * esz));
+    for (int r = 0; r < world; ++r)
+        std::memcpy(stage.data() + (size_t)((int64_t)r * nel * esz), g.slot[r],
+                    (size_t)(nel * esz));
+
+    /* Every rank finishes reading before any writes to y or starts the next collective. */
+    if (!barrier(g)) return RAD_E_DEVICE;
     /* Placement. `row` absent (or the whole message) is plain concatenation; present, it is
      * row-interleaved, x [rows][row] into y [rows][world][row], the form the vocab-parallel
      * candidate merge reads (one row of candidates per sampled position at one stride). */
-    const int64_t row = p_int(a, "row", 0);
-    if (row < 0 || (row > 0 && nel % row)) return RAD_E_SHAPE;
     for (int r = 0; r < world; ++r)
         for (int64_t i = 0; i < nel; ++i) {
             const int64_t o = (row > 0 && row < nel)
                                   ? (i / row) * (world * row) + (int64_t)r * row + (i % row)
                                   : (int64_t)r * nel + i;
             std::memcpy((char*)y->data + offlin(y, o) * esz,
-                        (const char*)g.slot[r] + i * esz, (size_t)esz);
+                        stage.data() + (size_t)(((int64_t)r * nel + i) * esz), (size_t)esz);
         }
-
-    /* y is separate from x, but ranks must not start the next collective while a peer still reads
-     * this one's input; the barrier also keeps call sequences paired. */
-    if (!barrier(g)) return RAD_E_DEVICE;
     return RAD_OK;
 }
 
