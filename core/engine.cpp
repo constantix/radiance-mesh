@@ -1736,12 +1736,18 @@ void Engine::rank_loop(int index) {
             /* This rank's view of the step, pointing at this card's staging. Its upload was issued
              * on this rank's stream, so no cross-rank fence is needed. */
             const bool multi = ranks_.size() > 1;
+            int need_fwd = (int)ranks_.size();
+            if (only >= 0) {
+                need_fwd = 0;
+                for (int ri = 0; ri < (int)ranks_.size(); ++ri)
+                    need_fwd += pp_stage(ri) == only;
+            }
             auto note_fwd_done = [&]() {
                 if (!multi) return;
                 bool last = false;
                 {
                     std::lock_guard<std::mutex> lk(build_mu_);
-                    last = (++fwd_done_ >= (int)ranks_.size());
+                    last = (++fwd_done_ >= need_fwd);
                 }
                 if (last) build_cv_.notify_all();
             };
@@ -1786,8 +1792,8 @@ void Engine::rank_loop(int index) {
                     int bst = RAD_OK;
                     {
                         std::unique_lock<std::mutex> lk(build_mu_);
-                        build_cv_.wait(lk, [this, multi] {
-                            return build_ready_ && (!multi || fwd_done_ >= (int)ranks_.size());
+                        build_cv_.wait(lk, [this, multi, need_fwd] {
+                            return build_ready_ && (!multi || fwd_done_ >= need_fwd);
                         });
                         bst = build_status_;
                     }

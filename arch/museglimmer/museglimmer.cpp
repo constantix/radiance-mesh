@@ -512,7 +512,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * sees only the two parts' sum (19968 rows in runs of 512 at TP2: 19.5 + 19.5 = 39 whole runs). */
     int64_t ff_unit = (!m.iq8r && g.n_ff_all % 256 == 0) ? 256 : m.rot_group;
     if (m.iqr_v4 && g.world > 1)
-        for (int l = 0; l < g.n_layer; ++l) {
+        for (int l = (int)m.lo; l < (int)m.hi; ++l) {
             RAD_ARCH_TRY(premap(l, 5));
             RadEncoding e{};
             if (!weight_enc(b, nm.f("blk.%d.%s.weight", l, kTrunkLinear[5]), &e)) continue;

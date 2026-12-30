@@ -125,7 +125,8 @@ prompts):
   pins it on stage 0's ranks only. Greedy image answers match TP2 byte for byte, with and without
   MTP ([`docs/PP.md`](docs/PP.md), "Media").
 
-Under `--pp` the server refuses DFlash2 and tree drafters; see
+Under `--pp` the server serves DFlash2 on `museglimmer` (`--pp 2`) and refuses tree drafters and
+other DFlash2/block drafters; see
 [`docs/PP.md`](docs/PP.md) for the design (stages, communicators, the handoff, the engine changes, decode lanes) and
 the full list of limits.
 

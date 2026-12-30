@@ -1296,7 +1296,7 @@ int Engine::block_pass(const RadBatch* db, const char* what, int step) {
     /* Under --pp only the last stage runs the drafter passes (and holds their buffers); first-stage
      * ranks sit out the barriers with b == nullptr. At pp <= 1 issue_stage_ stays -1. */
     issue_stage_.store(cfg_.pp > 1 ? cfg_.pp - 1 : -1, std::memory_order_release);
-    issue_what_.store(kIssueAll, std::memory_order_release);
+    issue_what_.store(kIssueModel, std::memory_order_release);
     step_batch_.store(db, std::memory_order_release);
     barrier_->arrive_and_wait();
     barrier_->arrive_and_wait();
