@@ -199,6 +199,62 @@ MODELS = {
         "concs": [4, 8, 16],
         "vision_bench": True,
     },
+    "hy41-flash-pp2": {
+        "served_name": "hy4.1-flash-iq4r-cand-d",
+        "model": "/mnt/gostar_data/build/hy4-iq4r/hy4.1-flash-cand-d-best.rad",
+        "env": {"RADIANCE_HY4_ENGRAM_EPS": "f32"},
+        "yaml_cfg": {
+            "tp": 4, "pp": 2, "pp-split": "21,21", "tp-wire": "exact",
+            "kv-cache-dtype": "bf16", "ngram-placement": "ram-fit",
+            "embedding-placement": "ram", "gpu-headroom-mib": 32,
+            "max-model-len": 262144, "max-num-seqs": 4, "max-num-batched-tokens": 2048,
+            "num-speculative-tokens": 4, "draft-window": "fixed",
+            "draft-coupling": "on", "draft-verify": "traversal", "draft-suffix": "on",
+        },
+        "prefill_lens": {"32k": 128000, "128k": 512000},
+        "depth_lens": {"32k": 128000, "64k": 256000},
+        "concs": [4],
+    },
+    "hy41-flash-tp4": {
+        "served_name": "hy4.1-flash-iq4r-cand-d",
+        "model": "/mnt/gostar_data/build/hy4-iq4r/hy4.1-flash-cand-d-best.rad",
+        "gpus": GPUS,
+        "env": {"RADIANCE_HY4_ENGRAM_EPS": "f32"},
+        "yaml_cfg": {
+            "tp": 4, "tp-wire": "exact",
+            "kv-cache-dtype": "bf16", "ngram-placement": "disk",
+            "embedding-placement": "ram", "gpu-headroom-mib": 32,
+            "max-model-len": 262144, "max-num-seqs": 4, "max-num-batched-tokens": 4095,
+            "num-speculative-tokens": 4, "draft-window": "fixed",
+            "draft-coupling": "on", "draft-verify": "traversal", "draft-suffix": "on",
+        },
+        "prefill_lens": {"32k": 128000, "128k": 512000},
+        "depth_lens": {"32k": 128000, "64k": 256000},
+        "concs": [4],
+    },
+    "hy41-flash-tp2": {
+        "served_name": "hy4.1-flash-iq4r-cand-d",
+        "model": "/mnt/gostar_data/build/hy4-iq4r/hy4.1-flash-cand-d-best.rad",
+        "gpus": GPUS[:2],
+        "env": {
+            "RADIANCE_HY4_ENGRAM_EPS": "f32",
+            "GPU_MAX_ALLOC_PERCENT": "100",
+            "GPU_MAX_HEAP_SIZE": "100",
+        },
+        "yaml_cfg": {
+            "tp": 2, "tp-wire": "exact",
+            "kv-cache-dtype": "bf16", "placement": "expert_tiered",
+            "host-pool-mib": 50000, "weights-disk-tier": True,
+            "ngram-placement": "disk", "embedding-placement": "ram",
+            "gpu-headroom-mib": 64,
+            "max-model-len": 131072, "max-num-seqs": 4, "max-num-batched-tokens": 2048,
+            "num-speculative-tokens": 4, "draft-window": "fixed",
+            "draft-coupling": "on", "draft-verify": "traversal", "draft-suffix": "on",
+        },
+        "prefill_lens": {"32k": 128000, "64k": 256000},
+        "depth_lens": {"32k": 128000},
+        "concs": [4],
+    },
 }
 
 P_DECODE_PROMPTS = {
@@ -447,11 +503,12 @@ def bench_one(version, model_key, build_dir, repo_root, port, out_root):
     print(f"=== BENCH {version} | {model_key} ({build_dir}) ===", flush=True)
     scope_name = re.sub(r"[^a-zA-Z0-9_-]", "-", f"mesh-std-{version}-{model_key}-{port}")
     scope_gpus = spec.get("gpus", GPUS)
+    proc_env = {**os.environ, **spec["env"]} if spec.get("env") else None
     with open(log_path, "w") as lf:
         p = subprocess.Popen(
             [GPU_SCOPE, scope_name, *scope_gpus, "--",
              f"{build_dir}/bin/radiance", "--config", cfg_path],
-            stdout=lf, stderr=subprocess.STDOUT, preexec_fn=os.setsid,
+            stdout=lf, stderr=subprocess.STDOUT, preexec_fn=os.setsid, env=proc_env,
         )
 
     result = {

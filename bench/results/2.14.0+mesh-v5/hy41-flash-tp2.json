@@ -1,0 +1,70 @@
+{
+  "version": "2.14.0+mesh-v5",
+  "model": "hy41-flash-tp2",
+  "served_name": "hy4.1-flash-iq4r-cand-d",
+  "build_dir": "/mnt/gostar_data/radiance-builds/mesh-r214",
+  "memory": {
+    "arena_gib": 1.47,
+    "vram_weights_gib": 23.3,
+    "vram_kv_gib": 5.04,
+    "pinned_gib": 51.55
+  },
+  "prefill": {
+    "32k": {
+      "prompt_tokens": 33056,
+      "step_s": 28.374,
+      "step_tps": 1165.0,
+      "wall_s": 29.662
+    },
+    "64k": {
+      "prompt_tokens": 68030,
+      "step_s": 62.072,
+      "step_tps": 1096.0,
+      "wall_s": 62.221
+    }
+  },
+  "decode_c1": {
+    "prose": {
+      "gen_tokens": 2048,
+      "decode_s": 45.363,
+      "tps": 45.1,
+      "steps": 911,
+      "ms_step": 49.8,
+      "wall_s": 46.077
+    },
+    "code": {
+      "gen_tokens": 2048,
+      "decode_s": 17.071,
+      "tps": 120.0,
+      "steps": 412,
+      "ms_step": 41.44,
+      "wall_s": 17.771
+    },
+    "mean_tps": 82.5,
+    "mean_ms_step": 45.62
+  },
+  "decode_depth": {
+    "32k": {
+      "prompt_tokens": 33056,
+      "gen_tokens": 2048,
+      "decode_s": 43.554,
+      "decode_tps": 47.0,
+      "steps": 660,
+      "ms_step": 65.99,
+      "wall_s": 75.087
+    }
+  },
+  "decode_conc": {
+    "C4": {
+      "gen_tokens": 8192,
+      "agg_tps": 74.8,
+      "step_tps": 75.5,
+      "steps": 954,
+      "ms_step": 113.71,
+      "wall_s": 109.481,
+      "p50_s": 108.695,
+      "max_s": 109.479,
+      "errs": 0
+    }
+  }
+}
