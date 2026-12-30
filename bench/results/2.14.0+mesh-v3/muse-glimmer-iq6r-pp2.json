@@ -1,0 +1,102 @@
+{
+  "version": "2.14.0+mesh-v3",
+  "model": "muse-glimmer-iq6r-pp2",
+  "served_name": "muse-glimmer-1.5-30b-iq6r-df2",
+  "build_dir": "/mnt/gostar_data/radiance-builds/mesh-r214",
+  "memory": {
+    "vram_weights_gib": 9.3,
+    "vram_kv_gib": 3.7,
+    "pinned_gib": 4.86
+  },
+  "prefill": {
+    "32k": {
+      "prompt_tokens": 32255,
+      "step_s": 2.781,
+      "step_tps": 11598.7,
+      "wall_s": 4.678
+    },
+    "128k": {
+      "prompt_tokens": 131530,
+      "step_s": 22.985,
+      "step_tps": 5722.3,
+      "wall_s": 23.01
+    }
+  },
+  "decode_c1": {
+    "prose": {
+      "gen_tokens": 256,
+      "decode_s": 2.056,
+      "tps": 124.5,
+      "steps": 90,
+      "ms_step": 22.84,
+      "wall_s": 2.119
+    },
+    "code": {
+      "gen_tokens": 256,
+      "decode_s": 1.025,
+      "tps": 249.8,
+      "steps": 45,
+      "ms_step": 22.77,
+      "wall_s": 1.081
+    },
+    "mean_tps": 187.2,
+    "mean_ms_step": 22.8
+  },
+  "decode_depth": {
+    "32k": {
+      "prompt_tokens": 32255,
+      "gen_tokens": 256,
+      "decode_s": 2.744,
+      "decode_tps": 93.3,
+      "steps": 97,
+      "ms_step": 28.29,
+      "wall_s": 7.361
+    },
+    "64k": {
+      "prompt_tokens": 65700,
+      "gen_tokens": 256,
+      "decode_s": 1.674,
+      "decode_tps": 152.9,
+      "steps": 63,
+      "ms_step": 26.57,
+      "wall_s": 11.7
+    }
+  },
+  "decode_conc": {
+    "C4": {
+      "gen_tokens": 1024,
+      "agg_tps": 321.4,
+      "step_tps": 335.3,
+      "steps": 173,
+      "ms_step": 17.65,
+      "wall_s": 3.186,
+      "p50_s": 2.848,
+      "max_s": 3.179,
+      "errs": 0
+    }
+  },
+  "vision": {
+    "small_128": {
+      "prompt_tokens": 180,
+      "gen_tokens": 64,
+      "ttft_s": 0.16,
+      "wall_s": 0.551,
+      "dec_tps": 163.6
+    },
+    "large_1024_cold": {
+      "prompt_tokens": 1533,
+      "gen_tokens": 64,
+      "ttft_s": 0.729,
+      "wall_s": 1.012,
+      "dec_tps": 225.6
+    },
+    "large_1024_repeat": {
+      "prompt_tokens": 1534,
+      "gen_tokens": 64,
+      "ttft_s": 0.745,
+      "wall_s": 1.03,
+      "dec_tps": 224.2
+    },
+    "cache_hit_logged": false
+  }
+}
