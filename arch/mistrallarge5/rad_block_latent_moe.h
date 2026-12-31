@@ -144,13 +144,12 @@ inline bool mistrallarge5_shard_mlp(const Geom& g, int64_t ff) {
 }
 
 /* Whether routed_expert_up_proj (fc2: [embd, latent]) can be column-sharded across `g.world` ranks
- * without splitting a quantisation/rotation group (e.g., TP2 at g=128: 768/2 = 384, or TP4 with
- * group-128 fc2 on a group-256 trunk: 1536/4 = 384 = 3*128). Prefer `ln`'s actual group size when
- * `ln` is quantisation-fed so mixed-group trunks still shard fc2. */
+ * without splitting a quantisation/rotation group (TP2 at g=128: 768/2 = 384). The trunk's group
+ * decides, not `ln`'s: a TP4 mixed-group trunk (group-128 `ln` on a group-256 trunk) slicing fc2
+ * to 384 columns read the sliced int8 activation against the wrong scale grid and answered noise,
+ * so it stays unsharded (the ml5-pp2 rule). */
 inline bool mistrallarge5_shard_fc2(const Geom& g, const NemoChonkFfnShape& s, const ActQ& ln) {
-    const int64_t grp = (ln.q8_fed && ln.cg() > 0)
-                            ? ln.cg()
-                            : (g.i8_group ? g.i8_group : (g.w_bf16 ? 1 : (int64_t)RAD_SCALE_GROUP));
+    const int64_t grp = g.i8_group ? g.i8_group : (g.w_bf16 ? 1 : (int64_t)RAD_SCALE_GROUP);
     return g.world > 1 && s.latent % g.world == 0 && (s.latent / g.world) % grp == 0 &&
            (!g.i8_group || ln.q8_fed);
 }
